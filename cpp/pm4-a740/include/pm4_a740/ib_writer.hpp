@@ -269,10 +269,21 @@ public:
     [[nodiscard]] bool hw_3d_init_emitted() const { return hw_3d_init_emitted_; }
     [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
+    // Built for gen8 register offsets (Adreno 810, -DNM_PM4_CHIP=A8XX). On gen8 the kernel programs the non-context
+    // "magic" registers and blocks command streams from writing them (Mesa tu6_init_static_regs).
+    static constexpr bool kGen8 = NM_PM4_CHIP >= A8XX;
 
     // Adreno 750 (a7xx_gen3, has_gmem_vpc_attr_buf = true) VPC/PC attr-buf GMEM configuration
-    // (Mesa 85fda3b36405 tu_cmd_buffer.cc:598-621, fd6_gmem_cache.h:97-105). No-op on A740.
+    // (Mesa 85fda3b36405 tu_cmd_buffer.cc:598-621, fd6_gmem_cache.h:97-105); gen8 adds the position and BV position
+    // buffers. No-op on A740.
     NmEmitStatus emit_a750_vpc_attr_buf(bool gmem, bool already_both_threads = false);
+    // RB_CCU_CACHE_CNTL for a sysmem or a GMEM pass (Mesa emit_rb_ccu_cntl): the chip's CCU carveout.
+    NmEmitStatus emit_ccu_cache_cntl(bool gmem);
+    // Adreno 810 (gen8) static context registers; ensure_a740_3d_static_init() calls it in place of the A7XX lists.
+    NmEmitStatus emit_gen8_static_regs();
+    // gen8 per-unit bin sizes and per-attachment GMEM dimensions that accompany every RB_RESOLVE_CNTL_3 bin size
+    // (Mesa tu6_emit_bin_size<A8XX>); no-op on A7XX.
+    NmEmitStatus emit_gen8_bin_size(uint32_t bin_w, uint32_t bin_h);
 
     // Emit compute pipeline state registers using A740 CP_CONTEXT_REG_BUNCH.
     NmEmitStatus emit_compute_pipeline_state(const PersistentComputeState &state);

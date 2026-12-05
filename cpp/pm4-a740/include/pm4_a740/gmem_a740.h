@@ -33,6 +33,32 @@ extern "C" {
 #define NM_A750_GMEM_USABLE_BYTES       UINT32_C(0x002AC000)
 #define NM_A750_SYSMEM_VPC_ATTR_SIZE    UINT32_C(0x00020000)
 #define NM_A750_SYSMEM_VPC_ATTR_OFFSET  UINT32_C(0x001E0000)
+/* Adreno 810 (0x44010000, gen8, one CCU, 576 KiB of GMEM; Nothing Phone (3a)). Mesa 85fda3b fd6_calc_gmem_cache_offsets()
+ * lays the caches out from the top of GMEM down: BV position, attribute and position buffers, color CCU, depth CCU.
+ *   - Sysmem: a8xx_gen1 sizes with the color cache halved to 64 KiB (UniXNU turnip-a810-sysmem-ccu.patch: the full
+ *     128 KiB put the depth CCU below zero), depth FULL 256 KiB @ 0x8000, color HALF @ 0x48000, position 64 KiB @ 0x58000,
+ *     attribute 128 KiB @ 0x68000, BV position 32 KiB @ 0x88000.
+ *   - GMEM: depth FULL 256 KiB @ 0x40000, color EIGHTH 16 KiB @ 0x80000, position 12 KiB @ 0x84000, attribute 16 KiB @
+ *     0x87000, BV position 20 KiB @ 0x8B000; tiles get the 256 KiB below the depth CCU.
+ * gen8 registers carry whole offsets (no _hi parts) and take the cache fractions as given. */
+#define NM_A810_GMEM_TOTAL_BYTES            UINT32_C(0x00090000)
+#define NM_A810_SYSMEM_DEPTH_CCU_OFFSET     UINT32_C(0x00008000)
+#define NM_A810_SYSMEM_COLOR_CCU_OFFSET     UINT32_C(0x00048000)
+#define NM_A810_SYSMEM_VPC_POS_SIZE         UINT32_C(0x00010000)
+#define NM_A810_SYSMEM_VPC_POS_OFFSET       UINT32_C(0x00058000)
+#define NM_A810_SYSMEM_VPC_ATTR_SIZE        UINT32_C(0x00020000)
+#define NM_A810_SYSMEM_VPC_ATTR_OFFSET      UINT32_C(0x00068000)
+#define NM_A810_SYSMEM_VPC_BV_POS_SIZE      UINT32_C(0x00008000)
+#define NM_A810_SYSMEM_VPC_BV_POS_OFFSET    UINT32_C(0x00088000)
+#define NM_A810_GMEM_DEPTH_CCU_OFFSET       UINT32_C(0x00040000)
+#define NM_A810_GMEM_COLOR_CCU_OFFSET       UINT32_C(0x00080000)
+#define NM_A810_GMEM_VPC_POS_SIZE           UINT32_C(0x00003000)
+#define NM_A810_GMEM_VPC_POS_OFFSET         UINT32_C(0x00084000)
+#define NM_A810_GMEM_VPC_ATTR_SIZE          UINT32_C(0x00004000)
+#define NM_A810_GMEM_VPC_ATTR_OFFSET        UINT32_C(0x00087000)
+#define NM_A810_GMEM_VPC_BV_POS_SIZE        UINT32_C(0x00005000)
+#define NM_A810_GMEM_VPC_BV_POS_OFFSET      UINT32_C(0x0008B000)
+#define NM_A810_GMEM_USABLE_BYTES           UINT32_C(0x00040000)
 #define NM_A740_TILE_ALIGN_W            UINT32_C(96)
 #define NM_A740_TILE_ALIGN_H            UINT32_C(32)
 #define NM_A740_TILE_MAX_W              UINT32_C(2016)

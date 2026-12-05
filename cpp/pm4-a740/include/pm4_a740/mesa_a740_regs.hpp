@@ -4,7 +4,7 @@
 #pragma once
 
 #include <bit>
-#include <cassert>
+#include <assert.h>
 #include <cstdint>
 
 // Use hardpin/direct VA mode in Mesa pack structs (same as Turnip TU_CS_H).
@@ -44,14 +44,31 @@ struct fd_reg_pair {
 #define __bo_type void *
 #endif
 
+// The register generation the PM4 code emits for: Mesa's pack macros take it as a template argument.
+// A7XX (A740, A750) unless the build selects A8XX (Adreno 810, asteroids) with -DNM_PM4_CHIP=A8XX.
+#ifndef NM_PM4_CHIP
+#define NM_PM4_CHIP A7XX
+#endif
+
 #include "adreno_common.xml.h"
 #include "adreno_pm4.xml.h"
 #include "a6xx_enums.xml.h"
 #include "a7xx_enums.xml.h"
 #include "a6xx_descriptors.xml.h"
 #include "a6xx.xml.h"
+#ifdef NM_PM4_PACK_AUDIT
+// Test builds only: log what Mesa's pack builders reject for NM_PM4_CHIP (a register the generation lacks, a field out of
+// range) with the builder's name instead of aborting, so one run lists every site to port.
+extern "C" void nm_pm4_pack_audit(const char *builder, const char *expr);
+#undef assert
+#define assert(e) ((e) ? (void)0 : nm_pm4_pack_audit(__func__, #e))
+#endif
 #include "a6xx-pack.xml.h"
 #include "adreno-pm4-pack.xml.h"
+#ifdef NM_PM4_PACK_AUDIT
+#undef assert
+#include <assert.h>
+#endif
 #include "freedreno_pm4.h"
 
 #ifdef __GNUC__
