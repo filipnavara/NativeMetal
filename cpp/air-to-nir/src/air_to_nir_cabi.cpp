@@ -195,7 +195,7 @@ extern "C" {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
+    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750 && chip_id != NM_AIR_CHIP_ADRENO_810) {
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
 
@@ -206,7 +206,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
 #ifdef NM_AIR_HAS_MESA
     ctx->dev_id.chip_id = chip_id;
     const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
-    if (!info || fd_dev_gen(&ctx->dev_id) != 7) {
+    // Adreno 810 (asteroids, SM7635) is gen8; its Mesa properties build on a7xx_gen3 (the A750's).
+    const unsigned gen = info ? fd_dev_gen(&ctx->dev_id) : 0;
+    if (!info || gen != (chip_id == NM_AIR_CHIP_ADRENO_810 ? 8u : 7u)) {
         std::free(ctx);
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
@@ -217,7 +219,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     // while keeping all other FD750 ISA/hardware properties intact.
     ctx->dev_info.props.load_shader_consts_via_preamble = false;
     ctx->dev_info.props.has_alias_rt = false;
-    if (chip_id == NM_AIR_CHIP_ADRENO_750) {
+    if (chip_id == NM_AIR_CHIP_ADRENO_750 || chip_id == NM_AIR_CHIP_ADRENO_810) {
         // On Adreno 750 (a7xx_gen3), Mesa pairs early_preamble with load_shader_consts_via_preamble
         // (zero ST6_CONSTANTS). Because NativeMetal uploads immediates/driver-params via ST6_CONSTANTS
         // and updates SP_GFX_BINDLESS_BASE across draws of the same PSO, use standard wave-0 preambles.
