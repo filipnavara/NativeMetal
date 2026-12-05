@@ -1925,7 +1925,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     (early_draw_count >= 1u) &&
                                     any_persistent_color && !has_transient_color &&
                                     !has_memoryless_ds;
-                                if ((is_a750_chip || sPreferSysmem1xA740) &&
+                                // The A810 follows the A750 rule: its 256 KiB of tile space makes a 1080x2392
+                                // pass with depth dozens of tiles, each replaying every draw (no VSC binning yet).
+                                if ((is_a750_chip || limits.chip_id == NM_ADRENO810_CHIP_ID || sPreferSysmem1xA740) &&
                                     !has_scissor_cmd && !has_transient_color && !has_memoryless_ds &&
                                     (has_tiled_or_ubwc || plan.total_tiles > 1u)) {
                                     rp.render_mode = NM_RENDER_MODE_SYSMEM;
@@ -4215,6 +4217,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEY(ly - 1u) |
                     A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEZ(lz - 1u),
                 };
+                if constexpr (IbWriter::kGen8) {
+                    // gen8: no implicit wait before reading the dispatch parameters (Mesa tu_barrier<A8XX>).
+                    st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+                    if (st != NM_EMIT_OK) return st;
+                }
                 st = writer.emit_pkt7(CP_EXEC_CS_INDIRECT, exec_ind, 4);
                 if (st != NM_EMIT_OK) return st;
                 if (cs_instrlen_wa) {
@@ -5463,7 +5470,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (st != NM_EMIT_OK) return st;
 
                 const auto r2m0 = CP_REG_TO_MEM_0(
-                    .reg = REG_A6XX_CP_ALWAYS_ON_COUNTER,
+                    .reg = __CP_ALWAYS_ON_COUNTER<NM_PM4_CHIP>({}).reg,  // 0x8e7 on gen8 (Mesa tu_query_pool.cc)
                     .cnt = 2,
                     ._64b = true,
                 );

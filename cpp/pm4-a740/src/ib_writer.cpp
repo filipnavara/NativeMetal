@@ -931,6 +931,19 @@ NmEmitStatus IbWriter::emit_gen8_bin_size(uint32_t bin_w, uint32_t bin_h) {
     }
 }
 
+NmEmitStatus IbWriter::emit_gen8_vs_input_cntl(int instr_cnt, int sideband_cnt) {
+    if constexpr (!kGen8) {
+        (void)instr_cnt;
+        (void)sideband_cnt;
+        return NM_EMIT_OK;
+    } else {
+        if (instr_cnt >= 0) gen8_vs_instr_cnt_ = static_cast<uint32_t>(instr_cnt);
+        if (sideband_cnt >= 0) gen8_vs_sideband_cnt_ = static_cast<uint32_t>(sideband_cnt);
+        return emit_reg32(PC_VS_INPUT_CNTL(NM_PM4_CHIP, .instr_cnt = gen8_vs_instr_cnt_,
+                                           .sideband_cnt = gen8_vs_sideband_cnt_));
+    }
+}
+
 NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     if (hw_3d_init_emitted_ || !limits_.emit_ib1_preamble) {
         return NM_EMIT_OK;

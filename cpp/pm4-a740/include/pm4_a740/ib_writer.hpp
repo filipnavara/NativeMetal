@@ -284,6 +284,9 @@ public:
     // gen8 per-unit bin sizes and per-attachment GMEM dimensions that accompany every RB_RESOLVE_CNTL_3 bin size
     // (Mesa tu6_emit_bin_size<A8XX>); no-op on A7XX.
     NmEmitStatus emit_gen8_bin_size(uint32_t bin_w, uint32_t bin_h);
+    // gen8 PC_VS_INPUT_CNTL (Mesa tu6_emit_vfd_dest<A8XX>): the vertex fetch count, from the vertex input state, and the
+    // vertex/instance/view ID sideband count, from the pipeline; pass -1 to keep a part. No-op on A7XX.
+    NmEmitStatus emit_gen8_vs_input_cntl(int instr_cnt, int sideband_cnt);
 
     // Emit compute pipeline state registers using A740 CP_CONTEXT_REG_BUNCH.
     NmEmitStatus emit_compute_pipeline_state(const PersistentComputeState &state);
@@ -341,6 +344,8 @@ private:
     SegmentedBatch batch_;
     bool segment_open_ = false;
     bool hw_3d_init_emitted_ = false;
+    uint32_t gen8_vs_instr_cnt_ = 0;     // last PC_VS_INPUT_CNTL parts (gen8)
+    uint32_t gen8_vs_sideband_cnt_ = 0;
     bool in_barrier_emit_ = false;
     bool barrier_uche_flushed_ = false;
     bool barrier_ccu_flushed_ = false;

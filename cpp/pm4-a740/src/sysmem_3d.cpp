@@ -2213,6 +2213,8 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
 
     // ---- VFD system-value register IDs + reset VFD_CNTL_0 for bufferless draws (#199.1) ----
     const auto vfd0 = A6XX_VFD_CNTL_0(.fetch_cnt = 0, .decode_cnt = 0);
+    // gen8 PC_VS_INPUT_CNTL counts the vertex/instance/view ID registers the VS reads (no view ID here).
+    const int vs_sideband = (pl.vfd_vertex_regid != 0xFCu ? 1 : 0) + (pl.vfd_instance_regid != 0xFCu ? 1 : 0);
     const auto vfd1 = A6XX_VFD_CNTL_1(
         .regid4vtx = pl.vfd_vertex_regid,
         .regid4inst = pl.vfd_instance_regid,
@@ -2365,6 +2367,11 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         };
         st = writer.emit_context_reg_bunch(xs_ps_crb, sizeof(xs_ps_crb) / sizeof(xs_ps_crb[0]));
         if (st != NM_EMIT_OK) return st;
+        if constexpr (IbWriter::kGen8) {
+            // gen8 mirrors the pixel-LOD bits in RB_PS_CNTL (Mesa tu6_emit_xs<A8XX>).
+            st = writer.emit_reg32(RB_PS_CNTL(NM_PM4_CHIP, .pixlodenable = need_pixlod, .lodpixmask = need_full_quad));
+            if (st != NM_EMIT_OK) return st;
+        }
 
         // 4. CRB #4: Strictly CRB-proven VS/VPC linkage, sRGB twins, and SP_PS_MRT_REG[0..7]
         //    (100% CRB in golden A740 Turnip captures). Max 11 + 16 + 8 + 8 = 43 entries (stack-allocated).
@@ -2493,6 +2500,8 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
             // Reset VFD_CNTL_0 inline for bufferless draws (VFD_CNTL_1..6 live in SDS).
             st = writer.emit_reg32(vfd0);
             if (st != NM_EMIT_OK) return st;
+            st = writer.emit_gen8_vs_input_cntl(0, vs_sideband);
+            if (st != NM_EMIT_OK) return st;
         }
     }
 
@@ -2509,6 +2518,11 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     };
     st = writer.emit_pkt4(prog0.reg, prog_ids, 4);
     if (st != NM_EMIT_OK) return st;
+    if constexpr (IbWriter::kGen8) {
+        // Mesa tu6_emit_fs_inputs<A8XX>: the A810's prim_alloc_threshold (a7xx_base) is 0x7.
+        st = writer.emit_reg32(RB_LB_PARAM_LIMIT(NM_PM4_CHIP, 0x7u));
+        if (st != NM_EMIT_OK) return st;
+    }
 
     // Contiguous PKT4: VFD_CNTL_0..6 (legacy full inline) OR VFD_CNTL_1..6 (immutable SDS only,
     // keeping VFD_CNTL_0 inline so set_vertex_buffers is never clobbered at draw time).
@@ -2526,6 +2540,8 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     } else {
         st = writer.emit_pkt4(vfd1.reg, vfd_cntls + 1, 6);
     }
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_gen8_vs_input_cntl(emit_dynamic ? 0 : -1, vs_sideband);
     if (st != NM_EMIT_OK) return st;
 
     // Contiguous PKT4: SP_PS_OUTPUT_REG(0..7) (0xa98e..0xa995) + per-MRT RB_MRT_CONTROL/BLEND_CONTROL.
@@ -2576,6 +2592,13 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
             st = writer.emit_reg32(rb_cntl);
         }
         if (st != NM_EMIT_OK) return st;
+        if constexpr (IbWriter::kGen8) {
+            // gen8 keeps blend enables and the write mask in the SP too (Mesa tu6_emit_rb_mrt_controls<A8XX>).
+            st = writer.emit_reg32(SP_MRT_BLEND_CNTL_REG(
+                NM_PM4_CHIP, i, .color_blend_en = bl, .alpha_blend_en = bl,
+                .component_write_mask = mrt_active[i] ? (mrts[i].color_write_mask & 0xFu) : 0u));
+            if (st != NM_EMIT_OK) return st;
+        }
     }
 
     // Contiguous PKT4: VPC_VARYING_LM_TRANSFER_CNTL_DISABLE(0..3) (0x9212..0x9215).
@@ -2963,6 +2986,8 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
     const auto vfd0 = A6XX_VFD_CNTL_0(.fetch_cnt = pl.attr_count, .decode_cnt = pl.attr_count);
     NmEmitStatus st = writer.emit_reg32(vfd0);
     if (st != NM_EMIT_OK) return st;
+    st = writer.emit_gen8_vs_input_cntl(static_cast<int>(pl.attr_count), -1);
+    if (st != NM_EMIT_OK) return st;
 
     for (uint32_t i = 0; i < pl.binding_count; ++i) {
         const auto &b = pl.bindings[i];
@@ -3004,6 +3029,7 @@ NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayl
         .zfunc = map_compare_func(pl.depth_compare_func),
         .z_clamp_enable = true,
         .z_read_enable = ztest,
+        .o_depth_01_clamp_en = IbWriter::kGen8,  // Mesa tu6_emit_depth_stencil: CHIP >= A8XX
     );
     const auto gras_dc = GRAS_SU_DEPTH_CNTL(NM_PM4_CHIP, .z_test_enable = ztest);
     // Decode front/back stencil compare func & fail/zpass/zfail ops (#199.4):
@@ -3879,6 +3905,11 @@ NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
         static_cast<uint32_t>((indirect_va >> 32u) & 0xFFFFFFFFu),
         stride,
     };
+    if constexpr (IbWriter::kGen8) {
+        // gen8 CP reads indirect parameters without the implicit wait older firmware did (Mesa tu_barrier<A8XX>).
+        const NmEmitStatus wst = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+        if (wst != NM_EMIT_OK) return wst;
+    }
     return writer.emit_pkt7(CP_DRAW_INDIRECT_MULTI, pkt, 6);
 }
 
@@ -3950,6 +3981,11 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
         static_cast<uint32_t>((indirect_va >> 32u) & 0xFFFFFFFFu),
         stride,
     };
+    if constexpr (IbWriter::kGen8) {
+        // gen8 CP reads indirect parameters without the implicit wait older firmware did (Mesa tu_barrier<A8XX>).
+        const NmEmitStatus wst = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+        if (wst != NM_EMIT_OK) return wst;
+    }
     return writer.emit_pkt7(CP_DRAW_INDIRECT_MULTI, pkt, 9);
 }
 
