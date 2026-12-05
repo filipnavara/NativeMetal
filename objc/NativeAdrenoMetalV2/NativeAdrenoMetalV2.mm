@@ -5,11 +5,29 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+// iOS/iPadOS 27: no IOSurface umbrella header; the C API and the Objective-C class.
+#import <IOSurface/IOSurfaceRef.h>
+#import <IOSurface/IOSurfaceObjC.h>
+#else
 #import <IOSurface/IOSurface.h>
+#endif
 #include <CommonCrypto/CommonDigest.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
+#if TARGET_OS_IPHONE
+// iOS has no <mach/mach_vm.h>; vm_region_recurse_64 is the same call with 64-bit vm_address_t on arm64.
+static inline kern_return_t mach_vm_region_recurse(vm_map_t task, mach_vm_address_t *address, mach_vm_size_t *size,
+                                                   natural_t *depth, vm_region_recurse_info_t info,
+                                                   mach_msg_type_number_t *count) {
+    static_assert(sizeof(vm_address_t) == sizeof(mach_vm_address_t) && sizeof(vm_size_t) == sizeof(mach_vm_size_t));
+    return vm_region_recurse_64(task, reinterpret_cast<vm_address_t *>(address), reinterpret_cast<vm_size_t *>(size), depth,
+                                info, count);
+}
+#else
 #include <mach/mach_vm.h>
+#endif
 #include <mach/thread_policy.h>
 #include <malloc/malloc.h>
 #include <dlfcn.h>
@@ -43,6 +61,13 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+// Metal API the iOS SDK marks unavailable (macOS managed storage, render-target barriers, texture barriers) still has its
+// selectors and values on the frontend's own objects: named by value and sent through objc_msgSend here.
+static constexpr MTLBarrierScope NM_V2_BARRIER_SCOPE_RENDER_TARGETS = static_cast<MTLBarrierScope>(1u << 2);
+static constexpr MTLResourceOptions NM_V2_RESOURCE_STORAGE_MODE_MANAGED = static_cast<MTLResourceOptions>(1u << MTLResourceStorageModeShift);
+static inline void nm_v2_msg_send_id(id obj, SEL sel, id arg) { ((void (*)(id, SEL, id))objc_msgSend)(obj, sel, arg); }
+static inline void nm_v2_msg_send_void(id obj, SEL sel) { ((void (*)(id, SEL))objc_msgSend)(obj, sel); }
 
 #include "NativeMetalV2FFI.h"
 #include "native_metal/command_batch.h"
@@ -1246,8 +1271,17 @@ static constexpr BOOL kNMV2AllowNullAcceleratorPort = NO;
 // macOS +[IOGPUMetalDevice registerAcceleratorService:] requires MetalPluginClassName to
 // subclass IOGPUMetalDevice, while the returned device itself is a dynamically subclassed
 // _MTLDevice so -[IOGPUMetalDevice dealloc] never tears down uninitialized _deviceRef (#179.4).
+#if TARGET_OS_IPHONE
+// iOS/iPadOS 27: Metal instantiates the accelerator's MetalPluginClassName with -initWithAcceleratorPort:; the principal class
+// subclasses _MTLDevice (exported by Metal.framework), as UniXNU's AdrenoMetal plugin does. IOGPU is not in the iOS SDK.
+@interface _MTLDevice : NSObject
+@end
+#define NM_V2_PRINCIPAL_SUPERCLASS _MTLDevice
+#else
 @interface IOGPUMetalDevice : NSObject
 @end
+#define NM_V2_PRINCIPAL_SUPERCLASS IOGPUMetalDevice
+#endif
 
 static NSString *const kNMV2ErrorDomain = @"org.blu-sharky.NativeAdrenoMetalV2";
 static char kNMV2DeviceStateKey = 0;
@@ -9601,7 +9635,7 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
 @end
 
 // Principal discovery shell (`MetalPluginClassName` in Info.plist).
-@interface NativeAdrenoMetalDevice : IOGPUMetalDevice
+@interface NativeAdrenoMetalDevice : NM_V2_PRINCIPAL_SUPERCLASS
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 @end
 
@@ -21455,17 +21489,17 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
 }
 - (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
     (void)slice; (void)level;
-    [self synchronizeResource:texture];
+    nm_v2_msg_send_id(self, @selector(synchronizeResource:), texture);  // macOS-only API (iOS: unavailable to name)
 }
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture { (void)texture; }
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
     (void)texture; (void)slice; (void)level;
 }
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture {
-    [self synchronizeResource:texture];
+    nm_v2_msg_send_id(self, @selector(synchronizeResource:), texture);  // macOS-only API (iOS: unavailable to name)
 }
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
-    [self synchronizeTexture:texture slice:slice level:level];
+    ((void (*)(id, SEL, id, NSUInteger, NSUInteger))objc_msgSend)(self, @selector(synchronizeTexture:slice:level:), texture, slice, level);
 }
 - (void)optimizeContentsForTexture:(id<MTLTexture>)texture readAccessPattern:(NSInteger)pattern readAccessor:(NSInteger)accessor {
     (void)texture; (void)pattern; (void)accessor;
@@ -25299,7 +25333,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         // synchronizes framebuffer-fetch reads inside GMEM without flushing to DDR (flush_cache=2
         // -> fb_fetch_only=true). Any general/vertex/buffer/texture barrier stays full SYSMEM flush.
         const BOOL fbFetchOnly =
-            (scope == MTLBarrierScopeRenderTargets) &&
+            (scope == NM_V2_BARRIER_SCOPE_RENDER_TARGETS) &&
             (after == MTLRenderStageFragment) &&
             (before == MTLRenderStageFragment);
         if (![self _flushPendingIndexedDraws]) return;
@@ -25319,7 +25353,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     [self memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:after beforeStages:before];
 }
 - (void)textureBarrier {
-    [self memoryBarrierWithScope:MTLBarrierScopeRenderTargets
+    [self memoryBarrierWithScope:NM_V2_BARRIER_SCOPE_RENDER_TARGETS
                      afterStages:MTLRenderStageFragment
                     beforeStages:MTLRenderStageFragment];
 }
@@ -28017,7 +28051,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     [self memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:after beforeStages:before];
 }
 - (void)textureBarrier {
-    [self _push:^(NMV2RenderCommandEncoder *e) { [e textureBarrier]; }];
+    [self _push:^(NMV2RenderCommandEncoder *e) { nm_v2_msg_send_void(e, @selector(textureBarrier)); }];
 }
 - (void)endEncoding {
     _ended = YES;
@@ -28879,7 +28913,7 @@ static inline Class nm_v2_device_superclass(void) {
         return nil;
     }
     const BOOL wantRo = ((options & (1UL << 24)) != 0);
-    const BOOL isManaged = ((options & MTLResourceStorageModeMask) == MTLResourceStorageModeManaged);
+    const BOOL isManaged = ((options & MTLResourceStorageModeMask) == NM_V2_RESOURCE_STORAGE_MODE_MANAGED);
     int32_t rootRc = NM_V2_OK;
     NMV2NoCopyImportRoot *root = [st _acquireNoCopyRootForDevice:(id<MTLDevice>)self
                                                         pageBase:pageBase
