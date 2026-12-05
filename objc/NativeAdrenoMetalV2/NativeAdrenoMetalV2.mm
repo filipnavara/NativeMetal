@@ -29193,6 +29193,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     dispatch_once(&sDisableUbwcOnce, ^{
         const char *env = getenv("NATIVE_METAL_DISABLE_UBWC");
         sDisableUbwc = (env != nullptr && env[0] == '1');
+#if defined(NM_DEFAULT_CHIP_ID)
+        // Adreno 810 (gen8) bring-up: no UBWC until its compression (flag layout, fast-clear encoding) is verified on
+        // gen8; boot nm3 showed artifacts where transparent backgrounds were expected.
+        if (NM_DEFAULT_CHIP_ID == NM_ADRENO810_CHIP_ID) sDisableUbwc = YES;
+#endif
     });
 
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
