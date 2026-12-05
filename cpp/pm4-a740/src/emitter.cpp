@@ -155,7 +155,25 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
             g_pm4_last_tag = (i == 0u) ? "fb_pack_c0" : "fb_pack_c1";
             return false;
         }
-        if (gmem_plan) {
+        if (gmem_plan && IbWriter::kGen8) {
+            // gen8 (Mesa tu_emit_input_attachments<A8XX>): the address is the GMEM offset itself (no GMEM base) with
+            // tile mode 2; the line offset is the tile row; no array slice offset for one layer. Packed above with
+            // the GMEM-based address (the packer refuses 0), now patched in gen8's layout.
+            const uint64_t gmem_off = static_cast<uint64_t>(gmem_plan->color_gmem_offset[i]);
+            const uint32_t cpp = gmem_plan->color_cpp[i];
+            dst[0] = A8XX_TEX_MEMOBJ_0_BASE_LO(static_cast<uint32_t>(gmem_off));
+            dst[1] = (dst[1] & ~A8XX_TEX_MEMOBJ_1_BASE_HI__MASK) | A8XX_TEX_MEMOBJ_1_BASE_HI(0u);
+            dst[3] = (dst[3] & ~A8XX_TEX_MEMOBJ_3_SWAP__MASK) | A8XX_TEX_MEMOBJ_3_SWAP(WZYX);
+            if (att.pixel_format == NM_FMT_A1BGR5_UNORM) {
+                dst[3] = (dst[3] & ~A8XX_TEX_MEMOBJ_3_FMT__MASK) | A8XX_TEX_MEMOBJ_3_FMT(FMT6_5_5_5_1_UNORM);
+            }
+            dst[4] = (dst[4] & ~(A8XX_TEX_MEMOBJ_4_TILE_MODE__MASK | A8XX_TEX_MEMOBJ_4_FLAG)) |
+                     A8XX_TEX_MEMOBJ_4_TILE_MODE(TILE6_2);
+            dst[6] = (dst[6] & A8XX_TEX_MEMOBJ_6_MIPLVLS__MASK) |
+                     A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET(gmem_plan->bin_w * cpp * 8u) |
+                     A8XX_TEX_MEMOBJ_6_MIN_LINE_OFFSET(0u);
+            dst[7] = 0u;
+        } else if (gmem_plan) {
             // Patch word 0 for GMEM (TILE6_2 + WZYX; UBWC already 0 via NM_LAYOUT_LINEAR) and
             // clear DW3 array_pitch for 1-layer GMEM (matching Mesa tu_cmd_buffer.cc:2953).
             dst[0] = (dst[0] & ~(A6XX_TEX_MEMOBJ_0_TILE_MODE__MASK | A6XX_TEX_MEMOBJ_0_SWAP__MASK)) |
@@ -1901,7 +1919,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 // memoryless/transient color attachment run faster in SYSMEM + 3 MiB CCU
                                 // than replaying across 5..30+ GMEM tiles (closes R5 barrier-hoist gap).
                                 const bool a740_high_tile_color_early =
-                                    limits.chip_id == NM_ADRENO740_CHIP_ID &&
+                                    (limits.chip_id == NM_ADRENO740_CHIP_ID ||
+                                     limits.chip_id == NM_ADRENO810_CHIP_ID) &&  // the A810's 256 KiB tiles are smaller still
                                     !has_scissor_cmd && (plan.total_tiles > 4u) &&
                                     (early_draw_count >= 1u) &&
                                     any_persistent_color && !has_transient_color &&
@@ -3090,7 +3109,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             post_has_transient_ds_backed && !post_has_memoryless_ds &&
                             (pass_draw_count >= 32u);
                         const bool a740_high_tile_color_demote =
-                            limits.chip_id == NM_ADRENO740_CHIP_ID &&
+                            (limits.chip_id == NM_ADRENO740_CHIP_ID ||
+                                     limits.chip_id == NM_ADRENO810_CHIP_ID) &&  // the A810's 256 KiB tiles are smaller still
                             !sPreferGmemTiled1x &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                             !is_fb_fetch_pass &&

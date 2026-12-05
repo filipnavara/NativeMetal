@@ -17,6 +17,8 @@ GEN_SPECS = [
     ("adreno/a6xx.xml", "c-defines", "a6xx.xml.h"),
     ("adreno/a6xx.xml", "c-pack-structs", "a6xx-pack.xml.h"),
     ("adreno/a6xx_descriptors.xml", "c-defines", "a6xx_descriptors.xml.h"),
+    ("adreno/a8xx_descriptors.xml", "c-defines", "a8xx_descriptors.xml.h"),
+    ("adreno/a8xx_enums.xml", "c-defines", "a8xx_enums.xml.h"),
     ("adreno/a6xx_enums.xml", "c-defines", "a6xx_enums.xml.h"),
     ("adreno/a7xx_enums.xml", "c-defines", "a7xx_enums.xml.h"),
     ("adreno/a7xx_perfcntrs.xml", "c-defines", "a7xx_perfcntrs.xml.h"),

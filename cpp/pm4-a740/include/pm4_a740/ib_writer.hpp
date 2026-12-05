@@ -23,7 +23,7 @@ struct IbLimits {
     uint32_t max_relocs_per_ib = 1024;
     uint32_t max_segments = NM_MAX_IB_SEGMENTS_PER_SUBMIT;
     bool emit_ib1_preamble = true;
-    uint32_t chip_id = NM_ADRENO740_CHIP_ID;
+    uint32_t chip_id = NM_PM4_CHIP >= A8XX ? NM_ADRENO810_CHIP_ID : NM_ADRENO740_CHIP_ID;  // the build's generation
     bool enable_gmem_ib2 = false;
     bool skip_reloc_tables = false;
     uint64_t lrz_scratch_va = 0ULL;

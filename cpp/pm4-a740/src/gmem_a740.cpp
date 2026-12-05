@@ -1167,7 +1167,8 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
 
     bool dummy_dis = false;
     const auto gmem_hw_samples = map_gmem_samples(gmem_sample_count, dummy_dis);
-    const uint64_t gmem_va = NM_ADRENO740_GMEM_BASE + static_cast<uint64_t>(gmem_offset);
+    // gen8 addresses a TILE6_2 GMEM source by its offset alone (Mesa tu_clear_blit.cc: no gmem_base for A8XX).
+    const uint64_t gmem_va = (nm::pm4::IbWriter::kGen8 ? 0ULL : NM_ADRENO740_GMEM_BASE) + static_cast<uint64_t>(gmem_offset);
 
     // 1. r2d_coords (full render area; clipped per-tile by GRAS_A2D_SCISSOR + TPL1_A2D_WINDOW_OFFSET).
     const auto d_tl = GRAS_A2D_DEST_TL(NM_PM4_CHIP, .x = 0, .y = 0);
@@ -1339,8 +1340,9 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt(const NmRenderPassBeginPayload *rp,
                                          const NmRenderPassAttachmentDesc *resolve_colors,
                                          uint32_t resolve_mask,
                                          NmA740GmemTilePlan *out_plan) {
+    // The chip a build without a chip id plans for: its register generation's (the A810 for gen8).
     return nm_a740_plan_gmem_tiles_mrt_for_chip(
-        NM_ADRENO740_CHIP_ID, rp, resolve_colors, resolve_mask, out_plan);
+        NM_PM4_CHIP >= A8XX ? NM_ADRENO810_CHIP_ID : NM_ADRENO740_CHIP_ID, rp, resolve_colors, resolve_mask, out_plan);
 }
 
 NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
@@ -1468,16 +1470,18 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
 
     // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 A740 GMEM layout math:
     // tile_align_w = 96 (192 if 1bpp), tile_align_h = 32, gmem_align = 8 * 96 * 32 = 24576 B (0x6000).
-    uint32_t tile_align_w = NM_A740_TILE_ALIGN_W;
+    // Adreno 810 (freedreno_devices.py): tile_align 32 x 16, tile_max 16384, 256 KiB below its GMEM caches.
+    const bool a810 = (chip_id == NM_ADRENO810_CHIP_ID);
+    uint32_t tile_align_w = a810 ? NM_A810_TILE_ALIGN_W : NM_A740_TILE_ALIGN_W;
     uint32_t block_align_shift = 3u;
     if (min_cpp == 1u && (tile_align_w % 64u) != 0u) {
         tile_align_w *= 2u;
         block_align_shift -= 1u;
     }
-    const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
+    const uint32_t tile_align_h = a810 ? NM_A810_TILE_ALIGN_H : NM_A740_TILE_ALIGN_H;
     const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
-    const uint32_t usable_gmem_bytes =
-        (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES;
+    const uint32_t usable_gmem_bytes = a810 ? NM_A810_GMEM_USABLE_BYTES
+        : (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES;
     uint32_t gmem_blocks = usable_gmem_bytes / gmem_align;
 
     uint32_t rem_cpp = cpp_total;
@@ -1514,11 +1518,13 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
     // fitting within max_pixels and clamped to A740 tile_max_w (2016) x tile_max_h (2032).
     // Floor max_h down to a multiple of tile_align_h (32 -> max 2016, never 2032 % 32 == 16;
     // Mesa freedreno_devices.py:1079-1082 & tu_util.cc:296-304).
+    const uint32_t tile_max_w = a810 ? NM_A810_TILE_MAX_W : NM_A740_TILE_MAX_W;
+    const uint32_t tile_max_h = a810 ? NM_A810_TILE_MAX_H : NM_A740_TILE_MAX_H;
     const uint32_t max_w =
-        (std::min(NM_A740_TILE_MAX_W, align_up_u32(rp->render_width, tile_align_w)) / tile_align_w) *
+        (std::min(tile_max_w, align_up_u32(rp->render_width, tile_align_w)) / tile_align_w) *
         tile_align_w;
     const uint32_t max_h =
-        (std::min(NM_A740_TILE_MAX_H, align_up_u32(rp->render_height, tile_align_h)) / tile_align_h) *
+        (std::min(tile_max_h, align_up_u32(rp->render_height, tile_align_h)) / tile_align_h) *
         tile_align_h;
 
     uint32_t best_w = 0u;

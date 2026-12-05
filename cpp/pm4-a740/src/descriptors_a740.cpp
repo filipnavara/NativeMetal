@@ -535,6 +535,123 @@ bool map_swizzle_channel(uint8_t swiz, const enum a6xx_tex_swiz base[4], int ch_
 
 } // namespace
 
+// Adreno 810 (gen8, -DNM_PM4_CHIP=A8XX): gen8 reorders the texture, buffer and sampler descriptors (Mesa 85fda3b
+// fdl6_view_init<A8XX>, fdl6_buffer_view_init<A8XX>, tu_sampler.cc). The packers below build the A6XX layout and,
+// for gen8, translate it field by field, so the format, layout and UBWC logic stays shared.
+constexpr bool kDescGen8 = NM_PM4_CHIP >= A8XX;
+
+static uint32_t a8xx_swiz(uint32_t a6) {
+    // a6xx_tex_swiz X Y Z W ZERO ONE -> a8xx_tex_swiz
+    static const uint8_t map[8] = {A8XX_SWIZ_X, A8XX_SWIZ_Y, A8XX_SWIZ_Z, A8XX_SWIZ_W,
+                                   A8XX_SWIZ_ZERO, A8XX_SWIZ_ONE, A8XX_SWIZ_IDENTITY, A8XX_SWIZ_IDENTITY};
+    return map[a6 & 7u];
+}
+
+// buffer_iova: the exact first byte of a buffer descriptor (gen8 takes it unaligned, without a texel offset).
+[[maybe_unused]] static void a6xx_tex_desc_to_a8xx(uint32_t d[16], uint64_t buffer_iova, bool two_plane) {
+    const uint32_t d0 = d[0], d1 = d[1], d2 = d[2], d3 = d[3], d4 = d[4], d5 = d[5];
+    const uint32_t d6 = d[6], d7 = d[7], d8 = d[8], d9 = d[9], d10 = d[10];
+    const uint32_t tile = d0 & A6XX_TEX_MEMOBJ_0_TILE_MODE__MASK;
+    const bool srgb = (d0 & A6XX_TEX_MEMOBJ_0_SRGB) != 0u;
+    const uint32_t swizzle =
+        A8XX_TEX_MEMOBJ_3_SWIZ_X((enum a8xx_tex_swiz)a8xx_swiz((d0 & A6XX_TEX_MEMOBJ_0_SWIZ_X__MASK) >> A6XX_TEX_MEMOBJ_0_SWIZ_X__SHIFT)) |
+        A8XX_TEX_MEMOBJ_3_SWIZ_Y((enum a8xx_tex_swiz)a8xx_swiz((d0 & A6XX_TEX_MEMOBJ_0_SWIZ_Y__MASK) >> A6XX_TEX_MEMOBJ_0_SWIZ_Y__SHIFT)) |
+        A8XX_TEX_MEMOBJ_3_SWIZ_Z((enum a8xx_tex_swiz)a8xx_swiz((d0 & A6XX_TEX_MEMOBJ_0_SWIZ_Z__MASK) >> A6XX_TEX_MEMOBJ_0_SWIZ_Z__SHIFT)) |
+        A8XX_TEX_MEMOBJ_3_SWIZ_W((enum a8xx_tex_swiz)a8xx_swiz((d0 & A6XX_TEX_MEMOBJ_0_SWIZ_W__MASK) >> A6XX_TEX_MEMOBJ_0_SWIZ_W__SHIFT));
+    const uint32_t miplvls = (d0 & A6XX_TEX_MEMOBJ_0_MIPLVLS__MASK) >> A6XX_TEX_MEMOBJ_0_MIPLVLS__SHIFT;
+    const uint32_t samples = (d0 & A6XX_TEX_MEMOBJ_0_SAMPLES__MASK) >> A6XX_TEX_MEMOBJ_0_SAMPLES__SHIFT;
+    const uint32_t fmt = (d0 & A6XX_TEX_MEMOBJ_0_FMT__MASK) >> A6XX_TEX_MEMOBJ_0_FMT__SHIFT;
+    const uint32_t swap = (d0 & A6XX_TEX_MEMOBJ_0_SWAP__MASK) >> A6XX_TEX_MEMOBJ_0_SWAP__SHIFT;
+    const uint32_t width = (d1 & A6XX_TEX_MEMOBJ_1_WIDTH__MASK) >> A6XX_TEX_MEMOBJ_1_WIDTH__SHIFT;
+    const uint32_t height = (d1 & A6XX_TEX_MEMOBJ_1_HEIGHT__MASK) >> A6XX_TEX_MEMOBJ_1_HEIGHT__SHIFT;
+    const bool mutable_fmt = (d1 & A6XX_TEX_MEMOBJ_1_MUTABLEEN) != 0u;
+    const uint32_t struct_texels = (d2 & A6XX_TEX_MEMOBJ_2_STRUCTSIZETEXELS__MASK) >> A6XX_TEX_MEMOBJ_2_STRUCTSIZETEXELS__SHIFT;
+    const uint32_t pitchalign = (d2 & A6XX_TEX_MEMOBJ_2_PITCHALIGN__MASK) >> A6XX_TEX_MEMOBJ_2_PITCHALIGN__SHIFT;
+    const uint32_t pitch = (d2 & A6XX_TEX_MEMOBJ_2_PITCH__MASK) >> A6XX_TEX_MEMOBJ_2_PITCH__SHIFT;
+    const uint32_t type = (d2 & A6XX_TEX_MEMOBJ_2_TYPE__MASK) >> A6XX_TEX_MEMOBJ_2_TYPE__SHIFT;
+    const uint32_t layer_bytes = ((d3 & A6XX_TEX_MEMOBJ_3_ARRAY_PITCH__MASK) >> A6XX_TEX_MEMOBJ_3_ARRAY_PITCH__SHIFT) << 12u;
+    const uint32_t min_layer_bytes = ((d3 & A6XX_TEX_MEMOBJ_3_MIN_LAYERSZ__MASK) >> A6XX_TEX_MEMOBJ_3_MIN_LAYERSZ__SHIFT) << 12u;
+    const bool tile_all = (d3 & A6XX_TEX_MEMOBJ_3_TILE_ALL) != 0u;
+    const bool flag = (d3 & A6XX_TEX_MEMOBJ_3_FLAG) != 0u;
+    const uint64_t base = (uint64_t(d5 & A6XX_TEX_MEMOBJ_5_BASE_HI__MASK) << 32u) | (d4 & A6XX_TEX_MEMOBJ_4_BASE_LO__MASK);
+    const uint32_t depth = (d5 & A6XX_TEX_MEMOBJ_5_DEPTH__MASK) >> A6XX_TEX_MEMOBJ_5_DEPTH__SHIFT;
+    const uint32_t min_lod_fixed = (d6 & A6XX_TEX_MEMOBJ_6_MIN_LOD_CLAMP__MASK) >> A6XX_TEX_MEMOBJ_6_MIN_LOD_CLAMP__SHIFT;
+    const uint32_t plane_pitch = (d6 & A6XX_TEX_MEMOBJ_6_PLANE_PITCH__MASK) >> A6XX_TEX_MEMOBJ_6_PLANE_PITCH__SHIFT;
+    const uint64_t addr78 = (uint64_t(d8 & A6XX_TEX_MEMOBJ_8_FLAG_HI__MASK) << 32u) | (d7 & A6XX_TEX_MEMOBJ_7_FLAG_LO__MASK);
+    const uint32_t flag_layer_bytes =
+        ((d9 & A6XX_TEX_MEMOBJ_9_FLAG_BUFFER_ARRAY_PITCH__MASK) >> A6XX_TEX_MEMOBJ_9_FLAG_BUFFER_ARRAY_PITCH__SHIFT) << 6u;
+    const uint32_t flag_pitch_bytes =
+        ((d10 & A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_PITCH__MASK) >> A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_PITCH__SHIFT) << 6u;
+    const uint32_t flag_logw = (d10 & A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_LOGW__MASK) >> A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_LOGW__SHIFT;
+    const uint32_t flag_logh = (d10 & A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_LOGH__MASK) >> A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_LOGH__SHIFT;
+
+    std::memset(d, 0, NM_A740_BINDLESS_DESC_BYTES);
+    d[3] = A8XX_TEX_MEMOBJ_3_FMT((enum a6xx_format)fmt) | A8XX_TEX_MEMOBJ_3_SWAP((enum a3xx_color_swap)swap) | swizzle;
+    if (type == A6XX_TEX_BUFFER) {
+        d[0] = A8XX_TEX_MEMOBJ_0_INSTANCE_DESC_BASE_LO(static_cast<uint32_t>(buffer_iova));
+        d[1] = A8XX_TEX_MEMOBJ_1_BASE_HI(static_cast<uint32_t>(buffer_iova >> 32u)) |
+               A8XX_TEX_MEMOBJ_1_TYPE(A6XX_TEX_BUFFER) |
+               A8XX_TEX_MEMOBJ_1_STRUCTSIZETEXELS(struct_texels);
+        d[2] = A8XX_TEX_MEMOBJ_2_WIDTH(width) | A8XX_TEX_MEMOBJ_2_HEIGHT(height) | A8XX_TEX_MEMOBJ_2_SAMPLES(MSAA_ONE);
+        d[4] = A8XX_TEX_MEMOBJ_4_TILE_MODE(TILE6_LINEAR) | (srgb ? A8XX_TEX_MEMOBJ_4_SRGB : 0u);
+        return;
+    }
+    d[0] = A8XX_TEX_MEMOBJ_0_BASE_LO(static_cast<uint32_t>(base));
+    d[1] = A8XX_TEX_MEMOBJ_1_BASE_HI(static_cast<uint32_t>(base >> 32u)) |
+           A8XX_TEX_MEMOBJ_1_TYPE((enum a6xx_tex_type)type) | A8XX_TEX_MEMOBJ_1_DEPTH(depth);
+    d[2] = A8XX_TEX_MEMOBJ_2_WIDTH(width) | A8XX_TEX_MEMOBJ_2_HEIGHT(height) |
+           A8XX_TEX_MEMOBJ_2_SAMPLES((enum a3xx_msaa_samples)samples);
+    d[4] = A8XX_TEX_MEMOBJ_4_TILE_MODE((enum a6xx_tile_mode)tile) | (tile_all ? A8XX_TEX_MEMOBJ_4_TILE_ALL : 0u) |
+           (srgb ? A8XX_TEX_MEMOBJ_4_SRGB : 0u);
+    d[5] = mutable_fmt ? A8XX_TEX_MEMOBJ_5_MUTABLEEN : 0u;
+    d[6] = A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET(pitch * 8u) |  // in bits
+           A8XX_TEX_MEMOBJ_6_MIN_LINE_OFFSET(pitchalign) |
+           A8XX_TEX_MEMOBJ_6_MIPLVLS(miplvls);
+    if (two_plane) {
+        // Chroma plane: A6XX keeps it in BASE_U (dwords 7/8) with PLANE_PITCH; gen8 in dwords 4/5 with UV_PITCH.
+        d[4] |= A8XX_TEX_MEMOBJ_4_BASE_U_LO(static_cast<uint32_t>(addr78));
+        d[5] |= A8XX_TEX_MEMOBJ_5_BASE_U_HI(static_cast<uint32_t>(addr78 >> 32u));
+        d[9] = A8XX_TEX_MEMOBJ_9_UV_PITCH(plane_pitch);
+        return;
+    }
+    d[7] = A8XX_TEX_MEMOBJ_7_ARRAY_SLICE_OFFSET(layer_bytes) |
+           (type == A6XX_TEX_3D ? A8XX_TEX_MEMOBJ_7_MIN_ARRAY_SLIZE_OFFSET(min_layer_bytes) : 0u);
+    d[9] = (min_lod_fixed << A8XX_TEX_MEMOBJ_9_MIN_LOD_CLAMP__SHIFT) & A8XX_TEX_MEMOBJ_9_MIN_LOD_CLAMP__MASK;
+    if (flag) {
+        d[4] |= A8XX_TEX_MEMOBJ_4_FLAG | A8XX_TEX_MEMOBJ_4_FLAG_LO(static_cast<uint32_t>(addr78));
+        d[5] |= A8XX_TEX_MEMOBJ_5_FLAG_HI(static_cast<uint32_t>(addr78 >> 32u)) |
+                A8XX_TEX_MEMOBJ_5_FLAG_BUFFER_PITCH(flag_pitch_bytes);
+        d[8] = A8XX_TEX_MEMOBJ_8_FLAG_ARRAY_PITCH(flag_layer_bytes) |
+               A8XX_TEX_MEMOBJ_8_FLAG_BUFFER_LOGW(flag_logw) | A8XX_TEX_MEMOBJ_8_FLAG_BUFFER_LOGH(flag_logh);
+    }
+}
+
+[[maybe_unused]] static void a6xx_sampler_desc_to_a8xx(uint32_t d[16]) {
+    const uint32_t s0 = d[0], s1 = d[1], s2 = d[2];
+    auto f = [](uint32_t v, uint32_t mask, uint32_t shift) { return (v & mask) >> shift; };
+    d[0] = (s0 & A6XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR ? A8XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR : 0u) |
+           // A6XX's "no mips" (MIPFILTER_LINEAR_FAR) is gen8's MIPMAPING_DIS (Mesa uses it for its blit samplers).
+           (s1 & A6XX_TEX_SAMP_1_MIPFILTER_LINEAR_FAR ? A8XX_TEX_SAMP_0_MIPMAPING_DIS : 0u) |
+           (f(s0, A6XX_TEX_SAMP_0_XY_MAG__MASK, A6XX_TEX_SAMP_0_XY_MAG__SHIFT) << A8XX_TEX_SAMP_0_XY_MAG__SHIFT) |
+           (f(s0, A6XX_TEX_SAMP_0_XY_MIN__MASK, A6XX_TEX_SAMP_0_XY_MIN__SHIFT) << A8XX_TEX_SAMP_0_XY_MIN__SHIFT) |
+           (f(s0, A6XX_TEX_SAMP_0_WRAP_S__MASK, A6XX_TEX_SAMP_0_WRAP_S__SHIFT) << A8XX_TEX_SAMP_0_WRAP_S__SHIFT) |
+           (f(s0, A6XX_TEX_SAMP_0_WRAP_T__MASK, A6XX_TEX_SAMP_0_WRAP_T__SHIFT) << A8XX_TEX_SAMP_0_WRAP_T__SHIFT) |
+           (f(s0, A6XX_TEX_SAMP_0_WRAP_R__MASK, A6XX_TEX_SAMP_0_WRAP_R__SHIFT) << A8XX_TEX_SAMP_0_WRAP_R__SHIFT) |
+           (f(s0, A6XX_TEX_SAMP_0_LOD_BIAS__MASK, A6XX_TEX_SAMP_0_LOD_BIAS__SHIFT) << A8XX_TEX_SAMP_0_LOD_BIAS__SHIFT) |
+           (f(s0, A6XX_TEX_SAMP_0_ANISO__MASK, A6XX_TEX_SAMP_0_ANISO__SHIFT) << A8XX_TEX_SAMP_0_ANISO__SHIFT);
+    d[1] = (f(s1, A6XX_TEX_SAMP_1_MAX_LOD__MASK, A6XX_TEX_SAMP_1_MAX_LOD__SHIFT) << A8XX_TEX_SAMP_1_MAX_LOD__SHIFT) |
+           (f(s1, A6XX_TEX_SAMP_1_MIN_LOD__MASK, A6XX_TEX_SAMP_1_MIN_LOD__SHIFT) << A8XX_TEX_SAMP_1_MIN_LOD__SHIFT) |
+           (f(s2, A6XX_TEX_SAMP_2_REDUCTION_MODE__MASK, A6XX_TEX_SAMP_2_REDUCTION_MODE__SHIFT) << A8XX_TEX_SAMP_1_REDUCTION_MODE__SHIFT) |
+           (f(s1, A6XX_TEX_SAMP_1_COMPARE_FUNC__MASK, A6XX_TEX_SAMP_1_COMPARE_FUNC__SHIFT) << A8XX_TEX_SAMP_1_COMPARE_FUNC__SHIFT) |
+           (s2 & A6XX_TEX_SAMP_2_CHROMA_LINEAR ? A8XX_TEX_SAMP_1_CHROMA_LINEAR : 0u) |
+           (s1 & A6XX_TEX_SAMP_1_CUBEMAPSEAMLESSFILTOFF ? A8XX_TEX_SAMP_1_CUBEMAPSEAMLESSFILTOFF : 0u) |
+           (s1 & A6XX_TEX_SAMP_1_UNNORM_COORDS ? A8XX_TEX_SAMP_1_UNNORM_COORDS : 0u);
+    d[2] = (s2 & A6XX_TEX_SAMP_2_FASTBORDERCOLOREN ? A8XX_TEX_SAMP_2_FASTBORDERCOLOREN : 0u) |
+           (f(s2, A6XX_TEX_SAMP_2_FASTBORDERCOLOR__MASK, A6XX_TEX_SAMP_2_FASTBORDERCOLOR__SHIFT) << A8XX_TEX_SAMP_2_FASTBORDERCOLOR__SHIFT) |
+           (s2 & A6XX_TEX_SAMP_2_BCOLOR__MASK);
+    d[3] = 0u;
+}
+
 extern "C" {
 
 NmEmitStatus nm_a740_compute_linear_mip_layout_ex(uint32_t width0, uint32_t height0,
@@ -674,6 +791,7 @@ NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes
     out_dwords[8] = static_cast<uint32_t>((encoded_size >> 26u) & 0xFFFFFFFFULL);
     out_dwords[11] = static_cast<uint32_t>(gpu_va & 0xFFFFFFFFULL);
     out_dwords[12] = static_cast<uint32_t>((gpu_va >> 32u) & 0xFFFFFFFFULL);
+    if constexpr (kDescGen8) a6xx_tex_desc_to_a8xx(out_dwords, gpu_va, false);
     return NM_EMIT_OK;
 }
 
@@ -780,6 +898,7 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
             A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_BUFFER);
         out_dwords[4] = static_cast<uint32_t>(base_iova & 0xFFFFFFFFULL);
         out_dwords[5] = static_cast<uint32_t>((base_iova >> 32u) & 0x1FFFFULL);
+        if constexpr (kDescGen8) a6xx_tex_desc_to_a8xx(out_dwords, params->gpu_va, false);
         return NM_EMIT_OK;
     }
 
@@ -1053,6 +1172,7 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
                 A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_LOGH(ubwc.flag_logh);
         }
     }
+    if constexpr (kDescGen8) a6xx_tex_desc_to_a8xx(out_dwords, 0u, is_ycbcr_2plane);
     return NM_EMIT_OK;
 }
 
@@ -1113,6 +1233,7 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
         A6XX_TEX_SAMP_2_FASTBORDERCOLOREN |
         (params->chroma_linear ? A6XX_TEX_SAMP_2_CHROMA_LINEAR : 0u);
     out_dwords[3] = 0u;
+    if constexpr (kDescGen8) a6xx_sampler_desc_to_a8xx(out_dwords);
     return NM_EMIT_OK;
 }
 

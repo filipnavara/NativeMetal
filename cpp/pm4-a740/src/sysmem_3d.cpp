@@ -2761,7 +2761,7 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
         }
     }
 
-    std::pair<uint32_t, uint32_t> bunch[164];
+    std::pair<uint32_t, uint32_t> bunch[196];  // + gen8's per-viewport RB_VIEWPORT_ZCLAMP pairs
     size_t bunch_n = 0;
 
     // 1. GRAS_CL_VIEWPORT[idx] (XOFFSET, XSCALE, YOFFSET, YSCALE, ZOFFSET, ZSCALE)
@@ -2841,12 +2841,21 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
         const auto vzmax = GRAS_CL_VIEWPORT_ZCLAMP_MAX(NM_PM4_CHIP, idx, .gras_cl_viewport_zclamp_max = zmax);
         bunch[bunch_n++] = {vzmin.reg, static_cast<uint32_t>(vzmin.value)};
         bunch[bunch_n++] = {vzmax.reg, static_cast<uint32_t>(vzmax.value)};
+        if constexpr (IbWriter::kGen8) {
+            // gen8 has an RB depth clamp per viewport (Mesa tu6_emit_viewport<A8XX>: RB_VIEWPORT_ZCLAMP_{MIN,MAX}_REG).
+            const auto rzmin = RB_VIEWPORT_ZCLAMP_MIN_REG(NM_PM4_CHIP, idx, .rb_viewport_zclamp_min_reg = zmin);
+            const auto rzmax = RB_VIEWPORT_ZCLAMP_MAX_REG(NM_PM4_CHIP, idx, .rb_viewport_zclamp_max_reg = zmax);
+            bunch[bunch_n++] = {rzmin.reg, static_cast<uint32_t>(rzmin.value)};
+            bunch[bunch_n++] = {rzmax.reg, static_cast<uint32_t>(rzmax.value)};
+        }
     }
-    const auto rbzmin = RB_VIEWPORT_ZCLAMP_MIN(NM_PM4_CHIP, .rb_viewport_zclamp_min = rb_zmin);
-    const auto rbzmax = RB_VIEWPORT_ZCLAMP_MAX(NM_PM4_CHIP, .rb_viewport_zclamp_max = rb_zmax);
+    if constexpr (!IbWriter::kGen8) {
+        const auto rbzmin = RB_VIEWPORT_ZCLAMP_MIN(NM_PM4_CHIP, .rb_viewport_zclamp_min = rb_zmin);
+        const auto rbzmax = RB_VIEWPORT_ZCLAMP_MAX(NM_PM4_CHIP, .rb_viewport_zclamp_max = rb_zmax);
+        bunch[bunch_n++] = {rbzmin.reg, static_cast<uint32_t>(rbzmin.value)};
+        bunch[bunch_n++] = {rbzmax.reg, static_cast<uint32_t>(rbzmax.value)};
+    }
     const auto gb = GRAS_CL_GUARDBAND_CLIP_ADJ(NM_PM4_CHIP, .horz = gbh, .vert = gbv);
-    bunch[bunch_n++] = {rbzmin.reg, static_cast<uint32_t>(rbzmin.value)};
-    bunch[bunch_n++] = {rbzmax.reg, static_cast<uint32_t>(rbzmax.value)};
     bunch[bunch_n++] = {gb.reg, static_cast<uint32_t>(gb.value)};
 
     NmEmitStatus st = writer.emit_context_reg_bunch(bunch, bunch_n);
