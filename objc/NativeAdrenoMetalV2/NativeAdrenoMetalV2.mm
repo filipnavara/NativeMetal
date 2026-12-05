@@ -1293,6 +1293,15 @@ static NSError *nm_make_error(NSInteger code, NSString *msg) {
                            userInfo:@{NSLocalizedDescriptionKey: msg ?: @"NativeAdrenoMetalV2 error"}];
 }
 
+// Progress marker for UniXNU's Adreno740 driver: an IOServiceOpen with type 0x4147<value>, which the driver counts, shows in
+// its boot log report and refuses. It needs no connection, so it also traces a plugin that fails before opening one.
+static void nm_v2_kernel_mark(io_service_t port, uint32_t value) {
+    io_connect_t c = 0;
+    if (port && IOServiceOpen(port, mach_task_self(), 0x41470000u | (value & 0x7fffu), &c) == KERN_SUCCESS && c) {
+        IOServiceClose(c);
+    }
+}
+
 // Check sibling `NativeAdrenoMetal.publish` marker beside the bundle (Link Contract §1.2).
 static BOOL nm_check_publish_marker(void) {
     Dl_info info{};
@@ -1300,9 +1309,13 @@ static BOOL nm_check_publish_marker(void) {
         return YES;
     }
     NSString *exePath = [NSString stringWithUTF8String:info.dli_fname];
-    // .../GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
-    NSString *bundleDir = [[[exePath stringByDeletingLastPathComponent]
-        stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+    // macOS: .../GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
+    // iOS:   .../NativeAdrenoMetal.bundle/NativeAdrenoMetal (flat bundle)
+    // The marker sits beside the bundle in either layout: walk up to the .bundle directory.
+    NSString *bundleDir = [exePath stringByDeletingLastPathComponent];
+    while (bundleDir.length > 1 && ![bundleDir.pathExtension isEqualToString:@"bundle"]) {
+        bundleDir = [bundleDir stringByDeletingLastPathComponent];
+    }
     NSString *gpuBundlesDir = [bundleDir stringByDeletingLastPathComponent];
     NSString *marker = [gpuBundlesDir stringByAppendingPathComponent:@"NativeAdrenoMetal.publish"];
     if (access(marker.fileSystemRepresentation, F_OK) == 0) {
@@ -34006,14 +34019,19 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
         [keptShells addObject:self];
     }
 
+    nm_v2_kernel_mark(port, 0x4e01);  // 'N' 1: NativeMetal initWithAcceleratorPort: entered
     if (!port || !nm_check_publish_marker()) {
+        nm_v2_kernel_mark(port, 0x4e02);  // no publish marker beside the bundle
         return nil;
     }
     NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
     if (!state) {
+        nm_v2_kernel_mark(port, 0x4e03);  // device state (transport open, device info) failed
         return nil;
     }
-    return (NativeAdrenoMetalDevice *)nm_v2_make_metal_device(state);
+    id device = nm_v2_make_metal_device(state);
+    nm_v2_kernel_mark(port, device ? 0x4e04 : 0x4e05);  // device published / wrapping failed
+    return (NativeAdrenoMetalDevice *)device;
 }
 
 @end
