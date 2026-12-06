@@ -498,6 +498,11 @@ int main(int argc, char **argv) {
             used_synthetic_fc = true;
         }
         status_hist[static_cast<int>(st)]++;
+        if (const char *v = std::getenv("NM_PRECOMPILE_VERBOSE"); v && v[0] == '1') {
+            std::fprintf(stderr, "fn %s stage=%u st=%d fc=%s err=%s\n", fns[i].name, (unsigned)fns[i].stage,
+                         static_cast<int>(st), used_synthetic_fc ? "synthetic" : "none",
+                         (st != NM_AIR_OK && sh.error_detail_utf8) ? sh.error_detail_utf8 : "");
+        }
         if (st == NM_AIR_OK) {
             ++pass;
             if (used_synthetic_fc) {
