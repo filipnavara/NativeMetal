@@ -459,6 +459,9 @@ int main(int argc, char **argv) {
             ++skipped_visible;
             continue;
         }
+        if (const char *only = std::getenv("NM_PRECOMPILE_ONLY"); only && only[0] && std::strcmp(only, fns[i].name) != 0) {
+            continue;
+        }
         fn_stage_by_name[fns[i].name] = fns[i].stage;
         ++total_entries;
 
