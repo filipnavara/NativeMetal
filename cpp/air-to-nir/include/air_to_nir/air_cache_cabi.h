@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(5) /* v5: NmAirReflection max_waves + CS barrier occupancy flag */
+#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(6) /* v6: FS color NaN/Inf sanitize; v5: NmAirReflection max_waves + CS barrier occupancy flag */
 #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
 #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
 

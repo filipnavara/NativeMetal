@@ -478,6 +478,38 @@ nir_mem_access_size_align nm_ssbo_no8bit_size_align(nir_intrinsic_op intrin,
     return nir_mem_access_size_align{1u, 32u, 4u, nir_mem_access_shift_method_scalar};
 }
 
+// Apple GPUs write finite colors where Metal's fast math produced NaN (e.g. an unpremultiply at
+// alpha 0); Adreno stores the NaN/Inf, and half-float Core Animation targets then spread it through
+// blurs as black/white blocks. Fragment color outputs: NaN -> 0, +-Inf -> +-max finite half.
+static bool sanitize_frag_color_output(nir_builder *b, nir_intrinsic_instr *intr, void *) {
+    if (intr->intrinsic != nir_intrinsic_store_output) return false;
+    const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+    if (sem.location < FRAG_RESULT_DATA0) return false;
+    if (nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) != nir_type_float) return false;
+    nir_def *v = intr->src[0].ssa;
+    b->cursor = nir_before_instr(&intr->instr);
+    const uint32_t saved_fp = b->fp_math_ctrl;
+    b->fp_math_ctrl = nir_fp_exact | nir_fp_preserve_sz_inf_nan;  // keep v != v from being folded to false
+    const double lim = (v->bit_size == 16) ? 65504.0 : 3.0e38;
+    nir_def *zero = nir_imm_floatN_t(b, 0.0, v->bit_size);
+    nir_def *clean = nir_bcsel(b, nir_fneu(b, v, v), zero, v);
+    clean = nir_fmin(b, nir_fmax(b, clean, nir_imm_floatN_t(b, -lim, v->bit_size)),
+                     nir_imm_floatN_t(b, lim, v->bit_size));
+    b->fp_math_ctrl = saved_fp;
+    nir_src_rewrite(&intr->src[0], clean);
+    return true;
+}
+
+void sanitize_frag_color_outputs(nir_shader *nir) {
+    if (nir->info.stage != MESA_SHADER_FRAGMENT) return;
+    static const bool sOff = []() {
+        const char *e = getenv("NATIVE_METAL_KEEP_NAN_OUTPUTS");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    if (sOff) return;
+    nir_shader_intrinsics_pass(nir, sanitize_frag_color_output, nir_metadata_control_flow, nullptr);
+}
+
 void lower_ssbo_sub16_and_unaligned(nir_shader *nir) {
     nir_lower_mem_access_bit_sizes_options opts{};
     opts.callback = nm_ssbo_no8bit_size_align;
@@ -574,6 +606,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         return res;
     }
     lower_ssbo_sub16_and_unaligned(nir);
+    sanitize_frag_color_outputs(nir);
 #ifndef NDEBUG
     nir_validate_shader(nir, "air-to-nir post-frontend");
 #endif
