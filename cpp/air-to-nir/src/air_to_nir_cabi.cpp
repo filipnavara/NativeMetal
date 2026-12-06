@@ -218,22 +218,14 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     // (driver_params_ubo & alias.rt) so emitted IR3 matches NativeMetal's PM4 state contract
     // while keeping all other FD750 ISA/hardware properties intact.
     ctx->dev_info.props.load_shader_consts_via_preamble = false;
+    // gen8 (Adreno 810) exception: ST6_CONSTANTS immediates do not reliably reach every wave, so the
+    // ir3 preamble also writes them (UniXNU Mesa patch ir3-a810-immediates-via-preamble).
     ctx->dev_info.props.has_alias_rt = false;
     if (chip_id == NM_AIR_CHIP_ADRENO_750 || chip_id == NM_AIR_CHIP_ADRENO_810) {
         // On Adreno 750 (a7xx_gen3), Mesa pairs early_preamble with load_shader_consts_via_preamble
         // (zero ST6_CONSTANTS). Because NativeMetal uploads immediates/driver-params via ST6_CONSTANTS
         // and updates SP_GFX_BINDLESS_BASE across draws of the same PSO, use standard wave-0 preambles.
         ctx->dev_info.props.has_early_preamble = false;
-    }
-    if (chip_id == NM_AIR_CHIP_ADRENO_810) {
-        // A810 bring-up test: scalar ALU results skip both delay slots and (ss) in ir3; without the scalar ALU
-        // shared-register values take the guarded paths. NATIVE_METAL_A810_SALU=0 disables it (scalar ALU on by default since nm16).
-        const char *e = std::getenv("NATIVE_METAL_A810_SALU");
-        if (e && e[0] == '0') ctx->dev_info.props.has_scalar_alu = false;
-        // A810 test: branch on full predicates (p0) instead of the uniform ones (up0) a7xx gen3 uses for uniform
-        // conditions. NATIVE_METAL_A810_SPRED=1 keeps uniform predicates.
-        const char *sp = std::getenv("NATIVE_METAL_A810_SPRED");
-        if (!(sp && sp[0] != '\0' && sp[0] != '0')) ctx->dev_info.props.has_scalar_predicates = false;
     }
     struct ir3_compiler_options opts{};
     opts.disable_cache = true;
@@ -262,29 +254,6 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         // e.g. MPSMatrix::f16f32f32MatrixMultiplyNN_NonApple) and calls abort(). Falling back to
         // standard ir3_BR avoids the RA crash cleanly and thread-safely at compiler init.
         ctx->ir3->has_predication = false;
-    }
-    if (ctx->ir3->gen >= 8) {
-        // A810 bring-up test: Mesa treats the gen8 shader ISA as gen7 apart from its default delays (3/6/2).
-        // Corruption that moves with unrelated code changes looks like a forwarding hazard, so schedule
-        // conservatively. NATIVE_METAL_A810_DELAYS=0 restores the values above.
-        const char *e = std::getenv("NATIVE_METAL_A810_DELAYS");
-        if (!(e && e[0] == '0')) {
-            ctx->ir3->delay_slots.alu_to_alu = 6;
-            ctx->ir3->delay_slots.non_alu = 10;
-            ctx->ir3->delay_slots.cat3_src2_read = 0;
-        }
-        // A810 bring-up test: (sy)+(ss) after every cat5/cat6 and nops before every instruction, so missing
-        // sync flags on gen8 drop out. NATIVE_METAL_A810_FULLSYNC=0 disables.
-        const char *fs = std::getenv("NATIVE_METAL_A810_FULLSYNC");
-        if (!(fs && fs[0] == '0')) {
-            ir3_shader_debug = (enum ir3_shader_debug)(ir3_shader_debug | IR3_DBG_FULLSYNC | IR3_DBG_FULLNOP);
-        }
-        // A810 test: no shader preamble (uniform loads and branch conditions stay in the main shader).
-        // NATIVE_METAL_A810_PREAMBLE=1 keeps it.
-        const char *pre = std::getenv("NATIVE_METAL_A810_PREAMBLE");
-        if (!(pre && pre[0] != '\0' && pre[0] != '0')) {
-            ir3_shader_debug = (enum ir3_shader_debug)(ir3_shader_debug | IR3_DBG_NOPREAMBLE);
-        }
     }
     glsl_type_singleton_init_or_ref();
 #endif

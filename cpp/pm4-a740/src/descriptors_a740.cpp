@@ -9,7 +9,6 @@
 #include "pm4_a740/ubwc_a740.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -1195,14 +1194,8 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
         (params->min_filter == NM_A740_FILTER_LINEAR)
             ? (use_aniso ? A6XX_TEX_ANISO : A6XX_TEX_LINEAR)
             : A6XX_TEX_NEAREST;
-    // A810 bring-up test: NATIVE_METAL_A810_MIPS=1 restores mip sampling; otherwise every gen8 sampler reads level 0 only.
-    static const bool sForceLevel0 = []() {
-        if (!kDescGen8) return false;
-        const char *e = getenv("NATIVE_METAL_A810_MIPS");
-        return !(e && e[0] != '\0' && e[0] != '0');
-    }();
-    const bool mip_linear = !sForceLevel0 && (params->mip_filter == NM_A740_MIP_LINEAR);
-    const bool mip_none = sForceLevel0 || (params->mip_filter == NM_A740_MIP_NONE);
+    const bool mip_linear = (params->mip_filter == NM_A740_MIP_LINEAR);
+    const bool mip_none = (params->mip_filter == NM_A740_MIP_NONE);
 
     const float min_lod = std::clamp(params->lod_min_clamp, 0.0f, 15.996f);
     const float max_lod = mip_none ? 0.0f : std::clamp(params->lod_max_clamp, min_lod, 15.996f);

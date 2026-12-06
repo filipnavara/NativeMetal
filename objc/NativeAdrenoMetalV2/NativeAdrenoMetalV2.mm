@@ -1099,20 +1099,9 @@ static void nm_v2_table_row(const char *text) {
     os_unfair_lock_unlock(&sLock);
 }
 
-// Signature rows come only from the process under study (test: MercuryPoster), so other processes' rows do not
-// evict its rows from the 40 hashed table slots. Error rows still come from every process.
-static bool nm_v2_table_focus(void) {
-    static int sFocus = -1;
-    if (sFocus < 0) {
-        const char *prog = getprogname();
-        sFocus = (prog && strstr(prog, "MercuryPoster")) ? 1 : 0;
-    }
-    return sFocus == 1;
-}
-
 // First sighting per process of each distinct signature (render pass / copy / mipmap shape) goes to the table.
 static void nm_v2_table_once(const char *fmt, ...) {
-    if (!gNmV2TablePort.load(std::memory_order_relaxed) || !fmt || !nm_v2_table_focus()) return;
+    if (!gNmV2TablePort.load(std::memory_order_relaxed) || !fmt) return;
     char sig[96];
     va_list ap;
     va_start(ap, fmt);
@@ -26308,14 +26297,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                    message:@"draw issued without valid compiled render pipeline state"];
         return NO;
     }
-    if (gNmV2TablePort.load(std::memory_order_relaxed) && nm_v2_table_focus()) {
-        // Test: which pipelines MercuryPoster draws with, and with which viewport.
-        NSString *vsN = _pipeline->_vertexFunction ? _pipeline->_vertexFunction->_name : nil;
-        NSString *fsN = _pipeline->_fragmentFunction ? _pipeline->_fragmentFunction->_name : nil;
-        const MTLViewport vp = _viewportCount ? _slots->viewports[0] : MTLViewport{};
-        nm_v2_table_once("D %.26s|%.26s vp%d,%d %dx%d", vsN ? vsN.UTF8String : "-", fsN ? fsN.UTF8String : "-",
-                         (int)vp.originX, (int)vp.originY, (int)vp.width, (int)vp.height);
-    }
 
     NmV2DrawBundle bnd{};
     NmV2RenderPipelineDesc pipeDesc{};
@@ -26667,27 +26648,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                         chosenResVal = chosenTbuf->_res;
                         va = chosenTbuf->_res.gpu_va + chosenOff;
                     }
-                    if (isUbo && gNmV2TablePort.load(std::memory_order_relaxed) && nm_v2_table_focus() &&
-                        _pipeline && _pipeline->_fragmentFunction &&
-                        [_pipeline->_fragmentFunction->_name hasPrefix:@"celosia"]) {
-                        // Test: dump the uniform bytes Celosia draws with (up to three rows of 32 bytes per slot).
-                        static std::atomic<uint32_t> sDumps{0};
-                        const uint8_t *cpu = nullptr;
-                        if (chosenBuf) cpu = (const uint8_t *)[chosenBuf contents];
-                        else if (chosenTbuf) cpu = (const uint8_t *)chosenTbuf->_res.cpu_ptr;
-                        if (cpu && sDumps.load(std::memory_order_relaxed) < 8u) {
-                            cpu += chosenOff;
-                            for (uint32_t row = 0; row < 3u && row * 32u < sz; ++row) {
-                                char hex[68];
-                                size_t hn = 0;
-                                for (uint32_t k = row * 32u; k < sz && k < row * 32u + 32u; ++k) {
-                                    hn += (size_t)snprintf(hex + hn, sizeof(hex) - hn, "%02x", cpu[k]);
-                                }
-                                nm_v2_table_once("U%u.%u %llu %s", slot, row, (unsigned long long)sz, hex);
-                            }
-                            sDumps.fetch_add(1u, std::memory_order_relaxed);
-                        }
-                    }
                     const NmEmitStatus pst = (isUbo && chosenBuf)
                         ? nm_v2_pack_ubo_or_stage(_cmdBuf->_device, _cmdBuf, chosenBuf, chosenOff, sz,
                                                   slotPtr(NM_A740_SLOT_BUFFER_BASE + slot), &chosenResVal,
@@ -26713,15 +26673,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 __unsafe_unretained NMV2Texture *tex =
                     (texs && texs[t]) ? texs[t] : ((fallbackTexs && fallbackTexs[t]) ? fallbackTexs[t] : nil);
                 if (!tex) return YES;
-                if (gNmV2TablePort.load(std::memory_order_relaxed) && nm_v2_table_focus()) {
-                    NSString *fsName = _pipeline && _pipeline->_fragmentFunction ? _pipeline->_fragmentFunction->_name : nil;
-                    nm_v2_table_once("T %.22s s%u%s f%lu t%lu %lux%lu m%lu n%lu l%u%s%s", fsName ? fsName.UTF8String : "-",
-                                     t, (texs && texs[t]) ? "" : "fb", (unsigned long)tex->_desc.pixelFormat,
-                                     (unsigned long)tex->_desc.textureType, (unsigned long)tex->_desc.width,
-                                     (unsigned long)tex->_desc.height, (unsigned long)tex->_desc.mipmapLevelCount,
-                                     (unsigned long)tex->_desc.sampleCount, (unsigned)tex->_layout,
-                                     tex->_parentTexture ? " v" : "", tex.iosurface ? " io" : "");
-                }
                 if (![tex _packA740Descriptor:slotPtr(NM_A740_SLOT_TEXTURE_BASE + t)]) {
                     nm_v2_oslog_err("gfx.packTexDesc FAIL set=%u slot=%u fmt=%u mtlFmt=%lu type=%lu %lux%lu stride=%lu va=0x%llx lay=%u",
                                     bindlessSlot, t, (unsigned)tex->_nmPixelFormat,

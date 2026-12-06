@@ -303,32 +303,6 @@ bool exceeds_ir3_spill_matrix_budget(const nir_shader *nir,
     return false;
 }
 
-// A810 test: fragment-shader undefs become magenta (1, 0, 1, 1) so a path that leaves the colour undefined shows
-// on screen. NATIVE_METAL_UNDEF_MAGENTA=0 disables it.
-static void nm_test_undef_magenta(nir_shader *nir) {
-    if (nir->info.stage != MESA_SHADER_FRAGMENT) return;
-    if (const char *e = std::getenv("NATIVE_METAL_UNDEF_MAGENTA"); e && e[0] == '0') return;
-    nir_foreach_function_impl(impl, nir) {
-        nir_builder b = nir_builder_create(impl);
-        nir_foreach_block(block, impl) {
-            nir_foreach_instr_safe(instr, block) {
-                if (instr->type != nir_instr_type_undef) continue;
-                nir_undef_instr *u = nir_instr_as_undef(instr);
-                const unsigned bits = u->def.bit_size;
-                if ((bits != 16 && bits != 32) || u->def.num_components > 4) continue;
-                b.cursor = nir_before_instr(instr);
-                nir_def *c[4];
-                const double v[4] = {1.0, 0.0, 1.0, 1.0};
-                for (unsigned i = 0; i < u->def.num_components && i < 4; ++i) c[i] = nir_imm_floatN_t(&b, v[i], bits);
-                nir_def *rep = nir_vec(&b, c, u->def.num_components);
-                nir_def_rewrite_uses(&u->def, rep);
-                nir_instr_remove(instr);
-            }
-        }
-        nir_progress(true, impl, nir_metadata_none);
-    }
-}
-
 bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
     promote_readonly_ssbo_can_reorder(nir);
     mark_readonly_global_loads(nir);
@@ -343,7 +317,6 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
     nir_opt_combine_stores(nir, nir_var_all);
     nir_lower_vars_to_ssa(nir);
     nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
-    nm_test_undef_magenta(nir);
 
     nir_lower_system_values(nir);
     if (nir->info.stage == MESA_SHADER_COMPUTE) {
