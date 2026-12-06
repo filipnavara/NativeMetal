@@ -1069,6 +1069,36 @@ static os_log_t nm_v2_os_log(void) {
     return sLog;
 }
 
+// UniXNU boot-log text table (Adreno740 driver, 48 rows of 95 characters, written into each log snapshot as
+// "[metal table]"): open type 0x4147C000|row starts a row, 0x41478000|c1<<7|c2 appends two 7-bit characters.
+// Driver errors are mirrored there because the unified log is not readable from a pulled boot log.
+static std::atomic<uint32_t> gNmV2TablePort{0};
+static void nm_v2_table_open(uint32_t value) {
+    const io_service_t port = (io_service_t)gNmV2TablePort.load(std::memory_order_relaxed);
+    io_connect_t c = 0;
+    if (port && IOServiceOpen(port, mach_task_self(), 0x41470000u | (value & 0xffffu), &c) == KERN_SUCCESS && c) {
+        IOServiceClose(c);
+    }
+}
+static void nm_v2_table_row(const char *text) {
+    if (!text || !gNmV2TablePort.load(std::memory_order_relaxed)) return;
+    static os_unfair_lock sLock = OS_UNFAIR_LOCK_INIT;
+    uint32_t h = 2166136261u;
+    for (const char *c = text; *c; ++c) h = (h ^ (uint8_t)*c) * 16777619u;
+    char line[96];
+    const char *prog = getprogname();
+    snprintf(line, sizeof(line), "%.12s %s", prog ? prog : "?", text);
+    os_unfair_lock_lock(&sLock);
+    nm_v2_table_open(0xC000u | (8u + h % 40u));
+    for (size_t i = 0; line[i]; i += 2) {
+        const uint32_t c1 = (uint8_t)line[i] & 0x7fu;
+        const uint32_t c2 = line[i + 1] ? ((uint8_t)line[i + 1] & 0x7fu) : 0u;
+        nm_v2_table_open(0x8000u | (c1 << 7) | c2);
+        if (!line[i + 1]) break;
+    }
+    os_unfair_lock_unlock(&sLock);
+}
+
 static void nm_v2_oslog_err(const char *fmt, ...) {
     static std::atomic<uint32_t> sOsLogCount{0};
     const uint32_t seq = sOsLogCount.fetch_add(1u, std::memory_order_relaxed);
@@ -1081,6 +1111,7 @@ static void nm_v2_oslog_err(const char *fmt, ...) {
     if (n <= 0) return;
     // Driver messages carry formats, sizes, selectors and error text only, so they are public.
     os_log(nm_v2_os_log(), "nmv2-err #%u: %{public}s", seq, msg);
+    nm_v2_table_row(msg);
 }
 
 // Log each distinct (code, message) error once per process, so a refusal is visible even when the
@@ -1214,6 +1245,10 @@ static constexpr BOOL kNMV2AllowNullAcceleratorPort = NO;
     if (!self || (!port && !kNMV2AllowNullAcceleratorPort)) return nil;
     if (port) IOObjectRetain(port);
     _acceleratorPort = port;
+    if (port) {
+        uint32_t none = 0u;
+        if (gNmV2TablePort.compare_exchange_strong(none, (uint32_t)port)) IOObjectRetain(port);
+    }
     _didModifyFastLock = OS_UNFAIR_LOCK_INIT;
     _liveShadowRootCount.store(0u, std::memory_order_relaxed);
     _hasFaultedDirectRanges.store(false, std::memory_order_relaxed);
