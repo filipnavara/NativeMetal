@@ -26308,6 +26308,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                    message:@"draw issued without valid compiled render pipeline state"];
         return NO;
     }
+    if (gNmV2TablePort.load(std::memory_order_relaxed) && nm_v2_table_focus()) {
+        // Test: which pipelines MercuryPoster draws with, and with which viewport.
+        NSString *vsN = _pipeline->_vertexFunction ? _pipeline->_vertexFunction->_name : nil;
+        NSString *fsN = _pipeline->_fragmentFunction ? _pipeline->_fragmentFunction->_name : nil;
+        const MTLViewport vp = _viewportCount ? _slots->viewports[0] : MTLViewport{};
+        nm_v2_table_once("D %.26s|%.26s vp%d,%d %dx%d", vsN ? vsN.UTF8String : "-", fsN ? fsN.UTF8String : "-",
+                         (int)vp.originX, (int)vp.originY, (int)vp.width, (int)vp.height);
+    }
 
     NmV2DrawBundle bnd{};
     NmV2RenderPipelineDesc pipeDesc{};
