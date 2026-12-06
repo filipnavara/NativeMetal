@@ -5070,7 +5070,34 @@ private:
                 if (tp.kind == PtrKind::Selected && tp.sel_cond && tp.sel_true && tp.sel_false) {
                     return nir_bcsel(&b_, tp.sel_cond, self(self, *tp.sel_true), self(self, *tp.sel_false));
                 }
-                return nir_imm_bool(&b_, tp.is_null_tex || tp.kind == PtrKind::Invalid || tp.kind == PtrKind::PredicatedOff);
+                if (tp.is_null_tex || tp.kind == PtrKind::Invalid || tp.kind == PtrKind::PredicatedOff) {
+                    return nir_imm_true(&b_);
+                }
+                if (tp.kind != PtrKind::Texture) return nir_imm_false(&b_);
+                // A texture argument the app left unbound is a zeroed descriptor (the driver zero-fills every
+                // reflected slot it has nothing for), whose size query returns 0. Without this runtime check
+                // optional textures (MercuryPoster's Celosia darkTex / *Tex2) are always sampled.
+                uint32_t d = 2u;
+                bool arr = false;
+                parse_tex_dim_from_intrinsic(name, d, arr);
+                enum glsl_sampler_dim gd = tex_dim_to_glsl(d);
+                if (opts_.single_sample && gd == GLSL_SAMPLER_DIM_MS) gd = GLSL_SAMPLER_DIM_2D;
+                const bool has_lod = (gd != GLSL_SAMPLER_DIM_MS && gd != GLSL_SAMPLER_DIM_BUF);
+                nir_tex_instr *tex = nir_tex_instr_create(b_.shader, (opts_.bindless ? 1u : 0u) + (has_lod ? 1u : 0u));
+                tex->op = nir_texop_txs;
+                tex->sampler_dim = gd;
+                tex->is_array = arr;
+                tex->dest_type = nir_type_uint32;
+                unsigned si = 0;
+                if (opts_.bindless) {
+                    tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(tp));
+                } else {
+                    tex->texture_index = tp.metal_index;
+                }
+                if (has_lod) tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0));
+                nir_def_init(&tex->instr, &tex->def, nir_tex_instr_dest_size(tex), 32);
+                nir_builder_instr_insert(&b_, &tex->instr);
+                return nir_ieq_imm(&b_, nir_channel(&b_, &tex->def, 0), 0);
             };
             if (!args.empty() && args[0].is_ptr) {
                 out.ssa = eval_tex_is_null(eval_tex_is_null, args[0].ptr);
