@@ -1099,6 +1099,29 @@ static void nm_v2_table_row(const char *text) {
     os_unfair_lock_unlock(&sLock);
 }
 
+// First sighting per process of each distinct signature (render pass / copy / mipmap shape) goes to the table.
+static void nm_v2_table_once(const char *fmt, ...) {
+    if (!gNmV2TablePort.load(std::memory_order_relaxed) || !fmt) return;
+    char sig[96];
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(sig, sizeof(sig), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    uint64_t h = 1469598103934665603ULL;
+    for (const char *c = sig; *c; ++c) h = (h ^ (uint8_t)*c) * 1099511628211ULL;
+    static os_unfair_lock sLock = OS_UNFAIR_LOCK_INIT;
+    static uint64_t sSeen[256];
+    static uint32_t sCount = 0;
+    BOOL fresh = NO;
+    os_unfair_lock_lock(&sLock);
+    BOOL seen = NO;
+    for (uint32_t i = 0; i < sCount && !seen; ++i) seen = (sSeen[i] == h);
+    if (!seen && sCount < 256u) { sSeen[sCount++] = h; fresh = YES; }
+    os_unfair_lock_unlock(&sLock);
+    if (fresh) nm_v2_table_row(sig);
+}
+
 static void nm_v2_oslog_err(const char *fmt, ...) {
     static std::atomic<uint32_t> sOsLogCount{0};
     const uint32_t seq = sOsLogCount.fetch_add(1u, std::memory_order_relaxed);
@@ -20531,6 +20554,23 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     return [self parallelRenderCommandEncoderWithDescriptor:descriptor];
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
+    if (desc && gNmV2TablePort.load(std::memory_order_relaxed)) {
+        char att[80] = "";
+        size_t at = 0;
+        for (NSUInteger i = 0; i < 4 && at + 24 < sizeof(att); ++i) {
+            MTLRenderPassColorAttachmentDescriptor *ca = desc.colorAttachments[i];
+            id<MTLTexture> t = ca.texture;
+            if (!t) continue;
+            at += (size_t)snprintf(att + at, sizeof(att) - at, " c%lu f%lu %lux%lu L%luS%lu n%lu m%lu%s%s",
+                                   (unsigned long)i, (unsigned long)t.pixelFormat, (unsigned long)t.width,
+                                   (unsigned long)t.height, (unsigned long)ca.loadAction, (unsigned long)ca.storeAction,
+                                   (unsigned long)t.sampleCount, (unsigned long)t.storageMode,
+                                   t.iosurface ? " io" : "", t.parentTexture ? " v" : "");
+        }
+        id<MTLTexture> dt = desc.depthAttachment.texture ?: desc.stencilAttachment.texture;
+        nm_v2_table_once("P%s%s rt%lux%lu", att, dt ? " ds" : "",
+                         (unsigned long)desc.renderTargetWidth, (unsigned long)desc.renderTargetHeight);
+    }
     if (!desc || !_batch) {
         NMV2_LOCK(self) {
             _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"renderCommandEncoderWithDescriptor: invalid descriptor or batch");
@@ -22027,6 +22067,17 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
        destinationSlice:(NSUInteger)destinationSlice
        destinationLevel:(NSUInteger)destinationLevel
       destinationOrigin:(MTLOrigin)destinationOrigin {
+    if (sourceTexture && destinationTexture)
+        nm_v2_table_once("C f%lu>f%lu %lux%lu>%lux%lu o%lu,%lu>%lu,%lu z%lux%lu l%lu>%lu m%lu>%lu%s",
+                         (unsigned long)sourceTexture.pixelFormat, (unsigned long)destinationTexture.pixelFormat,
+                         (unsigned long)sourceTexture.width, (unsigned long)sourceTexture.height,
+                         (unsigned long)destinationTexture.width, (unsigned long)destinationTexture.height,
+                         (unsigned long)sourceOrigin.x, (unsigned long)sourceOrigin.y,
+                         (unsigned long)destinationOrigin.x, (unsigned long)destinationOrigin.y,
+                         (unsigned long)sourceSize.width, (unsigned long)sourceSize.height,
+                         (unsigned long)sourceLevel, (unsigned long)destinationLevel,
+                         (unsigned long)sourceTexture.storageMode, (unsigned long)destinationTexture.storageMode,
+                         sourceTexture.iosurface ? " sio" : "");
     if (![sourceTexture isKindOfClass:[NMV2Texture class]] ||
         ![destinationTexture isKindOfClass:[NMV2Texture class]] ||
         !_cmdBuf || !_cmdBuf->_batch || sourceSize.width == 0 || sourceSize.height == 0 ||
@@ -23598,6 +23649,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
  destinationBytesPerImage:destinationBytesPerImage options:MTLBlitOptionNone];
 }
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
+    if (texture) nm_v2_table_once("M f%lu %lux%lu lv%lu m%lu", (unsigned long)texture.pixelFormat,
+                                  (unsigned long)texture.width, (unsigned long)texture.height,
+                                  (unsigned long)texture.mipmapLevelCount, (unsigned long)texture.storageMode);
     if (![texture isKindOfClass:[NMV2Texture class]] || !_cmdBuf || !_cmdBuf->_batch) return;
     NMV2Texture *tex = (NMV2Texture *)texture;
     if (tex->_gpuReadOnly || tex->_isImmutableGpuRo) {
