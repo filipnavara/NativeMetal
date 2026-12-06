@@ -227,9 +227,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     }
     if (chip_id == NM_AIR_CHIP_ADRENO_810) {
         // A810 bring-up test: scalar ALU results skip both delay slots and (ss) in ir3; without the scalar ALU
-        // shared-register values take the guarded paths. NATIVE_METAL_A810_SALU=1 keeps it.
+        // shared-register values take the guarded paths. NATIVE_METAL_A810_SALU=0 disables it (scalar ALU on by default since nm16).
         const char *e = std::getenv("NATIVE_METAL_A810_SALU");
-        if (!(e && e[0] != '\0' && e[0] != '0')) ctx->dev_info.props.has_scalar_alu = false;
+        if (e && e[0] == '0') ctx->dev_info.props.has_scalar_alu = false;
     }
     struct ir3_compiler_options opts{};
     opts.disable_cache = true;

@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(10) /* v10: A810 fullsync+fullnop, no scalar ALU, delays 6/10 (test); v5: NmAirReflection max_waves + CS barrier occupancy flag */
+#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(11) /* v11: A810 scalar ALU back on (test); v10: A810 fullsync+fullnop, no scalar ALU, delays 6/10 (test); v5: NmAirReflection max_waves + CS barrier occupancy flag */
 #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
 #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
 
