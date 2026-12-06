@@ -5470,6 +5470,15 @@ private:
             out.ssa = nir_fcos(&b_, a0());
             return true;
         }
+        // T air.[fast_]sincos.{f16,f32}(T x, T* nocapture writeonly cos_out): returns sin(x), stores cos(x).
+        if (starts_with(op, "air.sincos.") && a0() && args.size() >= 2 && args[1].is_ptr) {
+            AirVal cv{};
+            cv.type_id = inst.type_id;
+            cv.ssa = nir_fcos(&b_, a0());
+            if (!lower_store(args[1].ptr, cv, a0()->bit_size / 8u)) return false;
+            out.ssa = nir_fsin(&b_, a0());
+            return true;
+        }
         if (starts_with(op, "air.tan.") && a0()) {
             out.ssa = nir_fdiv(&b_, nir_fsin(&b_, a0()), nir_fcos(&b_, a0()));
             return true;
