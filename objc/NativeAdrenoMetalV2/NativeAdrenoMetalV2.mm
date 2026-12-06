@@ -1875,6 +1875,13 @@ static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
 }
 static constexpr size_t kNMV2OwnedTexPoolMaxCount = 64u;
 static constexpr uint64_t kNMV2OwnedTexPoolIdleTtlNs = 1500ULL * 1000ULL * 1000ULL;
+// iOS CoreAnimation treats a new render target as transparent: pooled render targets must come back
+// zeroed like fresh BOs, or offscreen glass/backdrop surfaces show a previous owner's pixels.
+#if TARGET_OS_IPHONE
+static constexpr BOOL kNMV2ZeroPooledRenderTargets = YES;
+#else
+static constexpr BOOL kNMV2ZeroPooledRenderTargets = NO;
+#endif
 static constexpr uint64_t kNMV2VolatileIdleTtlNs = 500ULL * 1000ULL * 1000ULL;
 
 struct NMV2PooledOwnedBo {
@@ -29399,7 +29406,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             // for Shared or non-RT textures so partial uploads / CPU reads never see stale bytes).
             const BOOL skipPoolZero =
                 (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
-                ((desc.usage & MTLTextureUsageRenderTarget) != 0);
+                ((desc.usage & MTLTextureUsageRenderTarget) != 0) &&
+                !kNMV2ZeroPooledRenderTargets;
             if (!skipPoolZero) {
                 const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < tiled.total_bo_bytes)
                     ? info.size_bytes
@@ -29595,7 +29603,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         // (keep zeroing for Shared and non-RT textures so partial uploads / CPU reads never see stale bytes).
         const BOOL skipPoolZero =
             (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
-            ((desc.usage & MTLTextureUsageRenderTarget) != 0);
+            ((desc.usage & MTLTextureUsageRenderTarget) != 0) &&
+                !kNMV2ZeroPooledRenderTargets;
         if (!skipPoolZero) {
             const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < totalBytes)
                 ? info.size_bytes
