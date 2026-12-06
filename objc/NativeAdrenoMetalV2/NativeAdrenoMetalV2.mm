@@ -1247,7 +1247,22 @@ static constexpr BOOL kNMV2AllowNullAcceleratorPort = NO;
     _acceleratorPort = port;
     if (port) {
         uint32_t none = 0u;
-        if (gNmV2TablePort.compare_exchange_strong(none, (uint32_t)port)) IOObjectRetain(port);
+        if (gNmV2TablePort.compare_exchange_strong(none, (uint32_t)port)) {
+            IOObjectRetain(port);
+            // The kernel prints the table only when row 0 holds text: a header, also proving the channel works.
+            char hdr[64];
+            const char *prog = getprogname();
+            snprintf(hdr, sizeof(hdr), "nmv2 table: %.12s pid %d up", prog ? prog : "?", getpid());
+            static os_unfair_lock sHdrLock = OS_UNFAIR_LOCK_INIT;
+            os_unfair_lock_lock(&sHdrLock);
+            nm_v2_table_open(0xC000u);
+            for (size_t i = 0; hdr[i]; i += 2) {
+                const uint32_t c2 = hdr[i + 1] ? ((uint8_t)hdr[i + 1] & 0x7fu) : 0u;
+                nm_v2_table_open(0x8000u | (((uint8_t)hdr[i] & 0x7fu) << 7) | c2);
+                if (!hdr[i + 1]) break;
+            }
+            os_unfair_lock_unlock(&sHdrLock);
+        }
     }
     _didModifyFastLock = OS_UNFAIR_LOCK_INIT;
     _liveShadowRootCount.store(0u, std::memory_order_relaxed);
