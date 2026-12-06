@@ -478,34 +478,6 @@ nir_mem_access_size_align nm_ssbo_no8bit_size_align(nir_intrinsic_op intrin,
     return nir_mem_access_size_align{1u, 32u, 4u, nir_mem_access_shift_method_scalar};
 }
 
-// A810 bring-up test: evaluate every 16-bit float ALU op in 32 bits (conversions inserted around it), so the
-// gen8 fp16 code path drops out. NATIVE_METAL_A810_FP16=1 keeps native fp16.
-static unsigned promote_f16_alu_cb(const nir_instr *instr, void *) {
-    if (instr->type != nir_instr_type_alu) return 0;
-    const nir_alu_instr *alu = nir_instr_as_alu(instr);
-    const nir_op_info &info = nir_op_infos[alu->op];
-    if (info.is_conversion) return 0;
-    bool f16 = (alu->def.bit_size == 16 && nir_alu_type_get_base_type(info.output_type) == nir_type_float);
-    for (unsigned i = 0; i < info.num_inputs && !f16; ++i) {
-        f16 = (nir_src_bit_size(alu->src[i].src) == 16 &&
-               nir_alu_type_get_base_type(info.input_types[i]) == nir_type_float);
-    }
-    return f16 ? 32u : 0u;
-}
-
-void promote_f16_alu_for_a810(nir_shader *nir, uint32_t chip_id) {
-    if (chip_id != 0x44010000u) return;
-    static const bool sKeep = []() {
-        const char *e = getenv("NATIVE_METAL_A810_FP16");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
-    if (sKeep) return;
-    if (nir_lower_bit_size(nir, promote_f16_alu_cb, nullptr)) {
-        nir_opt_algebraic(nir);
-        nir_opt_dce(nir);
-    }
-}
-
 void lower_ssbo_sub16_and_unaligned(nir_shader *nir) {
     nir_lower_mem_access_bit_sizes_options opts{};
     opts.callback = nm_ssbo_no8bit_size_align;
@@ -602,7 +574,6 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         return res;
     }
     lower_ssbo_sub16_and_unaligned(nir);
-    promote_f16_alu_for_a810(nir, chip_id);
 #ifndef NDEBUG
     nir_validate_shader(nir, "air-to-nir post-frontend");
 #endif
