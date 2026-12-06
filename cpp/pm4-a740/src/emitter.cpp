@@ -1767,6 +1767,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             return st;
                         }
                     }
+                    // A810 bring-up: the gen8 GMEM path is the least verified one, so every pass that
+                    // can legally run in SYSMEM does (memoryless attachments still need GMEM).
+                    // NATIVE_METAL_A810_GMEM=1 restores the normal GMEM/SYSMEM choice.
+                    if (rp.render_mode == NM_RENDER_MODE_GMEM && limits.chip_id == NM_ADRENO810_CHIP_ID) {
+                        static const bool sA810AllowGmem = []() {
+                            const char *e = getenv("NATIVE_METAL_A810_GMEM");
+                            return e && e[0] != '\0' && e[0] != '0';
+                        }();
+                        if (!sA810AllowGmem && !raster_order_feedback && can_fallback_to_sysmem(rp)) {
+                            rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                        }
+                    }
 
                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
                         // Locate matching NM_CMD_END_PASS.
