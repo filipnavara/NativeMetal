@@ -1099,9 +1099,20 @@ static void nm_v2_table_row(const char *text) {
     os_unfair_lock_unlock(&sLock);
 }
 
+// Signature rows come only from the process under study (test: MercuryPoster), so other processes' rows do not
+// evict its rows from the 40 hashed table slots. Error rows still come from every process.
+static bool nm_v2_table_focus(void) {
+    static int sFocus = -1;
+    if (sFocus < 0) {
+        const char *prog = getprogname();
+        sFocus = (prog && strstr(prog, "MercuryPoster")) ? 1 : 0;
+    }
+    return sFocus == 1;
+}
+
 // First sighting per process of each distinct signature (render pass / copy / mipmap shape) goes to the table.
 static void nm_v2_table_once(const char *fmt, ...) {
-    if (!gNmV2TablePort.load(std::memory_order_relaxed) || !fmt) return;
+    if (!gNmV2TablePort.load(std::memory_order_relaxed) || !fmt || !nm_v2_table_focus()) return;
     char sig[96];
     va_list ap;
     va_start(ap, fmt);
@@ -26673,6 +26684,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 __unsafe_unretained NMV2Texture *tex =
                     (texs && texs[t]) ? texs[t] : ((fallbackTexs && fallbackTexs[t]) ? fallbackTexs[t] : nil);
                 if (!tex) return YES;
+                if (gNmV2TablePort.load(std::memory_order_relaxed) && nm_v2_table_focus()) {
+                    NSString *fsName = _pipeline && _pipeline->_fragmentFunction ? _pipeline->_fragmentFunction->_name : nil;
+                    nm_v2_table_once("T %.22s s%u%s f%lu t%lu %lux%lu m%lu n%lu l%u%s%s", fsName ? fsName.UTF8String : "-",
+                                     t, (texs && texs[t]) ? "" : "fb", (unsigned long)tex->_desc.pixelFormat,
+                                     (unsigned long)tex->_desc.textureType, (unsigned long)tex->_desc.width,
+                                     (unsigned long)tex->_desc.height, (unsigned long)tex->_desc.mipmapLevelCount,
+                                     (unsigned long)tex->_desc.sampleCount, (unsigned)tex->_layout,
+                                     tex->_parentTexture ? " v" : "", tex.iosurface ? " io" : "");
+                }
                 if (![tex _packA740Descriptor:slotPtr(NM_A740_SLOT_TEXTURE_BASE + t)]) {
                     nm_v2_oslog_err("gfx.packTexDesc FAIL set=%u slot=%u fmt=%u mtlFmt=%lu type=%lu %lux%lu stride=%lu va=0x%llx lay=%u",
                                     bindlessSlot, t, (unsigned)tex->_nmPixelFormat,
