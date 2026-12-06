@@ -225,6 +225,12 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         // and updates SP_GFX_BINDLESS_BASE across draws of the same PSO, use standard wave-0 preambles.
         ctx->dev_info.props.has_early_preamble = false;
     }
+    if (chip_id == NM_AIR_CHIP_ADRENO_810) {
+        // A810 bring-up test: scalar ALU results skip both delay slots and (ss) in ir3; without the scalar ALU
+        // shared-register values take the guarded paths. NATIVE_METAL_A810_SALU=1 keeps it.
+        const char *e = std::getenv("NATIVE_METAL_A810_SALU");
+        if (!(e && e[0] != '\0' && e[0] != '0')) ctx->dev_info.props.has_scalar_alu = false;
+    }
     struct ir3_compiler_options opts{};
     opts.disable_cache = true;
     opts.push_ubo_with_preamble = true;
@@ -259,8 +265,8 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         // conservatively. NATIVE_METAL_A810_DELAYS=0 restores the values above.
         const char *e = std::getenv("NATIVE_METAL_A810_DELAYS");
         if (!(e && e[0] == '0')) {
-            ctx->ir3->delay_slots.alu_to_alu = 5;
-            ctx->ir3->delay_slots.non_alu = 8;
+            ctx->ir3->delay_slots.alu_to_alu = 6;
+            ctx->ir3->delay_slots.non_alu = 10;
             ctx->ir3->delay_slots.cat3_src2_read = 0;
         }
     }
