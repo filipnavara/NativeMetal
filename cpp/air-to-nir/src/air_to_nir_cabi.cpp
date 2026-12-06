@@ -279,6 +279,12 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         if (!(fs && fs[0] == '0')) {
             ir3_shader_debug = (enum ir3_shader_debug)(ir3_shader_debug | IR3_DBG_FULLSYNC | IR3_DBG_FULLNOP);
         }
+        // A810 test: no shader preamble (uniform loads and branch conditions stay in the main shader).
+        // NATIVE_METAL_A810_PREAMBLE=1 keeps it.
+        const char *pre = std::getenv("NATIVE_METAL_A810_PREAMBLE");
+        if (!(pre && pre[0] != '\0' && pre[0] != '0')) {
+            ir3_shader_debug = (enum ir3_shader_debug)(ir3_shader_debug | IR3_DBG_NOPREAMBLE);
+        }
     }
     glsl_type_singleton_init_or_ref();
 #endif
