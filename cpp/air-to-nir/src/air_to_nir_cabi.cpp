@@ -269,6 +269,12 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
             ctx->ir3->delay_slots.non_alu = 10;
             ctx->ir3->delay_slots.cat3_src2_read = 0;
         }
+        // A810 bring-up test: (sy)+(ss) after every cat5/cat6 and nops before every instruction, so missing
+        // sync flags on gen8 drop out. NATIVE_METAL_A810_FULLSYNC=0 disables.
+        const char *fs = std::getenv("NATIVE_METAL_A810_FULLSYNC");
+        if (!(fs && fs[0] == '0')) {
+            ir3_shader_debug = (enum ir3_shader_debug)(ir3_shader_debug | IR3_DBG_FULLSYNC | IR3_DBG_FULLNOP);
+        }
     }
     glsl_type_singleton_init_or_ref();
 #endif
