@@ -26659,6 +26659,27 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                         chosenResVal = chosenTbuf->_res;
                         va = chosenTbuf->_res.gpu_va + chosenOff;
                     }
+                    if (isUbo && gNmV2TablePort.load(std::memory_order_relaxed) && nm_v2_table_focus() &&
+                        _pipeline && _pipeline->_fragmentFunction &&
+                        [_pipeline->_fragmentFunction->_name hasPrefix:@"celosia"]) {
+                        // Test: dump the uniform bytes Celosia draws with (up to three rows of 32 bytes per slot).
+                        static std::atomic<uint32_t> sDumps{0};
+                        const uint8_t *cpu = nullptr;
+                        if (chosenBuf) cpu = (const uint8_t *)[chosenBuf contents];
+                        else if (chosenTbuf) cpu = (const uint8_t *)chosenTbuf->_res.cpu_ptr;
+                        if (cpu && sDumps.load(std::memory_order_relaxed) < 8u) {
+                            cpu += chosenOff;
+                            for (uint32_t row = 0; row < 3u && row * 32u < sz; ++row) {
+                                char hex[68];
+                                size_t hn = 0;
+                                for (uint32_t k = row * 32u; k < sz && k < row * 32u + 32u; ++k) {
+                                    hn += (size_t)snprintf(hex + hn, sizeof(hex) - hn, "%02x", cpu[k]);
+                                }
+                                nm_v2_table_once("U%u.%u %llu %s", slot, row, (unsigned long long)sz, hex);
+                            }
+                            sDumps.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                    }
                     const NmEmitStatus pst = (isUbo && chosenBuf)
                         ? nm_v2_pack_ubo_or_stage(_cmdBuf->_device, _cmdBuf, chosenBuf, chosenOff, sz,
                                                   slotPtr(NM_A740_SLOT_BUFFER_BASE + slot), &chosenResVal,
