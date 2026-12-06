@@ -39,6 +39,7 @@ rust/metal-plan/                 Platform-agnostic render-pass / GMEM / UBWC4 / 
 - `cpp/compiler-shim/`: Thin C ABI shader compilation shim.
 - `objc/NativeAdrenoMetalV2/`: macOS `arm64e` Metal bundle (`MTLDevice`, queues, command buffers, render/compute/blit encoders, `IOSurface` import + 32B-pitch GPU shadow backing, `RustPacBoundary.c`).
 - `linux-busybox/`: Minimal BusyBox initramfs and scripts for RAM-only live Linux `drm/msm` silicon testing.
+- `docs/adreno-810-ios27.md`: building the bundle for the Adreno 810 on iOS / iPadOS 27 (UniXNU asteroids).
 - `tools/`: Offline ABI/schema checkers, C++ ASan/UBSan + Mesa `cffdump` runners, and Rust↔C++ end-to-end verification scripts.
 
 ## Offline Verification
