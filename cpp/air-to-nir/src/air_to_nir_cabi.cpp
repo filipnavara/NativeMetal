@@ -253,6 +253,17 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         // standard ir3_BR avoids the RA crash cleanly and thread-safely at compiler init.
         ctx->ir3->has_predication = false;
     }
+    if (ctx->ir3->gen >= 8) {
+        // A810 bring-up test: Mesa treats the gen8 shader ISA as gen7 apart from its default delays (3/6/2).
+        // Corruption that moves with unrelated code changes looks like a forwarding hazard, so schedule
+        // conservatively. NATIVE_METAL_A810_DELAYS=0 restores the values above.
+        const char *e = std::getenv("NATIVE_METAL_A810_DELAYS");
+        if (!(e && e[0] == '0')) {
+            ctx->ir3->delay_slots.alu_to_alu = 5;
+            ctx->ir3->delay_slots.non_alu = 8;
+            ctx->ir3->delay_slots.cat3_src2_read = 0;
+        }
+    }
     glsl_type_singleton_init_or_ref();
 #endif
 
