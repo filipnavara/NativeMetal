@@ -230,6 +230,10 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         // shared-register values take the guarded paths. NATIVE_METAL_A810_SALU=0 disables it (scalar ALU on by default since nm16).
         const char *e = std::getenv("NATIVE_METAL_A810_SALU");
         if (e && e[0] == '0') ctx->dev_info.props.has_scalar_alu = false;
+        // A810 test: branch on full predicates (p0) instead of the uniform ones (up0) a7xx gen3 uses for uniform
+        // conditions. NATIVE_METAL_A810_SPRED=1 keeps uniform predicates.
+        const char *sp = std::getenv("NATIVE_METAL_A810_SPRED");
+        if (!(sp && sp[0] != '\0' && sp[0] != '0')) ctx->dev_info.props.has_scalar_predicates = false;
     }
     struct ir3_compiler_options opts{};
     opts.disable_cache = true;
