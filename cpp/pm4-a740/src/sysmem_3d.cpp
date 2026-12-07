@@ -5,6 +5,7 @@
 // Uses Mesa 85fda3b36405 generated A7XX/A6XX pack builders exclusively — zero hand-rolled bitfields.
 
 #include "pm4_a740/fail_site.hpp"
+#include "pm4_a740/gmem_a740.h"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/ubwc_a740.h"
 
@@ -651,6 +652,40 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     const uint32_t samples = pl.sample_count ? pl.sample_count : 1u;
     bool msaa_disable = true;
     const auto hw_samples = map_samples(samples, msaa_disable);
+    count_emit(NM_PM4_CNT_PASSES);
+    count_emit(NM_PM4_CNT_PASS_KPX, (uint64_t)pl.render_width * pl.render_height / 1000u);
+    {
+        // What GMEM would take for this pass (CPU only; the pass still runs in sysmem).
+        const uint64_t kpx = (uint64_t)pl.render_width * pl.render_height / 1000u;
+        NmA740GmemTilePlan plan{};
+        bool any_load = false, any_store = false, any_clear = false;
+        for (uint32_t i = 0; i < pl.color_count && i < 8u; ++i) {
+            const auto &a = pl.colors[i];
+            if (a.pixel_format == NM_FMT_NONE) continue;
+            any_load |= (a.load_action == NM_LOAD_ACTION_LOAD);
+            any_clear |= (a.load_action == NM_LOAD_ACTION_CLEAR);
+            any_store |= (a.store_action == NM_STORE_ACTION_STORE);
+        }
+        // The planner notes its own failures as the emit failure site; keep the real one.
+        const EmitFailSite saved_fail_site = g_emit_fail_site;
+        const NmEmitStatus planned = nm_a740_plan_gmem_tiles_mrt(&pl, resolve_mask ? resolve_colors : nullptr, resolve_mask, &plan);
+        g_emit_fail_site = saved_fail_site;
+        if (planned == NM_EMIT_OK && plan.total_tiles > 0u) {
+            const uint32_t t = plan.total_tiles;
+            const unsigned b = t <= 1u ? 0u : t <= 4u ? 1u : t <= 16u ? 2u : 3u;
+            count_tile(NM_PM4_TILE_PASSES_1 + b);
+            count_tile(NM_PM4_TILE_KPX_1 + b, kpx);
+            count_tile(NM_PM4_TILE_TOTAL_TILES, t);
+            if (b <= 1u && any_load) count_tile(NM_PM4_TILE_SMALL_LOAD);
+        } else {
+            count_tile(NM_PM4_TILE_PLAN_FAILED);
+        }
+        if (pl.has_depth_stencil) count_tile(NM_PM4_TILE_DEPTH);
+        if (any_load) count_tile(NM_PM4_TILE_LOAD);
+        if (!any_store) count_tile(NM_PM4_TILE_TRANSIENT);
+        if (samples > 1u) count_tile(NM_PM4_TILE_MSAA);
+        if (any_clear) count_tile(NM_PM4_TILE_CLEAR);
+    }
 
     NmA740Ubwc4Layout color_ubwc[8]{};
     NmA740Tiled63Layout color_tiled[8]{};
@@ -858,6 +893,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
             continue;
         }
         emitted_clear = true;
+        count_emit(NM_PM4_CNT_COLOR_CLEARS);
+        count_emit(NM_PM4_CNT_CLEAR_KPX, (uint64_t)att.width * att.height / 1000u);
         enum a3xx_color_swap sw{};
         enum a6xx_2d_ifmt ifmt{};
         bool srgb = false;
@@ -968,7 +1005,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         const uint32_t d_h = ds.height ? ds.height : pl.render_height;
         emitted_clear = true;
         emitted_ds_clear = true;
-
+        
         const uint32_t m_blit = pack_marker(RM6_BLIT2DSCALE);
         NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_blit, 1);
         if (st != NM_EMIT_OK) return st;
@@ -1048,7 +1085,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         const uint32_t d_h = ds.height ? ds.height : pl.render_height;
         emitted_clear = true;
         emitted_ds_clear = true;
-
+        
         const uint32_t m_blit = pack_marker(RM6_BLIT2DSCALE);
         NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_blit, 1);
         if (st != NM_EMIT_OK) return st;
@@ -1120,8 +1157,10 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
             NmEmitStatus st = writer.emit_pkt7(CP_EVENT_WRITE7, &wz, 1);
             if (st != NM_EMIT_OK) return st;
         }
+        const uint64_t before = writer.barriers_emitted_;
         NmEmitStatus st = writer.emit_a740_barrier(true, true, true);
         if (st != NM_EMIT_OK) return st;
+        if (writer.barriers_emitted_ != before) count_emit(NM_PM4_CNT_CLEAR_BARRIERS);
     }
 
     // 2. Align Sysmem 3D pass begin 1:1 with Mesa Turnip tu6_sysmem_render_begin (tu_cmd_buffer.cc:3295-3326):
@@ -1477,8 +1516,10 @@ NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer) {
     // Full CCU color/depth + A7XX blit cache clean + A750 CACHE_CLEAN + WFI + UCHE/CCU invalidate
     // so Sysmem RT writes are 100% visible to subsequent TPL1/compute/A2D/CPU reads.
     // NEVER emit RM6_BIN_END_OF_DRAWS on Sysmem (HW-binning GMEM only)!
+    const uint64_t before = writer.barriers_emitted_;
     NmEmitStatus st = writer.emit_a740_barrier(true, true, true);
     if (st != NM_EMIT_OK) return st;
+    if (writer.barriers_emitted_ != before) count_emit(NM_PM4_CNT_PASS_END_BARRIERS);
 
     const uint32_t skip_ib2_off = 0u;
     st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1);

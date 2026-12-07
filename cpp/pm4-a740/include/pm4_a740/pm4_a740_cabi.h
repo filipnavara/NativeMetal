@@ -153,6 +153,52 @@ typedef struct NmPm4PassEmitStats {
 } NmPm4PassEmitStats;
 
 void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
+
+/* What the emitter wrote since the process started, for the UniXNU boot log (NativeMetal sends deltas about once a second):
+ * see NmPm4EmitCounter. */
+enum NmPm4EmitCounter {
+    NM_PM4_CNT_PASSES = 0,        /* render passes begun */
+    NM_PM4_CNT_PASS_KPX,          /* their render area, 1000 pixels */
+    NM_PM4_CNT_COLOR_CLEARS,      /* color attachments cleared at pass begin */
+    NM_PM4_CNT_CLEAR_KPX,         /* their area, 1000 pixels */
+    NM_PM4_CNT_FILL_BARRIERS,     /* barriers around FILL_BUFFER A2D clears that emitted anything */
+    NM_PM4_CNT_BARRIERS,          /* emit_a740_barrier calls that emitted anything */
+    NM_PM4_CNT_EXPLICIT_BARRIERS, /* NM_CMD_BARRIER (memoryBarrier / hazard tracker) barriers that emitted anything */
+    NM_PM4_CNT_FENCE_BARRIERS,    /* barriers for fence signals/waits (in and out of passes) that emitted anything */
+    NM_PM4_CNT_WFI,               /* CP_WAIT_FOR_IDLE packets */
+    NM_PM4_CNT_DRAWS,             /* CP_DRAW_INDX_OFFSET / CP_DRAW_INDIRECT / CP_DRAW_INDX_INDIRECT */
+    NM_PM4_CNT_DISPATCHES,        /* CP_EXEC_CS / CP_EXEC_CS_INDIRECT */
+    NM_PM4_CNT_BLITS,             /* CP_BLIT (A2D: clears, copies, resolves) */
+    NM_PM4_CNT_PASS_END_BARRIERS, /* sysmem pass ends whose barrier emitted anything */
+    NM_PM4_CNT_CLEAR_BARRIERS,    /* barriers after pass-begin clears that emitted anything */
+    NM_PM4_CNT_LOAD_STATES,       /* CP_LOAD_STATE6/7 packets */
+    NM_PM4_CNT_DWORDS,            /* dwords written through emit_pkt7/emit_pkt4 (headers included) */
+    NM_PM4_CNT_COUNT
+};
+void nm_pm4_a740_get_emit_counters(uint64_t out[NM_PM4_CNT_COUNT]);
+
+/* How many GMEM tiles each sysmem pass would take on this chip (nm_a740_plan_gmem_tiles_mrt), to see what a GMEM path
+ * without binning could cover. Same delivery as the emit counters. */
+enum NmPm4TileCounter {
+    NM_PM4_TILE_PASSES_1 = 0,     /* passes that would fit in 1 tile */
+    NM_PM4_TILE_PASSES_2_4,       /* 2..4 tiles */
+    NM_PM4_TILE_PASSES_5_16,      /* 5..16 tiles */
+    NM_PM4_TILE_PASSES_17,        /* 17 tiles or more */
+    NM_PM4_TILE_KPX_1,            /* their render area, 1000 pixels, by the same buckets */
+    NM_PM4_TILE_KPX_2_4,
+    NM_PM4_TILE_KPX_5_16,
+    NM_PM4_TILE_KPX_17,
+    NM_PM4_TILE_PLAN_FAILED,      /* passes the planner could not tile */
+    NM_PM4_TILE_DEPTH,            /* passes with a depth/stencil attachment */
+    NM_PM4_TILE_LOAD,             /* passes loading a color attachment (LoadActionLoad) */
+    NM_PM4_TILE_TRANSIENT,        /* passes storing no color attachment (all DontCare) */
+    NM_PM4_TILE_MSAA,             /* multisampled passes */
+    NM_PM4_TILE_CLEAR,            /* passes clearing a color attachment */
+    NM_PM4_TILE_SMALL_LOAD,       /* 1..4-tile passes that load a color attachment */
+    NM_PM4_TILE_TOTAL_TILES,      /* tiles summed over all passes */
+    NM_PM4_TILE_COUNT
+};
+void nm_pm4_a740_get_tile_counters(uint64_t out[NM_PM4_TILE_COUNT]);
 uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void);
 void nm_pm4_a740_reset_pass_emit_stats(void);
 

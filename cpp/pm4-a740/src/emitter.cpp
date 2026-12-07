@@ -1498,7 +1498,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     rs = dst_writer.ensure_budget(24, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                 }
-                return dst_writer.emit_a740_barrier(true, true, !record_only);
+                { const uint64_t b0 = dst_writer.barriers_emitted_; const NmEmitStatus bs = dst_writer.emit_a740_barrier(true, true, !record_only); if (dst_writer.barriers_emitted_ != b0) count_emit(NM_PM4_CNT_FENCE_BARRIERS); return bs; }
             }
             case NM_CMD_BARRIER: {
                 pstate.indirect_wfm_done = false;
@@ -1513,7 +1513,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     }
                     rs = dst_writer.ensure_budget(32, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
                     if (rs != NM_EMIT_OK) return rs;
-                    return dst_writer.emit_a740_barrier(flush, inv, flush || inv);
+                    { const uint64_t b0 = dst_writer.barriers_emitted_; const NmEmitStatus bs = dst_writer.emit_a740_barrier(flush, inv, flush || inv); if (dst_writer.barriers_emitted_ != b0) count_emit(NM_PM4_CNT_EXPLICIT_BARRIERS); return bs; }
                 }
                 // OPT-NM1: Inside a GMEM tile replay, FB-fetch coherency needs only on-chip
                 // WFI + UCHE invalidate + WFI (zero CCU clean, zero DDR roundtrip!).
@@ -1521,7 +1521,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     return dst_writer.emit_a740_gmem_fb_fetch_barrier();
                 }
                 // Inside a GMEM tile replay: sync UCHE/WFI without flushing CCU to SYSMEM mid-tile.
-                return dst_writer.emit_a740_barrier(flush, inv, false);
+                { const uint64_t b0 = dst_writer.barriers_emitted_; const NmEmitStatus bs = dst_writer.emit_a740_barrier(flush, inv, false); if (dst_writer.barriers_emitted_ != b0) count_emit(NM_PM4_CNT_EXPLICIT_BARRIERS); return bs; }
             }
             default:
                 return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -4282,7 +4282,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     // so a later CCU writeback cannot clobber head bytes (coalesced to 0 dw when clean).
                     st = writer.ensure_budget(32, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
                     if (st != NM_EMIT_OK) return st;
-                    st = writer.emit_a740_barrier(true, false, true);
+                    { const uint64_t b0 = writer.barriers_emitted_; st = writer.emit_a740_barrier(true, false, true); if (writer.barriers_emitted_ != b0) count_emit(NM_PM4_CNT_FILL_BARRIERS); }
                     if (st != NM_EMIT_OK) return st;
                     st = emit_mem_write_span(cur_va, head_misalign);
                     if (st != NM_EMIT_OK) return st;
@@ -4293,7 +4293,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // a stale 256B CCU line sharing the misaligned head cannot overwrite it.
                         st = writer.ensure_budget(32, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
                         if (st != NM_EMIT_OK) return st;
-                        st = writer.emit_a740_barrier(true, true, true);
+                        { const uint64_t b0 = writer.barriers_emitted_; st = writer.emit_a740_barrier(true, true, true); if (writer.barriers_emitted_ != b0) count_emit(NM_PM4_CNT_FILL_BARRIERS); }
                         if (st != NM_EMIT_OK) return st;
                     }
                 }
@@ -4415,7 +4415,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (st != NM_EMIT_OK) return st;
                     // Flush CCU (clean_ccu=true) + UCHE invalidate BEFORE any tail CP_MEM_WRITE so
                     // 256B CCU writeback cannot clobber tail bytes and subsequent shaders/CP see A2D data.
-                    st = writer.emit_a740_barrier(true, true, true);
+                    { const uint64_t b0 = writer.barriers_emitted_; st = writer.emit_a740_barrier(true, true, true); if (writer.barriers_emitted_ != b0) count_emit(NM_PM4_CNT_FILL_BARRIERS); }
                     if (st != NM_EMIT_OK) return st;
                 }
                 if (rem > 0) {
@@ -5454,7 +5454,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const bool inv = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
                 st = writer.ensure_budget(32, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
                 if (st != NM_EMIT_OK) return st;
-                st = writer.emit_a740_barrier(flush, inv, flush || inv);
+                { const uint64_t b0 = writer.barriers_emitted_; st = writer.emit_a740_barrier(flush, inv, flush || inv); if (writer.barriers_emitted_ != b0) count_emit(NM_PM4_CNT_EXPLICIT_BARRIERS); }
                 if (st != NM_EMIT_OK) return st;
                 break;
             }
@@ -5499,7 +5499,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (st != NM_EMIT_OK) return st;
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;
-                st = writer.emit_a740_barrier(true, true, true);
+                { const uint64_t b0 = writer.barriers_emitted_; st = writer.emit_a740_barrier(true, true, true); if (writer.barriers_emitted_ != b0) count_emit(NM_PM4_CNT_FENCE_BARRIERS); }
                 if (st != NM_EMIT_OK) return st;
                 if (event_va != 0ULL) {
                     const uint32_t mw_pkt[4] = {
@@ -5550,7 +5550,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     st = writer.emit_pkt7(CP_WAIT_REG_MEM, wrm, 6);
                     if (st != NM_EMIT_OK) return st;
                 }
-                st = writer.emit_a740_barrier(true, true, true);
+                { const uint64_t b0 = writer.barriers_emitted_; st = writer.emit_a740_barrier(true, true, true); if (writer.barriers_emitted_ != b0) count_emit(NM_PM4_CNT_FENCE_BARRIERS); }
                 if (st != NM_EMIT_OK) return st;
                 st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
                 if (st != NM_EMIT_OK) return st;

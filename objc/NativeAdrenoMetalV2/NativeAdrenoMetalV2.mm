@@ -2232,6 +2232,44 @@ enum : uint8_t {
     kNMV2MarkComputeBegin, kNMV2MarkComputeEnd, kNMV2MarkBlitBegin, kNMV2MarkBlitEnd, kNMV2MarkCbEnd,
 };
 static constexpr uint32_t kNMV2PassInfoClear = 0x80000000u;  // info: render area in 1000 pixels | this flag
+// The emitter's counters (nm_pm4_a740_get_emit_counters: passes, clears, barriers, WFIs, draws, ...) go to the kernel as deltas
+// about once a second (SetMetadata tagged EMIT, 16 words), checked at every commit; CPU-side only, the GPU commands do not change.
+extern "C" void nm_pm4_a740_get_emit_counters(uint64_t out[16]);
+extern "C" void nm_pm4_a740_get_tile_counters(uint64_t out[16]);
+static uint64_t gNMV2TileStatsSent[16];
+static os_unfair_lock gNMV2EmitStatsLock = OS_UNFAIR_LOCK_INIT;
+static uint64_t gNMV2EmitStatsSent[16];
+static uint64_t gNMV2EmitStatsAt;
+static void nm_v2_emit_stats_maybe_send(NmV2Device *dev) {
+#if TARGET_OS_IPHONE
+    if (!dev) return;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now - __atomic_load_n(&gNMV2EmitStatsAt, __ATOMIC_RELAXED) < 1000000000ULL) return;
+    uint32_t w[16];
+    os_unfair_lock_lock(&gNMV2EmitStatsLock);
+    if (now - gNMV2EmitStatsAt < 1000000000ULL) { os_unfair_lock_unlock(&gNMV2EmitStatsLock); return; }
+    gNMV2EmitStatsAt = now;
+    uint64_t c[16];
+    nm_pm4_a740_get_emit_counters(c);
+    for (unsigned i = 0; i < 16; ++i) {
+        const uint64_t d = c[i] - gNMV2EmitStatsSent[i];
+        w[i] = (uint32_t)(d > 0xffffffffULL ? 0xffffffffULL : d);
+        gNMV2EmitStatsSent[i] = c[i];
+    }
+    uint32_t t[16];
+    nm_pm4_a740_get_tile_counters(c);
+    for (unsigned i = 0; i < 16; ++i) {
+        const uint64_t d = c[i] - gNMV2TileStatsSent[i];
+        t[i] = (uint32_t)(d > 0xffffffffULL ? 0xffffffffULL : d);
+        gNMV2TileStatsSent[i] = c[i];
+    }
+    os_unfair_lock_unlock(&gNMV2EmitStatsLock);
+    (void)nm_v2_device_send_stats(dev, 0x454d4954u, w, 16u);  // 'EMIT'
+    (void)nm_v2_device_send_stats(dev, 0x4754494cu, t, 16u);  // 'GTIL' (TILE is Turnip's)
+#else
+    (void)dev;
+#endif
+}
 static os_unfair_lock gNMV2PassStatsLock = OS_UNFAIR_LOCK_INIT;
 static uint32_t gNMV2PassStats[16];
 static uint64_t gNMV2PassStatsSentAt;
@@ -17903,6 +17941,11 @@ static const uint32_t kNmV2ArchiveVersion = 1u;
 - (void)setResponsibleProcess:(pid_t)pid { _responsiblePid = pid; }
 - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
     if (!cb) return;
+    {
+        // Every commit path (commit, commitAndWaitUntilSubmitted, ...) comes through here.
+        NMV2DeviceState *emSt = nm_v2_state(cb->_device);
+        if (emSt && emSt->_dev) nm_v2_emit_stats_maybe_send(emSt->_dev);
+    }
     [cb _runCommitTimeUboCopies];
     NSArray<NMV2ResidencySet *> *queueSets = nil;
     NMV2_LOCK(self) {

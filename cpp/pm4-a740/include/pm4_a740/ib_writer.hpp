@@ -181,6 +181,10 @@ struct SegmentedBatch {
     std::vector<NmPm4Ib2Patch> ib2_patches;
 };
 
+// Adds to the emitter's process-wide counters (NmPm4EmitCounter, pm4_a740_cabi.h).
+void count_emit(unsigned counter, uint64_t n = 1);
+void count_tile(unsigned counter, uint64_t n = 1);
+
 class IbWriter {
 public:
     explicit IbWriter(IbLimits limits = IbLimits{});
@@ -347,6 +351,9 @@ private:
     uint32_t gen8_vs_instr_cnt_ = 0;     // last PC_VS_INPUT_CNTL parts (gen8)
     uint32_t gen8_vs_sideband_cnt_ = 0;
     bool in_barrier_emit_ = false;
+public:
+    uint64_t barriers_emitted_ = 0;  // emit_a740_barrier calls that emitted anything (boot-log counters)
+private:
     bool barrier_uche_flushed_ = false;
     bool barrier_ccu_flushed_ = false;
     bool barrier_uche_invalidated_ = false;

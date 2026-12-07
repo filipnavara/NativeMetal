@@ -3,8 +3,23 @@
 
 #include <algorithm>
 #include <cstring>
+#include <atomic>
+
+std::atomic<uint64_t> g_nm_pm4_counters[NM_PM4_CNT_COUNT];
+std::atomic<uint64_t> g_nm_pm4_tile_counters[NM_PM4_TILE_COUNT];
+extern "C" void nm_pm4_a740_get_tile_counters(uint64_t out[NM_PM4_TILE_COUNT]) {
+    for (unsigned i = 0; i < NM_PM4_TILE_COUNT; ++i) out[i] = g_nm_pm4_tile_counters[i].load(std::memory_order_relaxed);
+}
+extern "C" void nm_pm4_a740_get_emit_counters(uint64_t out[NM_PM4_CNT_COUNT]) {
+    for (unsigned i = 0; i < NM_PM4_CNT_COUNT; ++i) out[i] = g_nm_pm4_counters[i].load(std::memory_order_relaxed);
+}
+static inline void nm_pm4_count(unsigned i, uint64_t n = 1) { g_nm_pm4_counters[i].fetch_add(n, std::memory_order_relaxed); }
 
 namespace nm::pm4 {
+void count_emit(unsigned counter, uint64_t n) { if (counter < NM_PM4_CNT_COUNT) nm_pm4_count(counter, n); }
+void count_tile(unsigned counter, uint64_t n) {
+    if (counter < NM_PM4_TILE_COUNT) g_nm_pm4_tile_counters[counter].fetch_add(n, std::memory_order_relaxed);
+}
 
 IbWriter::IbWriter(IbLimits limits) : limits_(limits) {
     if (limits_.max_segments == 0 || limits_.max_segments > NM_MAX_IB_SEGMENTS_PER_SUBMIT) {
@@ -516,6 +531,7 @@ NmEmitStatus IbWriter::emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t 
     if (reg == 0 || reg > 0xFFFFu || count == 0 || count >= 0x7Fu || !values) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
+    nm_pm4_count(NM_PM4_CNT_DWORDS, 1u + count);
     const NmEmitStatus st = claim_ib1_words(1u + count);
     if (st != NM_EMIT_OK) return st;
     batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg), static_cast<uint16_t>(count)));
@@ -551,6 +567,15 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
                                  const uint32_t *payload, uint32_t count) {
     if (count > 0x3FFFu || (count > 0 && !payload)) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    nm_pm4_count(NM_PM4_CNT_DWORDS, 1u + count);
+    switch (opcode) {
+        case CP_WAIT_FOR_IDLE: nm_pm4_count(NM_PM4_CNT_WFI); break;
+        case CP_DRAW_INDX_OFFSET: case CP_DRAW_INDIRECT: case CP_DRAW_INDX_INDIRECT: nm_pm4_count(NM_PM4_CNT_DRAWS); break;
+        case CP_EXEC_CS: case CP_EXEC_CS_INDIRECT: nm_pm4_count(NM_PM4_CNT_DISPATCHES); break;
+        case CP_BLIT: nm_pm4_count(NM_PM4_CNT_BLITS); break;
+        case CP_LOAD_STATE6: case CP_LOAD_STATE6_FRAG: case CP_LOAD_STATE6_GEOM: nm_pm4_count(NM_PM4_CNT_LOAD_STATES); break;
+        default: break;
     }
     if (!in_barrier_emit_) {
         switch (opcode) {
@@ -647,6 +672,8 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
     if (!did_clean && !want_ccu_inv && !want_uche_inv && barrier_wfi_done_) {
         return NM_EMIT_OK;
     }
+    nm_pm4_count(NM_PM4_CNT_BARRIERS);
+    ++barriers_emitted_;
 
     struct ScopedBarrierEmit {
         bool &flag;
