@@ -14279,9 +14279,11 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
         if (outBoundOffset) *outBoundOffset = offset;
         return nm_a740_pack_ubo_descriptor(va, sz, outSlotDwords);
     }
-    if (!cmdBuf || !buf->_res.cpu_ptr || offset > buf->_length || sz > (uint64_t)(buf->_length - offset)) {
+    if (!cmdBuf || offset > buf->_length || sz > (uint64_t)(buf->_length - offset)) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
+    // A buffer the CPU cannot read (private storage) can only be staged by the GPU, below.
+    const BOOL cpuReadable = (buf->_res.cpu_ptr != nullptr);
     // Bound single UBO staging size to A740 max UBO (64 KiB * 16 = 1 MiB, or cap at 256 KiB).
     const size_t copyBytes = (size_t)std::min<uint64_t>(sz, 262144ULL);
     const size_t allocBytes = (copyBytes + 63u) & ~((size_t)63u);
@@ -14290,7 +14292,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
         nm_v2_cb_has_write_to_buffer_in_current_batch(st, cmdBuf, buf, offset, (uint64_t)copyBytes);
     const BOOL writtenInSameCB =
         writtenInCurrentBatch || nm_v2_cb_has_write_to_buffer(st, cmdBuf, buf, offset, (uint64_t)copyBytes);
-    BOOL needsDeferredStage = NO;
+    BOOL needsDeferredStage = !cpuReadable;
     // #510 F9: Any IOSurface or `bytesNoCopy` host-import buffer (`_physRange.byteExtent > 0`) can
     // alias another live import token with `GpuDirty` state; route unaligned UBOs through submit-time
     // alias-aware staging (Path 1 GPU blit or Path 2 `NMV2DeferredUboCopy`) instead of encode-time read!
@@ -14461,8 +14463,49 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
             if (outBoundOffset) *outBoundOffset = 0ULL;
             return nm_a740_pack_ubo_descriptor(deferredStage->_res.gpu_va, (uint64_t)copyBytes, outSlotDwords);
         }
-        // Inside an open render pass where `buf` was written in THIS SAME batch, we cannot safely
-        // CPU-read bytes not yet executed by GPU.
+        // Path 3: inside an open render pass where the CPU cannot read the bytes (`buf` was written in
+        // this batch, or is private): a dword-aligned GPU copy into a 16-byte-aligned staging BO, encoded
+        // before the draw. Metal allows constant buffers at 4-byte offsets (RenderBox binds them so on
+        // Apple-family devices). The emitter copies with the CP (CP_MEMCPY / CP_MEM_TO_MEM) and its hazard
+        // barriers order it after earlier writes; the pass then renders in sysmem (a write in the body).
+        if (cmdBuf && cmdBuf->_batch && (offset & 3ULL) == 0ULL) {
+            const uint64_t gpuCopyBytes = ((uint64_t)copyBytes + 3ULL) & ~3ULL;
+            if (offset + gpuCopyBytes <= (uint64_t)buf->_length) {
+                std::vector<NMV2CmdPhysAccess> uboAcc;
+                nm_v2_append_buffer_subrange_access(uboAcc, buf, offset, gpuCopyBytes, NO);
+                if (![cmdBuf _recordCommandAccesses:uboAcc allowSplit:NO outDidSplit:nullptr]) {
+                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                }
+                NMV2TransientBO *gpuStage = nm_v2_alloc_pooled_staging_bo(device, nullptr, 0, allocBytes, NO);
+                if (!gpuStage || gpuStage->_res.gpu_va == 0ULL) {
+                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                }
+                const int32_t brc = nm_v2_batch_blit_copy_buffer(
+                    cmdBuf->_batch,
+                    buf->_res.token_id, buf->_res.token_generation,
+                    buf->_res.token_kind, buf->_res.token_flags, offset,
+                    gpuStage->_res.token_id, gpuStage->_res.token_generation,
+                    gpuStage->_res.token_kind, gpuStage->_res.token_flags, 0ULL,
+                    gpuCopyBytes);
+                if (brc != NM_V2_OK) {
+                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                }
+                NMV2_LOCK(cmdBuf) {
+                    [cmdBuf->_retainedObjects addObject:gpuStage];
+                }
+                cmdBuf->_hasGpuCommands = YES;
+                static std::atomic<uint32_t> sInPassGpuStageLogs{0};
+                if (sInPassGpuStageLogs.fetch_add(1u, std::memory_order_relaxed) < 4u) {
+                    nm_v2_diag_logf("unaligned constant buffer staged by a GPU copy in a render pass: offset=%llu copy=%llu%s",
+                                    (unsigned long long)offset, (unsigned long long)gpuCopyBytes,
+                                    cpuReadable ? "" : " (private)");
+                }
+                *outBoundRes = gpuStage->_res;
+                if (outBoundOffset) *outBoundOffset = 0ULL;
+                return nm_a740_pack_ubo_descriptor(gpuStage->_res.gpu_va, (uint64_t)copyBytes, outSlotDwords);
+            }
+        }
+        // Sub-dword offsets, or a copy that would run past the buffer: nothing can stage it.
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     // #510 P5-11: All aliasable (`_physRange.byteExtent > 0`) buffers already took the deferred
@@ -29201,9 +29244,10 @@ static inline Class nm_v2_device_superclass(void) {
             return YES;
         // CoreImage makes a GPU context only for a device in Apple2 (CIMetalDeviceIsSupported); otherwise [[CIContext alloc] init] is
         // nil on iOS (no OpenGL ES). CoreUI scales every SF Symbol it rasterizes through such a context, so without this no graphic
-        // icon (Settings' Wi-Fi, Bluetooth, Battery...) could be drawn. Apple1/2 are the A7/A8 feature sets, claimed to CoreImage only:
-        // told Apple2, RenderBox binds constant buffers at 4-byte offsets inside render passes, which this driver cannot always stage
-        // ("descriptor pack failed (status=-10)"), so every icon iconservicesagent composited failed (nm54, nm58).
+        // icon (Settings' Wi-Fi, Bluetooth, Battery...) could be drawn. Apple1/2 are the A7/A8 feature sets, claimed to CoreImage only.
+        // Told Apple2, RenderBox binds constant buffers at 4-byte offsets inside render passes; those are staged by an in-pass GPU copy
+        // now (nm_v2_pack_ubo_or_stage), and iconservicesagent draws every icon with Apple2 claimed to all its callers (nm61), but the
+        // other Apple2-gated paths of the system are untested (claimed system-wide in nm54, many processes failed for that gap).
         // NM_V2_APPLE2_FAMILY=1 claims it to every caller.
         case MTLGPUFamilyApple1:
         case MTLGPUFamilyApple2: {

@@ -1490,6 +1490,56 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     dst_writer, prim_type, idx_va, idx_type, max_indices, indirect_va, draw_count, stride, dst_off,
                     pr_enable, pr_has_custom, pr_custom_idx, need_wfm, emit_pr);
             }
+            case NM_CMD_BLIT_COPY_BUFFER: {
+                // In-pass buffer copy (the driver stages constant buffers bound at 4-byte offsets this way,
+                // NativeAdrenoMetalV2 nm_v2_pack_ubo_or_stage Path 3): a CP copy between draws. It reads only
+                // memory the pass's draws do not write, so replaying it in every GMEM tile is idempotent.
+                const uint64_t src_va = c.inline_args[0];
+                const uint64_t dst_va = c.inline_args[1];
+                const uint64_t size_bytes = c.inline_args[2];
+                if (!dst_writer.in_pass() || src_va == 0 || dst_va == 0 || ((src_va | dst_va | size_bytes) & 3u) != 0 ||
+                    size_bytes == 0 || !((dst_va >= src_va + size_bytes) || (src_va >= dst_va + size_bytes))) {
+                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                }
+                const uint64_t total_dwords = size_bytes / 4u;
+                const uint32_t chunks = static_cast<uint32_t>((total_dwords + 0xFFFFu) / 0x10000u);
+                if (!record_only) {
+                    rs = dst_writer.ensure_budget(16u + 6u * chunks, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    if (rs != NM_EMIT_OK) return rs;
+                    rs = attach_refs_for(idx);
+                    if (rs != NM_EMIT_OK) return rs;
+                }
+                rs = dst_writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+                if (rs != NM_EMIT_OK) return rs;
+                rs = dst_writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+                if (rs != NM_EMIT_OK) return rs;
+                for (uint64_t done = 0; done < total_dwords;) {
+                    const uint32_t chunk_dw = static_cast<uint32_t>(std::min<uint64_t>(total_dwords - done, 0x10000ULL));
+                    const uint64_t cur_src = src_va + done * 4u;
+                    const uint64_t cur_dst = dst_va + done * 4u;
+                    const uint32_t pkt[5] = {
+                        chunk_dw,
+                        static_cast<uint32_t>(cur_src & 0xFFFFFFFFu),
+                        static_cast<uint32_t>((cur_src >> 32) & 0xFFFFFFFFu),
+                        static_cast<uint32_t>(cur_dst & 0xFFFFFFFFu),
+                        static_cast<uint32_t>((cur_dst >> 32) & 0xFFFFFFFFu),
+                    };
+                    rs = dst_writer.emit_pkt7(CP_MEMCPY, pkt, 5);
+                    if (rs != NM_EMIT_OK) return rs;
+                    done += chunk_dw;
+                }
+                rs = dst_writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+                if (rs != NM_EMIT_OK) return rs;
+                const auto ev_inv = CP_EVENT_WRITE7_0(
+                    .event = CACHE_INVALIDATE7,
+                    .write_src = EV_WRITE_USER_32B,
+                    .write_dst = EV_DST_RAM,
+                );
+                const uint32_t inv_w0 = static_cast<uint32_t>(ev_inv.value);
+                rs = dst_writer.emit_pkt7(CP_EVENT_WRITE7, &inv_w0, 1);
+                if (rs != NM_EMIT_OK) return rs;
+                return dst_writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            }
             case NM_CMD_WAIT_FENCE:
             case NM_CMD_SIGNAL_FENCE: {
                 pstate.indirect_wfm_done = false;
@@ -2294,7 +2344,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     commands[j].inline_args[0] != 0ULL) {
                                     return true;
                                 }
-                                if (op == NM_CMD_BIND_RENDER_PIPELINE) {
+                                // Its only write is the staging copy the draws read: the same bytes in every tile.
+                                if (op == NM_CMD_BIND_RENDER_PIPELINE || op == NM_CMD_BLIT_COPY_BUFFER) {
                                     continue;
                                 }
                                 for (const auto &rel : relocs_by_cmd[j]) {
