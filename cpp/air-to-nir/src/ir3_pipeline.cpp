@@ -695,12 +695,20 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE;
     nir_shader *spill_retry_nir =
         eligible_single_on_spill ? nir_shader_clone(nullptr, nir) : nullptr;
+    // A barrier kernel without a fixed workgroup size is compiled for 1024 threads, all resident in one SP; on the A810
+    // (reg_size_vec4 96) that leaves 12 vec4 registers per thread, and a bigger kernel spills to private memory in DRAM
+    // (VideoToolbox VTMTSComputeFunction1x1: ~200 ms per dispatch). Such a kernel is compiled again for 512, then 256
+    // threads; its reported maxTotalThreadsPerThreadgroup (max_waves x wave size) follows the registers it then uses.
+    uint32_t wg_limit = 0u;   // the workgroup size the kept variant was compiled for (0: 1024)
+    nir_shader *wg_retry_nir =
+        (entry.stage == AirStage::Compute && nir->info.workgroup_size_variable) ? nir_shader_clone(nullptr, nir) : nullptr;
 
     // ir3_shader_from_nir takes ownership of `nir`!
     struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
     if (!shader) {
         ralloc_free(nir);
         if (spill_retry_nir) ralloc_free(spill_retry_nir);
+        if (wg_retry_nir) ralloc_free(wg_retry_nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = "ir3_shader_from_nir returned null";
         return res;
@@ -712,6 +720,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
         ir3_shader_destroy(shader);
         if (spill_retry_nir) ralloc_free(spill_retry_nir);
+        if (wg_retry_nir) ralloc_free(wg_retry_nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = "ir3_shader_get_variant failed to emit Adreno 740 IR3 binary";
         return res;
@@ -747,6 +756,40 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             ralloc_free(spill_retry_nir);
             spill_retry_nir = nullptr;
         }
+    }
+
+    if (wg_retry_nir) {
+        static const bool s_log_wg_retry = []() {
+            const char *e = std::getenv("NM_AIR_LOG_WG_RETRY");
+            return e && e[0] && e[0] != '0';
+        }();
+        static const uint32_t kLimits[] = {512u, 256u};
+        wg_limit = 0u;
+        for (uint32_t limit : kLimits) {
+            if (!(v->has_barrier && v->local_size_variable && v->pvtmem_size > 0u)) break;
+            struct ir3_shader_options lim_opts = v->shader_options;
+            lim_opts.max_variable_workgroup_size = limit;
+            nir_shader *clone = nir_shader_clone(nullptr, wg_retry_nir);
+            struct ir3_shader *s3 = clone ? ir3_shader_from_nir(compiler, clone, &lim_opts) : nullptr;
+            if (!s3) continue;
+            struct ir3_shader_variant *v3 =
+                ir3_shader_get_variant(s3, &key, false, opts.capture_disasm, nullptr, nullptr);
+            if (v3 && v3->bin && v3->info.size > 0 && v3->info.sizedwords > 0 && v3->pvtmem_size < v->pvtmem_size) {
+                if (s_log_wg_retry) {
+                    std::fprintf(stderr, "[NM-AIR] CS-WG-LIMIT fn=%s limit=%u pvt=%u->%u regs=%d->%d waves=%u->%u\n",
+                                 entry.func_name.c_str(), limit, v->pvtmem_size, v3->pvtmem_size, v->info.max_reg + 1,
+                                 v3->info.max_reg + 1, v->info.max_waves, v3->info.max_waves);
+                }
+                ir3_shader_destroy(shader);
+                shader = s3;
+                v = v3;
+                wg_limit = limit;
+            } else {
+                ir3_shader_destroy(s3);
+            }
+        }
+        ralloc_free(wg_retry_nir);
+        wg_retry_nir = nullptr;
     }
 
     res.ir3_bytes.resize(v->info.size);
@@ -807,6 +850,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (entry.stage == AirStage::Compute && v->cs.force_linear_dispatch) refl.flags |= NM_AIR_REFL_CS_FORCE_LINEAR;
     if (entry.stage == AirStage::Compute && v->cs.round_robin_mode)      refl.flags |= NM_AIR_REFL_CS_ROUND_ROBIN;
     if (entry.stage == AirStage::Compute && v->has_barrier)              refl.flags |= NM_AIR_REFL_CS_HAS_BARRIER;
+    if (wg_limit == 512u)          refl.flags |= NM_AIR_REFL_CS_WG_MAX_512;
+    if (wg_limit == 256u)          refl.flags |= NM_AIR_REFL_CS_WG_MAX_256;
 
     sha256_bytes(res.ir3_bytes.data(), res.ir3_bytes.size(), refl.binary_sha256);
 

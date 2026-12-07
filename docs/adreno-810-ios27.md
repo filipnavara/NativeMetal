@@ -16,11 +16,16 @@ This branch (`asteroids-a810`) runs NativeMetal on the Adreno 810 (SM7635, gen8,
    `TREE` stands for that tree, e.g. `UniXNU/out-ios/asteroids/ios-27.0.1-24A446/asteroids_ios27/tree`:
    `TREE/.cache/mesa-work` (pinned Mesa 85fda3b plus UniXNU's patches) and `TREE/build/mesa-tu-ios27`.
    If you change anything under `mesa-work`, record it as a patch in UniXNU's
-   `scripts/data/adreno-compiler-inputs.json` (the runtime build refuses unrecorded Mesa changes), then rebuild the ir3
-   archive, since the bundle only links it:
+   `scripts/data/adreno-compiler-inputs.json` (the runtime build refuses unrecorded Mesa changes), then rebuild every
+   Mesa archive the bundle links (`MESA_LIBS` in `tools/build_ios_bundle.py`), since the bundle only links them. Rebuilding
+   only the ir3 archive is not enough when a header changes: a `libir3encode.a` built against an older `ir3_shader.h`
+   corrupts memory at run time.
 
    ```bash
-   ninja -C TREE/build/mesa-tu-ios27 src/freedreno/ir3/libfreedreno_ir3.a
+   ninja -C TREE/build/mesa-tu-ios27 src/freedreno/ir3/libfreedreno_ir3.a src/freedreno/isa/libir3encode.a \
+     src/freedreno/isa/libir3decode.a src/freedreno/common/libfreedreno_common.a src/compiler/nir/libnir.a \
+     src/compiler/isaspec/libisaspec.a src/compiler/libcompiler.a src/util/libmesa_util.a \
+     src/c11/impl/libmesa_util_c11.a src/util/libmesa_util_simd.a src/util/blake3/libblake3.a
    ```
 
 2. Build the bundle from this repository:
@@ -50,6 +55,14 @@ changes, so devices drop their old shader cache.
   Mesa's own driver never uses that path there (`load_shader_consts_via_preamble`). The UniXNU Mesa patch makes ir3 also
   write immediates from the shader preamble on gen8; without it, uniform branches read wrong constants (noise under glass,
   corrupted wallpapers). Driver params for vertex and compute shaders still go through `CP_LOAD_STATE6` and are untested.
+- Registers: the A810's register file is smaller than the A740's (`reg_size_vec4` 96 vs 128). A compute kernel with
+  barriers and no fixed workgroup size is allocated for 1024 resident threads, 12 vec4 registers each, and a bigger one
+  spills to DRAM (VideoToolbox's `VTMTSComputeFunction1x1` took ~200 ms per dispatch). Such a kernel is compiled again for
+  512, then 256 threads (UniXNU Mesa patch `ir3-variable-workgroup-size-limit.patch`), and its
+  `maxTotalThreadsPerThreadgroup` reports that size; a dispatch with larger groups is dropped instead of hanging the GPU.
+- Boot log (UniXNU-asteroids): `[gpu cs]` names compute kernels that dispatch 1024-thread groups, and any dispatch dropped
+  for exceeding its pipeline's limit (`!over max`). Per-encoder GPU timing (`kNMV2PassTiming`) is off: all command buffers
+  sharing one timestamp buffer delayed frames by ~50 ms and left stale frames on screen.
 - UBWC is off on the A810 (gen8 layout not handled yet). LRZ is off.
 - Pooled render targets are zeroed on iOS, since CoreAnimation expects new targets to be transparent.
 

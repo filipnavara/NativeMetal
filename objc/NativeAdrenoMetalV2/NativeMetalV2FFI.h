@@ -96,6 +96,7 @@ int32_t nm_v2_device_get_telemetry(NmV2Device *dev, NmV2TelemetrySnapshot *out_s
 int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);
 int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
 int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t background);
+int32_t nm_v2_device_send_stats(NmV2Device *dev, uint32_t tag, const uint32_t *words, uint32_t count);
 int32_t nm_v2_device_purge_pools(NmV2Device *dev);
 int32_t nm_v2_device_sweep_idle_pools(NmV2Device *dev, uint64_t max_idle_ms, uint64_t *out_next_retry_ms);
 int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);

@@ -85,6 +85,8 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_CS_FORCE_LINEAR   = 1u << 20, /* SP_CS_WIE_CNTL_1.WORKITEMRASTORDER_LINEAR */
     NM_AIR_REFL_CS_ROUND_ROBIN    = 1u << 21, /* SP_CS_CNTL_0.COMPUTERRMODEEN */
     NM_AIR_REFL_CS_HAS_BARRIER    = 1u << 22, /* v->has_barrier: all WG waves must be concurrent */
+    NM_AIR_REFL_CS_WG_MAX_512     = 1u << 23, /* compiled for workgroups of at most 512 threads (it spilled at 1024) */
+    NM_AIR_REFL_CS_WG_MAX_256     = 1u << 24, /* compiled for workgroups of at most 256 threads */
 };
 
 typedef enum NmAirBindingKind {

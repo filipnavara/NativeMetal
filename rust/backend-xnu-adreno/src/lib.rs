@@ -31,7 +31,7 @@ use crate::abi::{
     NativeAdrenoAbiSubmitAccess, NativeAdrenoAbiSubmitAccessLegacy, NativeAdrenoAbiSubmitBuffer,
     NativeAdrenoAbiSubmitManifest, NativeAdrenoAbiSubmitManifestFlexHdr, NativeAdrenoAbiSubmitReply,
     NativeAdrenoAbiSubmitScoped,
-    NativeAdrenoAbiTimestamp, NativeAdrenoAbiWaitFence, NativeAdrenoSharedStatus, NgpMode,
+    NativeAdrenoAbiMetadata, NativeAdrenoAbiTimestamp, NativeAdrenoAbiWaitFence, NativeAdrenoSharedStatus, NgpMode,
     NATIVE_ADRENO_ABI_MAX_BUFFERS, NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES,
     NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ACCESSES, NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_BUFFERS,
     NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ENTRIES, NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_WIRE_BYTES,
@@ -1678,6 +1678,25 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         self.transport
             .call_tunnel(method::GET_TIMESTAMP, &[], as_bytes_mut(&mut ts))?;
         Ok(ts.ticks)
+    }
+
+    /// Sends up to 64 bytes of diagnostic words to the kernel under a four-character tag (Method 9 `SetMetadata` with no object:
+    /// `reserved` carries the tag, e.g. b"PASS"), which the kernel adds up for its boot log.
+    pub fn send_stats(&mut self, tag: u32, words: &[u32]) -> Result<(), XnuAdrenoError> {
+        let mut req = NativeAdrenoAbiMetadata {
+            handle: 0,
+            bytes: 0,
+            reserved: tag,
+            text: [0; crate::abi::NATIVE_ADRENO_ABI_METADATA_BYTES],
+        };
+        let n = words.len().min(crate::abi::NATIVE_ADRENO_ABI_METADATA_BYTES / 4);
+        for (i, w) in words[..n].iter().enumerate() {
+            req.text[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        req.bytes = (n * 4) as u32;
+        self.transport
+            .call_tunnel(method::SET_METADATA, as_bytes(&req), &mut [])?;
+        Ok(())
     }
 
     pub fn set_priority(&mut self, foreground: u32, background: u32) -> Result<(), XnuAdrenoError> {

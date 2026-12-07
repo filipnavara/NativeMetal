@@ -1182,6 +1182,25 @@ pub extern "C" fn nm_v2_device_set_priority(
     })
 }
 
+/// Sends 16 diagnostic words under a four-character tag to the kernel (SetMetadata with no object), for the boot log.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_send_stats(dev: *mut NmV2Device, tag: u32, words: *const u32, count: u32) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || words.is_null() || count == 0 || count > 16 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let w = unsafe { core::slice::from_raw_parts(words, count as usize) };
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match g.backend.send_stats(tag, w) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_BACKEND,
+        }
+    })
+}
+
 /// Immediately purges cached/retired IB BOs, idle non-WS PM4 ring, and idle LRZ BO in the backend
 /// pool (e.g. on macOS memory pressure or `-[unloadShaderCaches]`).
 #[unsafe(no_mangle)]

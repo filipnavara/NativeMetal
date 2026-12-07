@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(17) /* v17: A810 test toggles removed, immediates written by the preamble (UniXNU Mesa patch ir3-a810-immediates-via-preamble); v16: A810 immediates-in-preamble test; v15: A810 no preamble (test); v14: fragment undefs magenta (test); v13: A810 no uniform predicates (test); v12: runtime is_null_texture on texture slots; v11: A810 scalar ALU back on (test); v10: A810 fullsync+fullnop, no scalar ALU, delays 6/10 (test); v5: NmAirReflection max_waves + CS barrier occupancy flag */
+#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(18) /* v18: spilling barrier kernels recompiled for 512/256-thread workgroups (UniXNU Mesa patch ir3-variable-workgroup-size-limit); v17: A810 test toggles removed, immediates written by the preamble (UniXNU Mesa patch ir3-a810-immediates-via-preamble); v16: A810 immediates-in-preamble test; v15: A810 no preamble (test); v14: fragment undefs magenta (test); v13: A810 no uniform predicates (test); v12: runtime is_null_texture on texture slots; v11: A810 scalar ALU back on (test); v10: A810 fullsync+fullnop, no scalar ALU, delays 6/10 (test); v5: NmAirReflection max_waves + CS barrier occupancy flag */
 #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
 #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
 

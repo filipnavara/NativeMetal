@@ -2218,6 +2218,77 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
     return sEnabled == 1;
 }
 
+// GPU time by encoder for the UniXNU boot log (iOS only): each command buffer with encoders samples CP_ALWAYS_ON_COUNTER before and
+// after every render pass (and once its clears are done), around every compute and blit encoder (after a wait for idle) and at its
+// end. Completed command buffers add up per process; about once a second the totals go to the kernel (SetMetadata tagged PASS),
+// which prints them as [gpu passes].
+// Off: with every command buffer writing into the one shared timestamp buffer, frames reached the screen ~50 ms late and the
+// display showed stale frames (nm30/nm31) -- likely false dependencies between command buffers through that buffer.
+static constexpr BOOL kNMV2PassTiming = NO;
+static constexpr uint32_t kNMV2PassTsMarks = 64u;    // timestamps per command buffer
+static constexpr uint32_t kNMV2PassTsBlocks = 256u;  // command buffers in flight (8 B x 64 x 256 = 128 KiB)
+enum : uint8_t {
+    kNMV2MarkCbBegin = 1, kNMV2MarkPassBegin, kNMV2MarkPassCleared, kNMV2MarkPassEnd,
+    kNMV2MarkComputeBegin, kNMV2MarkComputeEnd, kNMV2MarkBlitBegin, kNMV2MarkBlitEnd, kNMV2MarkCbEnd,
+};
+static constexpr uint32_t kNMV2PassInfoClear = 0x80000000u;  // info: render area in 1000 pixels | this flag
+static os_unfair_lock gNMV2PassStatsLock = OS_UNFAIR_LOCK_INIT;
+static uint32_t gNMV2PassStats[16];
+static uint64_t gNMV2PassStatsSentAt;
+static void nm_v2_pass_stats_note(NmV2Device *dev, const volatile uint64_t *t, const uint8_t *kind, const uint32_t *info,
+                                  uint32_t n) {
+    if (n < 2u || !t) return;
+    uint64_t ts[kNMV2PassTsMarks];
+    for (uint32_t i = 0; i < n; ++i) {
+        ts[i] = t[i];
+        // A sample that did not land (stale from an older command buffer) breaks the order; drop the whole command buffer.
+        if (ts[i] == 0ULL || (i && ts[i] < ts[i - 1])) return;
+    }
+    if (ts[n - 1] - ts[0] > 19200000ULL) return;
+    auto us = [](uint64_t a, uint64_t b) -> uint32_t { return (uint32_t)((b - a) * 10ULL / 192ULL); };
+    uint32_t w[16] = {};
+    w[0] = 1u;
+    w[1] = us(ts[0], ts[n - 1]);
+    uint64_t passAt = 0, clearedAt = 0, encAt = 0;
+    uint32_t passInfo = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        switch (kind[i]) {
+        case kNMV2MarkPassBegin: passAt = ts[i]; clearedAt = 0; passInfo = info[i]; break;
+        case kNMV2MarkPassCleared: clearedAt = ts[i]; break;
+        case kNMV2MarkPassEnd: {
+            if (!passAt) break;
+            const uint32_t d = us(passAt, ts[i]), kpx = passInfo & ~kNMV2PassInfoClear;
+            w[2] += 1u; w[3] += d;
+            if ((passInfo & kNMV2PassInfoClear) && clearedAt) { w[4] += 1u; w[5] += us(passAt, clearedAt); }
+            if (kpx >= 1000u) { w[6] += 1u; w[7] += d; }
+            if (kpx < 100u) { w[8] += 1u; w[9] += d; }
+            w[10] += kpx / 10u;
+            if (d > w[15]) w[15] = d;
+            passAt = 0;
+            break;
+        }
+        case kNMV2MarkComputeBegin: case kNMV2MarkBlitBegin: encAt = ts[i]; break;
+        case kNMV2MarkComputeEnd: if (encAt) { w[11] += 1u; w[12] += us(encAt, ts[i]); encAt = 0; } break;
+        case kNMV2MarkBlitEnd: if (encAt) { w[13] += 1u; w[14] += us(encAt, ts[i]); encAt = 0; } break;
+        default: break;
+        }
+    }
+    uint32_t send[16];
+    BOOL due = NO;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&gNMV2PassStatsLock);
+    for (unsigned i = 0; i < 15; ++i) gNMV2PassStats[i] += w[i];
+    if (w[15] > gNMV2PassStats[15]) gNMV2PassStats[15] = w[15];
+    if (now - gNMV2PassStatsSentAt >= 1000000000ULL) {
+        due = YES;
+        gNMV2PassStatsSentAt = now;
+        memcpy(send, gNMV2PassStats, sizeof send);
+        memset(gNMV2PassStats, 0, sizeof gNMV2PassStats);
+    }
+    os_unfair_lock_unlock(&gNMV2PassStatsLock);
+    if (due && dev) (void)nm_v2_device_send_stats(dev, 0x50415353u, send, 16u);  // 'PASS'
+}
+
 @class NMV2Buffer;
 
 @interface NMV2DeviceState : NSObject {
@@ -2226,6 +2297,9 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
     // NM_GPU_TIMESTAMPS=1: one shared timestamp slot ring per device (allocated on first use).
     NMV2Buffer *_gpuTsBuffer;
     std::atomic<uint32_t> _gpuTsNext;
+    // kNMV2PassTiming: the per-encoder timestamp blocks (allocated on first use).
+    NMV2Buffer *_passTsBuffer;
+    std::atomic<uint32_t> _passTsNext;
     NMV2Lock _ioSurfaceTimerUnfairLock;
     NMV2BackendBox *_backendBox;
     io_service_t _acceleratorPort;
@@ -8729,6 +8803,7 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
     uint32_t _csNumWorkgroupsConstid;
     uint32_t _csMaxWaves;
     BOOL _csHasBarrier;
+    uint32_t _csMaxThreads;   // the workgroup size it was compiled for, when below 1024 (0: none)
     // Graphics VS/FS linkage metadata (initialized to 0xFC/255 in -init so r0.x==0 is valid, #199.2).
     uint32_t _vpcStride;
     uint32_t _posLoc;
@@ -8849,6 +8924,8 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
 @interface NMV2ComputePipelineState : NMV2Object <MTLComputePipelineState> {
 @public
     __weak id<MTLDevice> _device;
+    std::atomic<bool> _nmDispatchReported;  // its first large dispatch went to the boot log (CSFN)
+    uint32_t _maxThreads;  // the workgroup size its shader was compiled for, when below 1024 (0: none)
     NMV2BackendBox *_backendBox;
     NMV2Function *_function;
     NSArray<NMV2Function *> *_linkedFunctions;
@@ -9432,6 +9509,13 @@ struct NMV2RenderSlotTable {
     NMV2Buffer *_gpuTsBuffer;
     uint32_t _gpuTsSlot;
     uint8_t _gpuTsState;
+    // kNMV2PassTiming: this command buffer's timestamp block and what each sample marks.
+    NMV2Buffer *_passTsBuffer;
+    uint32_t _passTsBlock;
+    uint32_t _passTsCount;
+    BOOL _passTsOff;
+    uint8_t _passTsKind[kNMV2PassTsMarks];
+    uint32_t _passTsInfo[kNMV2PassTsMarks];
 }
 @property(copy, nullable) NSString *label;
 - (NSMutableDictionary *)userDictionary;
@@ -9475,6 +9559,7 @@ struct NMV2RenderSlotTable {
                                    waitCode:(int32_t)wrc
                                fenceRetired:(BOOL)fenceRetired
                                 deviceState:(NMV2DeviceState *)capturedState;
+- (void)_nmPassMark:(uint8_t)kind info:(uint32_t)info drain:(BOOL)drain;
 @end
 
 static BOOL nm_v2_cb_data_arena_slice_fast(
@@ -15327,6 +15412,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         fn->_csNumWorkgroupsConstid = r.cs_num_workgroups_constid;
         fn->_csMaxWaves = r.max_waves;
         fn->_csHasBarrier = ((r.flags & NM_AIR_REFL_CS_HAS_BARRIER) != 0u);
+        fn->_csMaxThreads = (r.flags & NM_AIR_REFL_CS_WG_MAX_256) ? 256u : (r.flags & NM_AIR_REFL_CS_WG_MAX_512) ? 512u : 0u;
 
         fn->_vfdVertexRegid = r.vs_vertex_id_regid;
         fn->_vfdInstanceRegid = r.vs_instance_id_regid;
@@ -16243,6 +16329,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_csNumWorkgroupsConstid = src->_csNumWorkgroupsConstid;
     fn->_csMaxWaves = src->_csMaxWaves;
     fn->_csHasBarrier = src->_csHasBarrier;
+    fn->_csMaxThreads = src->_csMaxThreads;
     fn->_vpcStride = src->_vpcStride;
     fn->_posLoc = src->_posLoc;
     fn->_psizeLoc = src->_psizeLoc;
@@ -16689,7 +16776,9 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (NSUInteger)maxTotalThreadsPerThreadgroup {
     if (_hasBarrier) {
         if (_maxWaves > 0u) {
-            const NSUInteger cap = (NSUInteger)_maxWaves * [self threadExecutionWidth];
+            NSUInteger cap = (NSUInteger)_maxWaves * [self threadExecutionWidth];
+            // A kernel that would spill at 1024 threads is compiled for fewer, and its registers only fit that many.
+            if (_maxThreads != 0u && cap > _maxThreads) cap = _maxThreads;
             return (cap < 1024u) ? ((cap >= 64u) ? cap : 64u) : 1024u;
         }
         // Unknown compiler occupancy for a barrier-using kernel: stay conservative instead of
@@ -19431,6 +19520,17 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         const uint64_t t0 = p[0], t1 = p[1];
         if (t0 != 0ULL && t1 > t0) gpuTsSpanSec = (double)(t1 - t0) / kNMV2AlwaysOnCounterHz;
     }
+    if (_passTsCount > 1u && _passTsBuffer && wrc == NM_V2_OK) {
+        NMV2DeviceState *psSt = nm_v2_state(_device);
+        if (psSt && psSt->_dev) {
+            const NmV2ResourceInfo res = _passTsBuffer->_res;
+            nm_v2_resource_prepare_cpu_read(psSt->_dev, res.token_id, res.token_generation, res.token_kind, res.token_flags);
+            const volatile uint64_t *p = (const volatile uint64_t *)((const uint8_t *)_passTsBuffer.contents +
+                                                                     (size_t)_passTsBlock * kNMV2PassTsMarks * 8u);
+            nm_v2_pass_stats_note(psSt->_dev, p, _passTsKind, _passTsInfo, _passTsCount);
+        }
+        _passTsCount = 0u;
+    }
     NMV2_LOCK(self) {
         if (_completing || _finished) return;
         _completing = YES;
@@ -20410,6 +20510,40 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
     }
 }
+- (void)_nmPassMark:(uint8_t)kind info:(uint32_t)info drain:(BOOL)drain {
+    if (!kNMV2PassTiming || _passTsOff || !_batch) return;
+    if (!_passTsBuffer) {
+        if (kind == kNMV2MarkCbEnd) return;
+        NMV2DeviceState *st = nm_v2_state(_device);
+        if (!st || !st->_dev) { _passTsOff = YES; return; }
+        NMV2Buffer *tb = nil;
+        NMV2_LOCK(st) { tb = st->_passTsBuffer; }
+        if (!tb) {
+            id<MTLBuffer> nb = [_device newBufferWithLength:(NSUInteger)kNMV2PassTsBlocks * kNMV2PassTsMarks * 8u
+                                                    options:MTLResourceStorageModeShared];
+            if (!nb || ![nb isKindOfClass:[NMV2Buffer class]]) { _passTsOff = YES; return; }
+            NMV2_LOCK(st) {
+                if (!st->_passTsBuffer) st->_passTsBuffer = (NMV2Buffer *)nb;
+                tb = st->_passTsBuffer;
+            }
+        }
+        _passTsBuffer = tb;
+        _passTsBlock = st->_passTsNext.fetch_add(1u, std::memory_order_relaxed) % kNMV2PassTsBlocks;
+        _passTsCount = 0u;
+        if (kind != kNMV2MarkCbBegin) [self _nmPassMark:kNMV2MarkCbBegin info:0u drain:NO];
+    }
+    // The last sample is kept for the command buffer's end.
+    if (_passTsCount >= kNMV2PassTsMarks || (_passTsCount == kNMV2PassTsMarks - 1u && kind != kNMV2MarkCbEnd)) return;
+    const NmV2ResourceInfo res = _passTsBuffer->_res;
+    if (drain && nm_v2_batch_barrier(_batch, 1u, 0u) != NM_V2_OK) return;
+    if (nm_v2_batch_write_timestamp(_batch, res.token_id, res.token_generation, res.token_kind, res.token_flags,
+                                    ((uint64_t)_passTsBlock * kNMV2PassTsMarks + _passTsCount) * 8u) != NM_V2_OK) {
+        return;
+    }
+    _passTsKind[_passTsCount] = kind;
+    _passTsInfo[_passTsCount] = info;
+    _passTsCount += 1u;
+}
 - (void)_nmGpuTsBegin {
     NMV2DeviceState *st = nm_v2_state(_device);
     if (!st || !st->_dev || !_batch) return;
@@ -20454,6 +20588,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     _gpuTsState = 2u;
 }
 - (void)commit {
+    if (_passTsCount > 0u) [self _nmPassMark:kNMV2MarkCbEnd info:0u drain:YES];
     if (_gpuTsState == 1u) [self _nmGpuTsEnd];
     if (_queue) {
         static dispatch_once_t inlineCommitOnce;
@@ -20624,6 +20759,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
     NMV2BlitCommandEncoder *enc = [[NMV2BlitCommandEncoder alloc] init];
     enc->_cmdBuf = self;
+    [self _nmPassMark:kNMV2MarkBlitBegin info:0u drain:YES];
     return enc;
 }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)descriptor {
@@ -20647,6 +20783,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     NMV2ComputeCommandEncoder *enc = [[NMV2ComputeCommandEncoder alloc] init];
     enc->_cmdBuf = self;
     enc->_dispatchType = dispatchType;
+    [self _nmPassMark:kNMV2MarkComputeBegin info:0u drain:YES];
     enc->_csBindlessDirty = YES;
     return enc;
 }
@@ -21552,8 +21689,17 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
     }
 
+    uint32_t passInfo = 0u;
+    if (kNMV2PassTiming) {
+        passInfo = (uint32_t)(((uint64_t)rp.render_width * rp.render_height) / 1000u) & ~kNMV2PassInfoClear;
+        for (uint32_t ci = 0; ci < rp.color_count && ci < 8u; ++ci)
+            if (rp.colors[ci].load_action == NM_LOAD_ACTION_CLEAR) passInfo |= kNMV2PassInfoClear;
+        if (rp.has_depth_stencil && rp.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) passInfo |= kNMV2PassInfoClear;
+        [self _nmPassMark:kNMV2MarkPassBegin info:passInfo drain:NO];
+    }
     const int32_t rc = nm_v2_batch_begin_render_pass_mrt_ex(
         _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen);
+    if (rc == NM_V2_OK && (passInfo & kNMV2PassInfoClear)) [self _nmPassMark:kNMV2MarkPassCleared info:0u drain:NO];
     if (rc != NM_V2_OK) {
         nm_v2_oslog_err("begin_render_pass_mrt_ex failed rc=%d %ux%u colors=%u ds=%u mode=%u arr=%u",
                         rc, rp.render_width, rp.render_height, rp.color_count,
@@ -21928,7 +22074,9 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
                 toTexture:destinationTexture destinationSlice:0 destinationLevel:0
                sliceCount:slices levelCount:levels];
 }
-- (void)endEncoding {}
+- (void)endEncoding {
+    if (_cmdBuf) [_cmdBuf _nmPassMark:kNMV2MarkBlitEnd info:0u drain:YES];
+}
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
     if (![buffer isKindOfClass:[NMV2Buffer class]] || !_cmdBuf || !_cmdBuf->_batch) return;
     NMV2Buffer *b = (NMV2Buffer *)buffer;
@@ -23948,6 +24096,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
         _boundTransientBuffers[i] = nil;
     }
+    if (_cmdBuf) [_cmdBuf _nmPassMark:kNMV2MarkComputeEnd info:0u drain:YES];
 }
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
     if (![state isKindOfClass:[NMV2ComputePipelineState class]] || !_cmdBuf || !_cmdBuf->_batch) {
@@ -25294,8 +25443,45 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     _cmdBuf->_hasGpuCommands = YES;
 }
+// Names a compute pipeline in the UniXNU boot log the first time it dispatches 1024-thread groups (SetMetadata tagged CSFN: grid and
+// group size as 6 x 16 bits, then the function name), to tell which kernel a long GPU job runs.
+- (void)_nmReportDispatch:(MTLSize)groups threads:(MTLSize)tg {
+    [self _nmReportDispatch:groups threads:tg over:NO];
+}
+- (void)_nmReportDispatch:(MTLSize)groups threads:(MTLSize)tg over:(BOOL)over {
+#if TARGET_OS_IPHONE
+    NMV2ComputePipelineState *pso = _pipeline;
+    if (!pso || (!over && tg.width * tg.height * tg.depth < 1024u)) return;
+    if (pso->_nmDispatchReported.exchange(true)) return;
+    NMV2DeviceState *st = _cmdBuf ? nm_v2_state(_cmdBuf->_device) : nil;
+    if (!st || !st->_dev) return;
+    uint32_t w[16] = {};
+    auto c16 = [](NSUInteger v) -> uint32_t { return (uint32_t)(v > 0xffffu ? 0xffffu : v); };
+    w[0] = c16(groups.width) | c16(groups.height) << 16;
+    w[1] = c16(groups.depth) | c16(tg.width) << 16;
+    w[2] = c16(tg.height) | c16(tg.depth) << 16;
+    NSString *name = pso->_function ? pso->_function->_name : nil;
+    if (!name.length) name = pso.label;
+    if (over) name = [@"!over max: " stringByAppendingString:name ?: @""];
+    const char *u = name.UTF8String;
+    if (u) strncpy((char *)&w[3], u, 52);
+    (void)nm_v2_device_send_stats(st->_dev, 0x4353464eu, w, 16u);  // 'CSFN'
+#else
+    (void)groups; (void)tg; (void)over;
+#endif
+}
+// A pipeline compiled for fewer than 1024 threads per group (its kernel would spill otherwise) cannot run a larger group: its
+// barrier waits for waves that do not fit in the SP. Such a dispatch is dropped (and named in the boot log) instead of hanging.
+- (BOOL)_nmGroupTooLarge:(MTLSize)groups threads:(MTLSize)tg {
+    NMV2ComputePipelineState *pso = _pipeline;
+    if (!pso || pso->_maxThreads == 0u || tg.width * tg.height * tg.depth <= pso->_maxThreads) return NO;
+    [self _nmReportDispatch:groups threads:tg over:YES];
+    return YES;
+}
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid
        threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    [self _nmReportDispatch:threadgroupsPerGrid threads:threadsPerThreadgroup];
+    if ([self _nmGroupTooLarge:threadgroupsPerGrid threads:threadsPerThreadgroup]) return;
     [self _dispatchInternalWithGrid:threadgroupsPerGrid
                   nonUniformThreads:MTLSizeMake(0, 0, 0)
                      indirectBuffer:nil
@@ -25313,6 +25499,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         (threadsPerGrid.width + threadsPerThreadgroup.width - 1u) / threadsPerThreadgroup.width,
         (threadsPerGrid.height + threadsPerThreadgroup.height - 1u) / threadsPerThreadgroup.height,
         (threadsPerGrid.depth + threadsPerThreadgroup.depth - 1u) / threadsPerThreadgroup.depth);
+    [self _nmReportDispatch:groups threads:threadsPerThreadgroup];
+    if ([self _nmGroupTooLarge:groups threads:threadsPerThreadgroup]) return;
     [self _dispatchInternalWithGrid:groups
                   nonUniformThreads:threadsPerGrid
                      indirectBuffer:nil
@@ -25331,6 +25519,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
         return;
     }
+    if ([self _nmGroupTooLarge:MTLSizeMake(0, 0, 0) threads:threadsPerThreadgroup]) return;
     [self _dispatchInternalWithGrid:MTLSizeMake(0, 0, 0)
                   nonUniformThreads:MTLSizeMake(0, 0, 0)
                      indirectBuffer:(NMV2Buffer *)indirectBuffer
@@ -27622,6 +27811,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         const int32_t rc = nm_v2_batch_end_render_pass(_cmdBuf->_batch);
         if (rc != NM_V2_OK) {
             [self _recordError:rc message:@"nm_v2_batch_end_render_pass failed"];
+        } else {
+            [_cmdBuf _nmPassMark:kNMV2MarkPassEnd info:0u drain:NO];  // the pass end already waits for idle
         }
     }
     memset(_useMemo, 0, sizeof(_useMemo));
@@ -32813,6 +33004,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_wgoffsetConstid = fn->_csNumWorkgroupsConstid;
     pso->_maxWaves = fn->_csMaxWaves;
     pso->_hasBarrier = fn->_csHasBarrier;
+    pso->_maxThreads = fn->_csMaxThreads;
     pso->_constsUboIdx = fn->_constsUboIdx;
     pso->_constantDataOffset = fn->_constantDataOffset;
     pso->_constantDataSize = fn->_constantDataSize;
