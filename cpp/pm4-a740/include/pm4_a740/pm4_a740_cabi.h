@@ -192,7 +192,7 @@ enum NmPm4TileCounter {
     NM_PM4_TILE_DEPTH,            /* passes with a depth/stencil attachment */
     NM_PM4_TILE_LOAD,             /* passes loading a color attachment (LoadActionLoad) */
     NM_PM4_TILE_TRANSIENT,        /* passes storing no color attachment (all DontCare) */
-    NM_PM4_TILE_MSAA,             /* multisampled passes */
+    NM_PM4_TILE_UBWC,             /* passes rendering to a UBWC color attachment */
     NM_PM4_TILE_CLEAR,            /* passes clearing a color attachment */
     NM_PM4_TILE_SMALL_LOAD,       /* 1..4-tile passes that load a color attachment */
     NM_PM4_TILE_TOTAL_TILES,      /* tiles summed over all passes */

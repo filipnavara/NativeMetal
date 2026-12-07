@@ -658,13 +658,14 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         // What GMEM would take for this pass (CPU only; the pass still runs in sysmem).
         const uint64_t kpx = (uint64_t)pl.render_width * pl.render_height / 1000u;
         NmA740GmemTilePlan plan{};
-        bool any_load = false, any_store = false, any_clear = false;
+        bool any_load = false, any_store = false, any_clear = false, any_ubwc = false;
         for (uint32_t i = 0; i < pl.color_count && i < 8u; ++i) {
             const auto &a = pl.colors[i];
             if (a.pixel_format == NM_FMT_NONE) continue;
             any_load |= (a.load_action == NM_LOAD_ACTION_LOAD);
             any_clear |= (a.load_action == NM_LOAD_ACTION_CLEAR);
             any_store |= (a.store_action == NM_STORE_ACTION_STORE);
+            any_ubwc |= (a.layout == NM_LAYOUT_UBWC_4);
         }
         // The planner notes its own failures as the emit failure site; keep the real one.
         const EmitFailSite saved_fail_site = g_emit_fail_site;
@@ -683,7 +684,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         if (pl.has_depth_stencil) count_tile(NM_PM4_TILE_DEPTH);
         if (any_load) count_tile(NM_PM4_TILE_LOAD);
         if (!any_store) count_tile(NM_PM4_TILE_TRANSIENT);
-        if (samples > 1u) count_tile(NM_PM4_TILE_MSAA);
+        if (any_ubwc) count_tile(NM_PM4_TILE_UBWC);
         if (any_clear) count_tile(NM_PM4_TILE_CLEAR);
     }
 

@@ -29687,12 +29687,15 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     dispatch_once(&sDisableUbwcOnce, ^{
         const char *env = getenv("NATIVE_METAL_DISABLE_UBWC");
         sDisableUbwc = (env != nullptr && env[0] == '1');
-#if defined(NM_DEFAULT_CHIP_ID)
-        // Adreno 810 (gen8) bring-up: no UBWC until its compression (flag layout, fast-clear encoding) is verified on
-        // gen8; boot nm3 showed artifacts where transparent backgrounds were expected.
-        if (NM_DEFAULT_CHIP_ID == NM_ADRENO810_CHIP_ID) sDisableUbwc = YES;
-#endif
     });
+    // Adreno 810 (gen8): UBWC only for the simplest case first -- private, single-sampled 8-bit RGBA/BGRA render targets that
+    // no shader writes (no depth, no storage textures). The layout, RB flag registers and gen8 descriptor translation are
+    // shared with the A740. Boot nm3 showed artifacts with UBWC on, but that build also had the gen8 immediates bug (fixed
+    // in nm26), so it is tried again (2026-12-07).
+    BOOL ubwcGen8Restricted = NO;
+#if defined(NM_DEFAULT_CHIP_ID)
+    ubwcGen8Restricted = (NM_DEFAULT_CHIP_ID == NM_ADRENO810_CHIP_ID);
+#endif
 
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     if (fmt == NM_FMT_NONE) {
@@ -29744,8 +29747,13 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     // - Color Private/Memoryless 1x 2D textures (width >= 16, mips == 1, layers == 1) use UBWC 4.0
     //   when format supports UBWC unless NATIVE_METAL_DISABLE_UBWC=1.
     NmA740Ubwc4Layout ubwc{};
+    const BOOL ubwcGen8Ok = !ubwcGen8Restricted ||
+        (!isDepthStencil &&
+         (desc.usage & MTLTextureUsageRenderTarget) != 0 && (desc.usage & MTLTextureUsageShaderWrite) == 0 &&
+         (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB ||
+          fmt == NM_FMT_RGBA8_UNORM || fmt == NM_FMT_RGBA8_UNORM_SRGB));
     const BOOL ubwcEligible =
-        !sDisableUbwc &&
+        !sDisableUbwc && ubwcGen8Ok &&
         is2dOrMsaa &&
         mips == 1 && layers == 1 &&
         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
