@@ -29199,6 +29199,23 @@ static inline Class nm_v2_device_superclass(void) {
 #pragma clang diagnostic pop
         case MTLGPUFamilyMac2:
             return YES;
+        // CoreImage makes a GPU context only for a device in Apple2 (CIMetalDeviceIsSupported); otherwise [[CIContext alloc] init] is
+        // nil on iOS (no OpenGL ES). CoreUI scales every SF Symbol it rasterizes through such a context, so without this no graphic
+        // icon (Settings' Wi-Fi, Bluetooth, Battery...) could be drawn. Apple1/2 are the A7/A8 feature sets, claimed to CoreImage only:
+        // told Apple2, RenderBox binds constant buffers at 4-byte offsets inside render passes, which this driver cannot always stage
+        // ("descriptor pack failed (status=-10)"), so every icon iconservicesagent composited failed (nm54, nm58).
+        // NM_V2_APPLE2_FAMILY=1 claims it to every caller.
+        case MTLGPUFamilyApple1:
+        case MTLGPUFamilyApple2: {
+            static const BOOL sApple2Everywhere = []() {
+                const char *e = getenv("NM_V2_APPLE2_FAMILY");
+                return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+            }();
+            if (sApple2Everywhere) return YES;
+            Dl_info caller{};
+            return (dladdr(__builtin_return_address(0), &caller) && caller.dli_fname &&
+                    strstr(caller.dli_fname, "/CoreImage.framework/")) ? YES : NO;
+        }
         case MTLGPUFamilyMetal3: {
             // Honest capability reporting: default NO (matches AdrenoMetal; prevents Chromium Dawn
             // from entering unsupported Metal 3 code paths). Opt-in via NM_V2_ENABLE_METAL3_FAMILY=1.
