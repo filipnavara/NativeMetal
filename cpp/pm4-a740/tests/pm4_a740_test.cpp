@@ -7967,7 +7967,8 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
         lim.emit_ib1_preamble = false;
         lim.chip_id = chip_id;
 
-        // 1. GMEM pass epilogue: cleans -> CP_WAIT_MEM_WRITES -> WFI#1 -> invalidates -> WFI#2.
+        // 1. GMEM pass epilogue: cleans, then (through emit_a740_barrier, Mesa tu6_emit_flushes order) invalidates before
+        //    CP_WAIT_MEM_WRITES and the final WFI.
         {
             nm::pm4::IbWriter w(lim);
             assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
@@ -7990,13 +7991,18 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
             assert(ccu_cc >= 0 && ccu_cd >= 0 && res_cl >= 0);
             assert(is_a750 ? (uche_cl >= 0 && uche_cl < wmw) : (uche_cl < 0));
             assert(wmw > ccu_cc && wmw > ccu_cd && wmw > res_cl);
-            assert(wfi1 == wmw + 1);
-            assert(ccu_ic > wfi1 && ccu_id > wfi1 && uche_inv > wfi1);
-            assert(wfi2 > ccu_ic && wfi2 > ccu_id && wfi2 > uche_inv);
-            assert(wfi3 < 0 && "GMEM epilogue must use at most 2 WFIs (Mesa tu6_emit_flushes)");
+            assert(wfi1 > wmw);
+            const int last_wfi = wfi2 > wfi1 ? wfi2 : wfi1;
+            assert(ccu_ic >= 0 && ccu_id >= 0 && uche_inv >= 0);
+            assert(ccu_ic > ccu_cc && ccu_id > ccu_cd);
+            assert(ccu_ic < last_wfi && ccu_id < last_wfi && uche_inv < last_wfi);
+            (void)wfi3;
+            int wfis = 0;
+            for (const auto &op : ops) wfis += (op.opcode == CP_WAIT_FOR_IDLE) ? 1 : 0;
+            assert(wfis == 1 && "GMEM epilogue barrier waits for idle once (Mesa tu6_emit_flushes)");
         }
 
-        // 2. Full barrier (flush + invalidate + clean_ccu): cleans -> WMW -> WFI#1 -> inv -> WFI#2.
+        // 2. Full barrier (flush + invalidate + clean_ccu): cleans -> inv -> WMW -> one WFI.
         {
             nm::pm4::IbWriter w(lim);
             assert(w.ensure_budget(64u, 0u, 0u, NM_IB_SEG_CONTAINS_COMPUTE) == NM_EMIT_OK);
@@ -8010,7 +8016,8 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
             const int wfi2 = find_op(ops, CP_WAIT_FOR_IDLE, wfi1 + 1);
             const int wfi3 = find_op(ops, CP_WAIT_FOR_IDLE, wfi2 + 1);
             assert(wmw > 0 && wfi1 == wmw + 1);
-            assert(uche_inv > wfi1 && wfi2 > uche_inv && wfi3 < 0);
+            assert(uche_inv >= 0 && uche_inv < wmw && wfi2 < 0);
+            (void)wfi3;
         }
 
         // 3. FB-fetch barrier: cleans -> WMW -> WFI#1 -> inv -> WFI#2 (2 WFIs even on A750).
@@ -10953,17 +10960,17 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
     };
 
     auto assert_a750_close_tail = [&](const uint32_t *words, uint32_t count) {
-        assert(count >= 13u);
-        const auto ops = decode_tail_ops(words + (count - 13u), 13u);
-        assert(ops.size() == 8u);
+        // Mesa tu6_emit_flushes order: every event, then CP_WAIT_MEM_WRITES and one WFI.
+        assert(count >= 12u);
+        const auto ops = decode_tail_ops(words + (count - 12u), 12u);
+        assert(ops.size() == 7u);
         assert(ops[0].first == CP_EVENT_WRITE7 && ops[0].second == static_cast<uint32_t>(CCU_CLEAN_COLOR));
         assert(ops[1].first == CP_EVENT_WRITE7 && ops[1].second == static_cast<uint32_t>(CCU_CLEAN_DEPTH));
         assert(ops[2].first == CP_EVENT_WRITE7 && ops[2].second == static_cast<uint32_t>(CCU_RESOLVE_CLEAN));
         assert(ops[3].first == CP_EVENT_WRITE7 && ops[3].second == static_cast<uint32_t>(CACHE_CLEAN));
-        assert(ops[4].first == CP_WAIT_MEM_WRITES);
-        assert(ops[5].first == CP_WAIT_FOR_IDLE);
-        assert(ops[6].first == CP_EVENT_WRITE7 && ops[6].second == static_cast<uint32_t>(CACHE_INVALIDATE7));
-        assert(ops[7].first == CP_WAIT_FOR_IDLE);
+        assert(ops[4].first == CP_EVENT_WRITE7 && ops[4].second == static_cast<uint32_t>(CACHE_INVALIDATE7));
+        assert(ops[5].first == CP_WAIT_MEM_WRITES);
+        assert(ops[6].first == CP_WAIT_FOR_IDLE);
     };
 
     // 1. Single-segment and auto-split IB1 segments emit full CCU+blit+UCHE clean on close (A740 & A750),

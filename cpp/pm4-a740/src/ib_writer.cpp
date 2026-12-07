@@ -654,8 +654,11 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
         ~ScopedBarrierEmit() { flag = false; }
     } scoped_guard(in_barrier_emit_);
 
-    // Mesa tu6_emit_flushes (tu_cmd_buffer.cc:350-420):
-    // Phase 1: Issue all dirty-cache cleans/flushes first so they drain in parallel.
+    // Mesa tu6_emit_flushes (tu_cmd_buffer.cc:351-414): every clean and invalidate event first, then one CP_WAIT_MEM_WRITES
+    // and one CP_WAIT_FOR_IDLE. The events run in order on the GPU, so the invalidates follow the cleans without a wait in
+    // between; a CCU invalidate is always preceded by a CCU clean (Turnip: invalidating a CCU that still holds data fails).
+    // Before 2026-12-07 this waited for idle between the cleans and the invalidates as well: two drains per barrier, ~27 extra
+    // per compositor frame on the A810.
     const auto emit_ev = [&](enum vgt_event_type ev) -> NmEmitStatus {
         const auto ev0 = CP_EVENT_WRITE7_0(
             .event = ev,
@@ -666,82 +669,52 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
         return emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
     };
 
-    if (want_ccu_clean) {
+    if (want_ccu_clean || want_ccu_inv) {
         NmEmitStatus st = emit_ev(CCU_CLEAN_COLOR);
         if (st != NM_EMIT_OK) return st;
         // Also flush depth CCU so UBWC/Sysmem Depth32F writes land before TPL1/A2D reads (#225).
         st = emit_ev(CCU_CLEAN_DEPTH);
         if (st != NM_EMIT_OK) return st;
-        // On A7XX, clean blit/resolve cache (FD_CCU_CLEAN_BLIT_CACHE) so A2D clear/copy/resolve
-        // writes are visible via UCHE/TPL1.
-        st = emit_ev(CCU_RESOLVE_CLEAN);
+    }
+    if (want_ccu_inv) {
+        NmEmitStatus st = emit_ev(CCU_INVALIDATE_COLOR);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_ev(CCU_INVALIDATE_DEPTH);
+        if (st != NM_EMIT_OK) return st;
+    }
+    if (want_ccu_clean || want_uche_clean) {
+        // On A7XX+, clean the blit/resolve cache (FD_CCU_CLEAN_BLIT_CACHE) so A2D clear/copy/resolve writes are visible
+        // via UCHE/TPL1.
+        NmEmitStatus st = emit_ev(CCU_RESOLVE_CLEAN);
         if (st != NM_EMIT_OK) return st;
     }
     if (want_uche_clean) {
-        if (!want_ccu_clean) {
-            NmEmitStatus st = emit_ev(CCU_RESOLVE_CLEAN);
-            if (st != NM_EMIT_OK) return st;
-        }
-        if (is_a750()) {
-            // Adreno 750 ubwc_coherency_quirk (Mesa tu_cmd_buffer.cc:10298):
-            // emit CACHE_CLEAN before WFI + CACHE_INVALIDATE7.
-            NmEmitStatus st = emit_ev(CACHE_CLEAN);
-            if (st != NM_EMIT_OK) return st;
-        } else {
-            NmEmitStatus st = emit_ev(CACHE_FLUSH7);
-            if (st != NM_EMIT_OK) return st;
-        }
+        // Adreno 750 ubwc_coherency_quirk (Mesa tu_cmd_buffer.cc:10298): CACHE_CLEAN instead of CACHE_FLUSH7.
+        NmEmitStatus st = emit_ev(is_a750() ? CACHE_CLEAN : CACHE_FLUSH7);
+        if (st != NM_EMIT_OK) return st;
     }
+    if (want_uche_inv) {
+        NmEmitStatus st = emit_ev(CACHE_INVALIDATE7);
+        if (st != NM_EMIT_OK) return st;
+    }
+    NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
 
-    // Phase 2: Wait for cleans/flushes to land in RAM before any invalidation (fixes PERF-7).
-    const bool need_inv = want_ccu_inv || want_uche_inv;
     if (did_clean) {
-        NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
-        if (st != NM_EMIT_OK) return st;
-        st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-        if (st != NM_EMIT_OK) return st;
-        if (want_ccu_clean) barrier_ccu_flushed_ = true;
-        if (want_uche_clean) barrier_uche_flushed_ = true;
-        // Fresh clean superseded any older invalidations prior to this clean.
+        // A fresh clean supersedes older invalidations unless this barrier invalidates again.
         barrier_ccu_invalidated_ = false;
         barrier_uche_invalidated_ = false;
-        barrier_wfi_done_ = true;
     }
-
-    // Phase 3: Invalidate CCU & UCHE strictly AFTER CP_WAIT_MEM_WRITES + WFI.
-    if (need_inv) {
-        if (want_ccu_inv) {
-            NmEmitStatus st = emit_ev(CCU_INVALIDATE_COLOR);
-            if (st != NM_EMIT_OK) return st;
-            st = emit_ev(CCU_INVALIDATE_DEPTH);
-            if (st != NM_EMIT_OK) return st;
-        }
-        if (want_uche_inv) {
-            NmEmitStatus st = emit_ev(CACHE_INVALIDATE7);
-            if (st != NM_EMIT_OK) return st;
-        }
-        if (!did_clean) {
-            NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
-            if (st != NM_EMIT_OK) return st;
-        }
-        NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-        if (st != NM_EMIT_OK) return st;
-        if (want_ccu_inv) barrier_ccu_invalidated_ = true;
-        if (want_uche_inv) barrier_uche_invalidated_ = true;
-        barrier_wfi_done_ = true;
-        return NM_EMIT_OK;
-    }
-
-    if (!did_clean) {
-        NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
-        if (st != NM_EMIT_OK) return st;
-        st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-        if (st != NM_EMIT_OK) return st;
-        barrier_wfi_done_ = true;
-        return NM_EMIT_OK;
-    }
+    if (want_ccu_clean) barrier_ccu_flushed_ = true;
+    if (want_uche_clean) barrier_uche_flushed_ = true;
+    if (want_ccu_inv) barrier_ccu_invalidated_ = true;
+    if (want_uche_inv) barrier_uche_invalidated_ = true;
+    barrier_wfi_done_ = true;
     return NM_EMIT_OK;
 }
+
 
 NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
     // SYSMEM RB-color -> TPL1 framebuffer-fetch barrier (Mesa tu_cmd_buffer.cc:374-398, 10283-10310):
