@@ -29688,7 +29688,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         const char *env = getenv("NATIVE_METAL_DISABLE_UBWC");
         sDisableUbwc = (env != nullptr && env[0] == '1');
     });
-    // Adreno 810 (gen8): UBWC only for the simplest case first -- private, single-sampled 8-bit RGBA/BGRA render targets that
+    // Adreno 810 (gen8): UBWC only for the simplest case first -- private, single-sampled 8-bit RGBA/BGRA, RGBA16F and RGB10A2
+    // render targets that
     // no shader writes (no depth, no storage textures). The layout, RB flag registers and gen8 descriptor translation are
     // shared with the A740. Boot nm3 showed artifacts with UBWC on, but that build also had the gen8 immediates bug (fixed
     // in nm26), so it is tried again (2026-12-07).
@@ -29751,7 +29752,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         (!isDepthStencil &&
          (desc.usage & MTLTextureUsageRenderTarget) != 0 && (desc.usage & MTLTextureUsageShaderWrite) == 0 &&
          (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB ||
-          fmt == NM_FMT_RGBA8_UNORM || fmt == NM_FMT_RGBA8_UNORM_SRGB));
+          fmt == NM_FMT_RGBA8_UNORM || fmt == NM_FMT_RGBA8_UNORM_SRGB ||
+          // Wide color (2026-12-07, after 8-bit UBWC rendered right in nm40): half float and 10:10:10:2.
+          fmt == NM_FMT_RGBA16_FLOAT || fmt == NM_FMT_RGB10A2_UNORM || fmt == NM_FMT_BGR10A2_UNORM));
     const BOOL ubwcEligible =
         !sDisableUbwc && ubwcGen8Ok &&
         is2dOrMsaa &&
