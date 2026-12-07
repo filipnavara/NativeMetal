@@ -29244,16 +29244,15 @@ static inline Class nm_v2_device_superclass(void) {
             return YES;
         // CoreImage makes a GPU context only for a device in Apple2 (CIMetalDeviceIsSupported); otherwise [[CIContext alloc] init] is
         // nil on iOS (no OpenGL ES). CoreUI scales every SF Symbol it rasterizes through such a context, so without this no graphic
-        // icon (Settings' Wi-Fi, Bluetooth, Battery...) could be drawn. Apple1/2 are the A7/A8 feature sets, claimed to CoreImage only.
-        // Told Apple2, RenderBox binds constant buffers at 4-byte offsets inside render passes; those are staged by an in-pass GPU copy
-        // now (nm_v2_pack_ubo_or_stage), and iconservicesagent draws every icon with Apple2 claimed to all its callers (nm61), but the
-        // other Apple2-gated paths of the system are untested (claimed system-wide in nm54, many processes failed for that gap).
-        // NM_V2_APPLE2_FAMILY=1 claims it to every caller.
+        // icon (Settings' Wi-Fi, Bluetooth, Battery...) could be drawn. Apple1/2 are the A7/A8 feature sets; nothing above is claimed.
+        // Told Apple2, RenderBox binds constant buffers at 4-byte offsets inside render passes (staged by nm_v2_pack_ubo_or_stage's
+        // in-pass GPU copy); claimed to every process (nm62) the system draws and runs as with CoreImage alone.
+        // NM_V2_APPLE2_FAMILY=0 claims it to CoreImage only.
         case MTLGPUFamilyApple1:
         case MTLGPUFamilyApple2: {
             static const BOOL sApple2Everywhere = []() {
                 const char *e = getenv("NM_V2_APPLE2_FAMILY");
-                return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+                return (e && e[0] == '0') ? NO : YES;
             }();
             if (sApple2Everywhere) return YES;
             Dl_info caller{};
