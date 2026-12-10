@@ -33142,8 +33142,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         q->_gpuPriority = 0; // WindowServer compositor stays on High (Ring 0)
         q->_bgPriority = 0;
     } else {
-        q->_gpuPriority = 2; // Normal client apps default to Ring 1
-        q->_bgPriority = 3;
+        // Ordinary clients keep normal (1) / low (2). Upstream's 2 / 3 leaves SpringBoard's
+        // RenderBox renderer idle on iOS 27, so the lock-screen clock is never drawn.
+        q->_gpuPriority = 1;
+        q->_bgPriority = 2;
     }
     return q;
 }
