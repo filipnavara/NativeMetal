@@ -501,8 +501,29 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
         return NO;
     };
 
+    // 0. iOS daemons outside a container (backboardd) get a DARWIN_USER_CACHE_DIR, like their temporary directory, under
+    //    /var/mobile/tmp or /private/var/tmp, which launchd's boot task dirs_cleaner empties at every boot: backboardd compiled
+    //    every shader again at each start (asteroids nm156: 128 of 128 queries cold, about 30 s of one CPU while the home screen
+    //    came up). Their <home>/Library/Caches/<identifier> survives, and backboardd's sandbox allows it (UniXNU's AdrenoMetal
+    //    plug-in kept its m2v cache in Library/Caches/com.apple.backboardd for the same reason).
+    const BOOL darwinCacheVolatile = darwinCache.length == 0 || [darwinCache containsString:@"/tmp/"] ||
+                                     [darwinCache hasSuffix:@"/tmp"];
+    if (darwinCacheVolatile) {
+        NSString *home = NSHomeDirectory();
+        const char *prog = getprogname();
+        NSString *ident = bundleId.length > 0 ? bundleId
+                        : (prog && prog[0] ? [@"com.apple." stringByAppendingString:@(prog)] : nil);
+        if (home.length > 1 && ident.length > 0 && ![home containsString:@"/tmp"]) {
+            NSString *dir = [[[[home stringByAppendingPathComponent:@"Library"]
+                               stringByAppendingPathComponent:@"Caches"]
+                              stringByAppendingPathComponent:ident]
+                             stringByAppendingPathComponent:subName];
+            if (tryDir(dir, nullptr, NO)) return dir;
+        }
+    }
+
     // 1. Unsandboxed reboot-persistent DARWIN_USER_CACHE_DIR/<subName> first.
-    if (darwinCache.length > 0) {
+    if (darwinCache.length > 0 && !darwinCacheVolatile) {
         NSString *topDir = [darwinCache stringByAppendingPathComponent:subName];
         if (tryDir(topDir, nullptr, NO)) return topDir;
 
