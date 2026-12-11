@@ -1386,13 +1386,14 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
         _acceleratorPort = 0;
         return nil;
     }
-    // Dual-Ring GPU priority separation: pin compositor (WindowServer/backboardd) to Ring 0
-    // (foreground=0 High, background=0) and normal client apps to Ring 1 (foreground=2 Normal,
-    // background=3 Low) at device open so compositor flips can preempt app workloads.
+    // The connection's GPU priorities until a queue's submission brings its own (MTLGPUPriority, as the
+    // kernel numbers them: 0 high, 1 normal, 2 low, 3 disabled): the compositor (WindowServer /
+    // backboardd) high in both states, so its frames take the first ring and preempt app work on the
+    // second; everyone else normal while visible and low in the background.
     const char *prog = getprogname();
     const bool isCompositor =
         (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0));
-    (void)nm_v2_device_set_priority(_dev, isCompositor ? 0u : 2u, isCompositor ? 0u : 3u);
+    (void)nm_v2_device_set_priority(_dev, isCompositor ? 0u : 1u, isCompositor ? 0u : 2u);
     return self;
 }
 - (void)_deferIoSurfaceReleaseUntilDeviceClose:(IOSurfaceRef)surf {
@@ -10121,6 +10122,8 @@ struct NMV2RenderSlotTable {
     NMV2BackendBox *_backendBox;
     NMV2CommandQueue *_queue;
     NmV2CommandBatch *_batch;
+    uint32_t _submitGpuPriority, _submitBgPriority; // the queue's priorities when the buffer was committed
+    BOOL _hasSubmitPriority;
     NMV2RenderSlotTable *_renderSlotTable; // Lazily allocated once per CB, reused across render passes
     BOOL _renderSlotTableInUse;
     NMV2TransientBO *_oqScratchBo; // Lazily allocated 64 KiB scratch BO only when OQ is used in this CB
@@ -19017,8 +19020,8 @@ static const uint32_t kNmV2ArchiveVersion = 1u;
     self = [super init];
     if (!self) return nil;
     _maxCommandBufferCount = 64;
-    _gpuPriority = 2; // Normal (Ring 1); avoids 0 (High / Ring 0) when only bg priority is set
-    _bgPriority = 3;  // Low (Ring 1)
+    _gpuPriority = 1; // MTLGPUPriority normal
+    _bgPriority = 2;  // low while the process is in the background
     _executionEnabled = YES;
     _queueCond = [[NSCondition alloc] init];
     _enqueuedOrder = [[NSMutableArray alloc] init];
@@ -19136,7 +19139,8 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
 - (BOOL)commitsWithQoS { return NO; }
 - (BOOL)disableCrossQueueHazardTracking { return NO; }
 - (NSUInteger)qosLevel { return 0; }
-- (BOOL)supportsBackgroundAppRole { return NO; }
+// The kernel takes a background process's work at its queues' background priority (task GPU role), as IOGPU.
+- (BOOL)supportsBackgroundAppRole { return YES; }
 - (void)setCompletionQueue:(dispatch_queue_t)queue {
     if (queue) {
         // Tag custom completion queues with our private key so `waitUntilScheduled` /
@@ -19317,11 +19321,8 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
 - (BOOL)setGPUPriority:(NSUInteger)priority offset:(unsigned short)offset {
     (void)offset;
     if (priority == 3 || priority > 5) return NO;
+    // This queue's alone: its submissions carry it to the kernel (nm_v2_batch_set_priority).
     _gpuPriority = priority;
-    NMV2DeviceState *st = nm_v2_state(_device);
-    if (st && st->_dev) {
-        nm_v2_device_set_priority(st->_dev, (uint32_t)_gpuPriority, (uint32_t)_bgPriority);
-    }
     return YES;
 }
 - (NSUInteger)getGPUPriority { return _gpuPriority; }
@@ -19332,10 +19333,6 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     (void)offset;
     if (priority > 5) return NO;
     _bgPriority = priority;
-    NMV2DeviceState *st = nm_v2_state(_device);
-    if (st && st->_dev) {
-        nm_v2_device_set_priority(st->_dev, (uint32_t)_gpuPriority, (uint32_t)_bgPriority);
-    }
     return YES;
 }
 - (NSUInteger)getBackgroundGPUPriority { return _bgPriority; }
@@ -19343,10 +19340,6 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     if (priority == 3 || priority > 5 || bgPriority > 5) return NO;
     _gpuPriority = priority;
     _bgPriority = bgPriority;
-    NMV2DeviceState *st = nm_v2_state(_device);
-    if (st && st->_dev) {
-        nm_v2_device_set_priority(st->_dev, (uint32_t)_gpuPriority, (uint32_t)_bgPriority);
-    }
     return YES;
 }
 - (pid_t)responsibleProcess { return _responsiblePid; }
@@ -19359,6 +19352,11 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
         if (emSt && emSt->_dev) nm_v2_emit_stats_maybe_send(emSt->_dev);
     }
     [cb _runCommitTimeUboCopies];
+    // The queue's priorities as they stand at commit (RenderBox sets them just before), carried by the
+    // buffer's batches to the kernel.
+    cb->_submitGpuPriority = (uint32_t)_gpuPriority;
+    cb->_submitBgPriority = (uint32_t)_bgPriority;
+    cb->_hasSubmitPriority = YES;
     NSArray<NMV2ResidencySet *> *queueSets = nil;
     NMV2_LOCK(self) {
         if (_residencySets.count > 0) queueSets = [_residencySets copy];
@@ -21445,6 +21443,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                     }
                     uint64_t segFence = 0;
                     BOOL segPreFault = NO;
+                    if (_hasSubmitPriority)
+                        (void)nm_v2_batch_set_priority(seg->_batch, _submitGpuPriority, _submitBgPriority);
                     const int32_t crc = [st _commitBatchWithDirectLease:segLeaseId
                                                                   batch:seg->_batch
                                                                outFence:&segFence
@@ -21738,6 +21738,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             _committingTailBatch = YES;
         }
         BOOL tailPreFault = NO;
+        if (_hasSubmitPriority) (void)nm_v2_batch_set_priority(_batch, _submitGpuPriority, _submitBgPriority);
         commitRc = [st _commitBatchWithDirectLease:tailDirectLeaseId
                                              batch:_batch
                                           outFence:&submittedFence
@@ -30726,7 +30727,10 @@ static inline Class nm_v2_device_superclass(void) {
     return MTLSizeMake(0, 0, 0);
 }
 - (BOOL)supportPriorityBand { return NO; }
-- (BOOL)supportsBackgroundAppRole { return NO; }
+// YES as on IOGPU: the kernel runs a background process's work at its queues' background priority (the task's
+// GPU role). RenderBox reads NO as "this process is in the background" until a UIApplication foreground
+// notification, which SpringBoard and the daemons never get.
+- (BOOL)supportsBackgroundAppRole { return YES; }
 - (BOOL)isSlotted { return NO; }
 - (BOOL)supportsResourceDetachBacking { return NO; }
 - (BOOL)supportsVertexAmplification { return NO; }
@@ -33142,8 +33146,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         q->_gpuPriority = 0; // WindowServer compositor stays on High (Ring 0)
         q->_bgPriority = 0;
     } else {
-        // Ordinary clients keep normal (1) / low (2). Upstream's 2 / 3 leaves SpringBoard's
-        // RenderBox renderer idle on iOS 27, so the lock-screen clock is never drawn.
+        // A new queue is normal (1) in the foreground and low (2) in the background, as IOGPU's. Its
+        // values are what RenderBox reads back and compares its own against before every submission:
+        // with 2 / 3 (low / disabled) it re-prioritises the queue, waiting up to 250 ms on the previous
+        // command buffer, and SpringBoard's lock-screen clock was not drawn (the likely link, unproven).
         q->_gpuPriority = 1;
         q->_bgPriority = 2;
     }

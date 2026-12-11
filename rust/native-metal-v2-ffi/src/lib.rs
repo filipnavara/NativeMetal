@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 #[cfg(all(target_vendor = "apple", not(test), not(feature = "host-mock")))]
@@ -903,7 +903,12 @@ impl NmV2Device {
 pub struct NmV2CommandBatch {
     owner_device_id: u64,
     plan: Mutex<CommandPlan>,
+    /// The GPU priorities of the queue committing this batch (MTLGPUPriority: foreground | background << 8),
+    /// `NO_BATCH_PRIORITY` when none was given (the connection keeps what it was last told).
+    priority: AtomicU32,
 }
+
+const NO_BATCH_PRIORITY: u32 = u32::MAX;
 
 fn guard_ffi<F>(f: F) -> i32
 where
@@ -1248,6 +1253,21 @@ pub extern "C" fn nm_v2_device_set_priority(
             Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_BACKEND,
         }
+    })
+}
+
+/// The GPU priorities (MTLGPUPriority, 0..5; foreground 3 refused) of the queue that commits `batch`: its
+/// submission tells the kernel these first when the connection was last told others, in the same locked
+/// step as the submission, so each queue's work takes its own ring.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_priority(batch: *mut NmV2CommandBatch, foreground: u32, background: u32) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || foreground > 5 || foreground == 3 || background > 5 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        b.priority.store(foreground | background << 8, Ordering::Relaxed);
+        NM_V2_OK
     })
 }
 
@@ -3011,6 +3031,7 @@ pub extern "C" fn nm_v2_batch_create(
         let batch = Box::new(NmV2CommandBatch {
             owner_device_id: d.device_id,
             plan: Mutex::new(plan),
+            priority: AtomicU32::new(NO_BATCH_PRIORITY),
         });
         unsafe {
             *out_batch = Box::into_raw(batch);
@@ -8128,6 +8149,12 @@ fn batch_commit_impl(
             return NM_V2_ERR_FAULT;
         };
         d.drain_pending_cpu_writes(&mut g);
+        // The committing queue's priorities go to the kernel under the same lock as the submission below,
+        // so no other queue's submission can come between them.
+        let prio = b.priority.load(Ordering::Relaxed);
+        if prio != NO_BATCH_PRIORITY {
+            g.backend.ensure_priority(prio & 0xff, (prio >> 8) & 0xff);
+        }
 
         // Mirror view cache transitions onto their owning root BO token and evaluate verified
         // Managed NoCopy roots atomically under Phase 3 lock using `root_cleaned_cpu_gen`:

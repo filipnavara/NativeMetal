@@ -401,6 +401,9 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     pm4_ring_initial_bytes: usize,
     pm4_ring_promoted: bool,
     is_ws_process: bool,
+    /// The GPU priorities (MTLGPUPriority foreground, background) the kernel was last told for this
+    /// connection; a submission from a queue with other values sends its own first.
+    sent_priority: Option<(u32, u32)>,
     pub pm4_ring_hits: u64,
     pub pm4_ring_fallbacks: u64,
     pub ib_pool_hits: u64,
@@ -542,6 +545,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             transport,
             params,
             dev_info,
+            sent_priority: None,
             queue_id: q_rep.queue,
             address_space_generation,
             next_token_id: 1,
@@ -1749,9 +1753,21 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             foreground,
             background,
         };
+        // Remembered whether or not the kernel took it: an old kernel without the method, or one that
+        // refuses the values, is not asked again for every submission.
+        self.sent_priority = Some((foreground, background));
         self.transport
             .call_tunnel(method::SET_PRIORITY, as_bytes(&req), &mut [])?;
         Ok(())
+    }
+
+    /// Tells the kernel the priorities of the queue whose submission follows, when they differ from
+    /// what it was last told. The kernel picks the submission's ring from them (foreground while the
+    /// process renders visible UI, background otherwise).
+    pub fn ensure_priority(&mut self, foreground: u32, background: u32) {
+        if self.sent_priority != Some((foreground, background)) {
+            let _ = self.set_priority(foreground, background);
+        }
     }
 
     pub fn query_gop_mode(&mut self) -> Result<NgpMode, XnuAdrenoError> {
