@@ -18573,7 +18573,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(NMV2CommandBuffer *cmdBuf,
                 if (![cmdBuf _recordCommandAccesses:uboAcc allowSplit:NO outDidSplit:nullptr]) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
-                NMV2TransientBO *gpuStage = nm_v2_alloc_pooled_staging_bo(device, nullptr, 0, allocBytes, NO);
+                NMV2TransientBO *gpuStage = nm_v2_alloc_pooled_staging_bo_state(st, nullptr, 0, allocBytes, NO);
                 if (!gpuStage || gpuStage->_res.gpu_va == 0ULL) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
@@ -38963,8 +38963,16 @@ static inline Class nm_v2_device_superclass(void) {
         // constant buffers at 4-byte offsets inside render passes, staged by nm_v2_pack_ubo_or_stage's in-pass GPU copy.)
         case MTLGPUFamilyApple1:
         case MTLGPUFamilyApple2:
-        case MTLGPUFamilyApple3:
             return YES;
+        case MTLGPUFamilyApple3: {
+            // asteroids (Adreno 810): Apple3 is upstream's claim for the A750; with it the home screen's widgets drew only white
+            // edges (rb1219a, 2026-12-19). NM_V2_APPLE3_FAMILY=1 claims it.
+            static const BOOL sApple3 = []() {
+                const char *e = getenv("NM_V2_APPLE3_FAMILY");
+                return (e && e[0] == '1') ? YES : NO;
+            }();
+            return sApple3;
+        }
 #else
         case MTLGPUFamilyApple3: {
             // In WindowServer, QuartzCore's `CA::OGL::new_metal_context` checks `supportsFamily:Apple3`
