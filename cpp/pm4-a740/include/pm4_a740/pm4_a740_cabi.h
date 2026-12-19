@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Coarse-grained C ABI boundary between Rust metal-plan and C++ A740 PM4 emitter. */
 #ifndef NATIVE_METAL_PM4_A740_CABI_H
 #define NATIVE_METAL_PM4_A740_CABI_H
@@ -19,9 +19,19 @@ extern "C" {
 /* Opt-in flag to skip copying legacy output bo_refs/relocs/fences arrays in NmPm4SegmentedResult
  * while preserving all internal emitter validation, BO tracking, and hazard/fusion checks. */
 #define NM_PM4_EMIT_FLAG_NO_RELOC_TABLES (1u << 1)
+/* Per-batch version of NATIVE_METAL_PREFER_GMEM_1X. Keep the caller's
+ * single-sample GMEM preference, subject to normal eligibility and costs. */
+#define NM_PM4_EMIT_FLAG_PREFER_GMEM_1X (1u << 2)
 
-#define NM_PM4_LRZ_MAX_SLOTS 4u
+#define NM_PM4_LRZ_MAX_SLOTS 12u
 #define NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS (1u << 0)
+
+/* Active LRZ slot count inside NmPm4LrzTracker::slots[NM_PM4_LRZ_MAX_SLOTS]:
+ * A750 uses 8 slots x 1.5 MiB = 12 MiB (fits 4K / 4096^2 shadows);
+ * A740 uses 12 slots x 512 KiB = 6 MiB. */
+static inline uint32_t nm_pm4_lrz_active_slots(uint32_t chip_id) {
+    return (chip_id == NM_ADRENO750_CHIP_ID) ? 8u : 12u;
+}
 
 typedef struct NmPm4LrzSlot {
     uint64_t depth_va;
@@ -137,11 +147,9 @@ void nm_pm4_a740_release_borrowed(void);
 /* Free buffers owned by NmPm4SegmentedResult. Safe to call on zeroed structs. */
 void nm_pm4_a740_result_free(NmPm4SegmentedResult *result);
 
-/* Diagnostics: when the last emit on this thread failed at an instrumented check, write its
- * "file:line" into site_out and the index/opcode of the command being emitted, clear the record and
- * return 1; return 0 when nothing was recorded. */
-int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,
-                                  uint32_t *opcode_out);
+/* Read and clear the thread-local last failure site recorded during PM4 emit/pack. */
+int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap,
+                                  uint32_t *cmd_index_out, uint32_t *opcode_out);
 
 /* Export a SegmentedResult to a Mesa .rd file on disk for offline cffdump verification. */
 NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t base_ib_va,
@@ -151,6 +159,17 @@ NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t b
  * dwords for upload into a persistent state segment bound via `CP_SET_DRAW_STATE` (group_id=0).
  * Returns NM_EMIT_ERR_OUT_OF_CAPACITY if out_capacity_words is smaller than required. */
 NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count);
+
+/* Pre-compile the immutable VS-only subset of a render pipeline for HW-VSC BINNING_PASS
+ * (`CP_SET_DRAW_STATE` group_id=0, paired inline with `emit_render_pipeline_state_binning_dynamic`). */
+NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
     const NmRenderPipelinePayload *pl,
     const NmRenderPipelineMrtExtPayload *mrt_ext,
     const NmRenderPipelineLinkageExtPayload *link_ext,
@@ -226,6 +245,52 @@ enum NmPm4TileCounter {
 void nm_pm4_a740_get_tile_counters(uint64_t out[NM_PM4_TILE_COUNT]);
 uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void);
 void nm_pm4_a740_reset_pass_emit_stats(void);
+/* Host-test override for opt-in NATIVE_METAL_ENABLE_A740_GMEM_CLEAR_UBWC (-1=env, 0=off, 1=on). */
+void nm_pm4_a740_set_a740_gmem_clear_ubwc_override(int state);
+/* Host-test override for A740 3D/HDR/MRT/0-draw <=4-tile SYSMEM routing (-1=env, 0=off, 1=on). */
+void nm_pm4_a740_set_a740_3d_sysmem_1x_override(int state);
+/* Host-test override for A740 1x SYSMEM default (NATIVE_METAL_PREFER_SYSMEM_1X, -1=env, 0=off, 1=on). */
+void nm_pm4_a740_set_a740_prefer_sysmem_1x_override(int state);
+
+/* Optional per-pass hardware CP_ALWAYS_ON_COUNTER profiler (zero overhead when unarmed). */
+/* NATIVE_METAL_PROFILE_CTRS=1 layout inside the pass-profile BO: per timestamp slot, 52 dwords of
+ * A7xx perf counters (SP slots 1..15, TP slots 1..4, UCHE slots 1..6, RBBM slot 0 GPU cycles; 64-bit LO/HI pairs) starting at
+ * NM_PM4_PROF_CTR_OFFSET. The BO must then hold NM_PM4_PROF_CTR_OFFSET + max_slots * 208 bytes. */
+#define NM_PM4_PROF_CTR_OFFSET 16384u
+#define NM_PM4_PROF_CTR_DWORDS 52u
+
+typedef struct NmPm4PassProfileEntry {
+    uint32_t kind;        /* 1=RP_GMEM, 2=RP_SYSMEM, 3=COMPUTE, 4=BLIT, 5=COMPUTE_INDIRECT, 6=VSC_BIN, 7=TILE_SUB */
+    uint32_t width;
+    uint32_t height;
+    uint16_t draws;
+    uint16_t mrt;
+    uint16_t tiles;
+    uint16_t flags;       /* bit0=vsc, bit1=lrz, bit2=has_ds, bit3=c0_ubwc, bit4=c0_tiled, bit5=ds_ubwc, bit6=ds_load, bit7=ds_store, bit8=c0_load, bit9=c0_store */
+    uint16_t c0_fmt;
+    uint16_t ds_fmt;
+    uint32_t ts_start_slot;
+    uint32_t ts_end_slot;
+    uint32_t barriers_before;
+    uint32_t fs_stats;    /* bits0..5=max_full_regs, 6..11=max_half_regs, 12=spill, 13=w64, 14=late_z, 15=kill, 16=prefetch, 17..24=max_instrlen, 25=fb_fetch */
+} NmPm4PassProfileEntry;
+
+void nm_pm4_a740_profile_arm(uint64_t ts_bo_va, uint32_t max_slots);
+uint32_t nm_pm4_a740_profile_take(NmPm4PassProfileEntry *out_entries, uint32_t max_entries,
+                                  uint32_t *out_total_slots, uint32_t *out_batch_start_slot,
+                                  uint32_t *out_batch_end_slot);
+
+typedef struct NmPm4LinearFbProbeEntry {
+    uint64_t sig;
+    uint32_t start_slot;
+    uint32_t end_slot;
+} NmPm4LinearFbProbeEntry;
+
+void nm_pm4_a740_linear_fb_adapt_arm(const uint64_t *promote_sigs, uint32_t promote_count,
+                                     const uint64_t *cooldown_sigs, uint32_t cooldown_count,
+                                     uint64_t probe_ts_va, uint32_t max_slots);
+uint32_t nm_pm4_a740_linear_fb_adapt_take(NmPm4LinearFbProbeEntry *out_probes, uint32_t max_probes,
+                                          uint32_t *out_saw_candidate);
 
 #ifdef __cplusplus
 }

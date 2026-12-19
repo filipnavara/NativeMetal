@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir/bitcode_reader.hpp"
 #include "air_to_nir/mtlb_parser.hpp"
 
@@ -81,12 +81,16 @@ enum ConstantsCode : uint32_t {
     CST_CE_INSERTELT = 15,
     CST_CE_SHUFFLEVEC = 16,
     CST_CE_CMP = 17,
+    CST_INLINEASM_OLD = 18,
     CST_CE_INBOUNDS_GEP = 20,
     CST_DATA = 22,
+    CST_INLINEASM_OLD2 = 23,
     CST_CE_GEP_WITH_INRANGE_INDEX_OLD = 24,
     CST_CE_UNOP = 25,
     CST_POISON = 26,
     CST_CE_GEP = 27,
+    CST_INLINEASM_OLD3 = 28,
+    CST_INLINEASM = 30,
 };
 
 enum FunctionCode : uint32_t {
@@ -132,6 +136,8 @@ enum MetadataCode : uint32_t {
     MD_NAME = 4,
     MD_DISTINCT_NODE = 5,
     MD_KIND = 6,
+    MD_OLD_NODE = 8,
+    MD_OLD_FN_NODE = 9,
     MD_NAMED_NODE = 10,
     MD_ATTACHMENT = 11,
     MD_STRINGS = 35,
@@ -319,13 +325,36 @@ public:
             }
         }
 
+        // Materialize deferred ValueAsMetadata operands from LLVM 3.x MD_OLD_NODE records
+        // after all metadata blocks have finished so 0-based MD indices stay exact.
+        for (const auto &pv : pending_old_md_values_) {
+            if (pv.node_md_idx < mod_.metadata.size() &&
+                pv.op_slot < mod_.metadata[pv.node_md_idx].operands.size()) {
+                AirMetadata val_md;
+                val_md.kind = MdKind::Value;
+                val_md.val_type_id = pv.val_type_id;
+                val_md.val_id = pv.val_id;
+                const uint32_t synthetic_id = static_cast<uint32_t>(mod_.metadata.size());
+                mod_.metadata.push_back(std::move(val_md));
+                mod_.metadata[pv.node_md_idx].operands[pv.op_slot] = synthetic_id;
+            }
+        }
+        pending_old_md_values_.clear();
+
         return true;
     }
 
 private:
+    struct PendingOldMdValue {
+        uint32_t node_md_idx;
+        uint32_t op_slot;
+        uint32_t val_type_id;
+        uint32_t val_id;
+    };
     BitReader br_;
     AirModule &mod_;
     std::unordered_map<uint32_t, std::vector<AbbrevDef>> blockinfo_abbrevs_;
+    std::vector<PendingOldMdValue> pending_old_md_values_;
     uint32_t mod_version_ = 0;
     size_t next_fn_body_idx_ = 0;
 
@@ -820,6 +849,59 @@ private:
                         push_const(std::move(c));
                         return true;
                     }
+                    case CST_INLINEASM_OLD:
+                    case CST_INLINEASM_OLD2:
+                    case CST_INLINEASM_OLD3:
+                    case CST_INLINEASM: {
+                        // CST_INLINEASM_OLD/OLD2/OLD3: [flags, asm_len, asm_chars..., constr_len, constr_chars...]
+                        // CST_INLINEASM (30):          [fnty, flags, asm_len, asm_chars..., constr_len, constr_chars...]
+                        const bool has_fnty = (rec.code == CST_INLINEASM);
+                        const size_t min_vals = has_fnty ? 4u : 3u;
+                        if (rec.vals.size() < min_vals) {
+                            e = "CST_INLINEASM malformed";
+                            return false;
+                        }
+                        size_t idx = 0;
+                        uint32_t explicit_fnty = UINT32_MAX;
+                        if (has_fnty) {
+                            const uint64_t fnty = rec.vals[idx++];
+                            if (fnty >= mod_.types.size()) {
+                                e = "CST_INLINEASM invalid function type ID";
+                                return false;
+                            }
+                            explicit_fnty = static_cast<uint32_t>(fnty);
+                        }
+                        const uint64_t flags = rec.vals[idx++];
+                        const uint64_t asm_len = rec.vals[idx++];
+                        if (asm_len > rec.vals.size() - idx) {
+                            e = "CST_INLINEASM asm string out of bounds";
+                            return false;
+                        }
+                        AirConstant c;
+                        c.kind = ValueKind::ConstInlineAsm;
+                        c.int_val = flags;
+                        c.opcode = explicit_fnty;
+                        c.has_explicit_fnty = has_fnty;
+                        c.inline_asm.reserve(static_cast<size_t>(asm_len));
+                        for (uint64_t i = 0; i < asm_len; ++i) {
+                            c.inline_asm.push_back(static_cast<char>(rec.vals[idx++] & 0xFFu));
+                        }
+                        if (idx >= rec.vals.size()) {
+                            e = "CST_INLINEASM missing constraint string length";
+                            return false;
+                        }
+                        const uint64_t constr_len = rec.vals[idx++];
+                        if (constr_len > rec.vals.size() - idx) {
+                            e = "CST_INLINEASM constraint string out of bounds";
+                            return false;
+                        }
+                        c.inline_asm_constraints.reserve(static_cast<size_t>(constr_len));
+                        for (uint64_t i = 0; i < constr_len; ++i) {
+                            c.inline_asm_constraints.push_back(static_cast<char>(rec.vals[idx++] & 0xFFu));
+                        }
+                        push_const(std::move(c));
+                        return true;
+                    }
                     default: {
                         // Preserve value table numbering even for rare const exprs; lowering will flag if used.
                         AirConstant c;
@@ -894,6 +976,42 @@ private:
                         md.kind = MdKind::Node;
                         md.is_distinct = (rec.code == MD_DISTINCT_NODE);
                         for (uint64_t v : rec.vals) md.operands.push_back(static_cast<uint32_t>(v));
+                        mod_.metadata.push_back(std::move(md));
+                        return true;
+                    }
+                    case MD_OLD_NODE:
+                    case MD_OLD_FN_NODE: {
+                        // LLVM 3.x (Metal 1.x/2.0 e.g. libSDL3.dylib) metadata nodes store
+                        // pairs of (type_id, value_id): Metadata type -> 0-based MD slot (+1),
+                        // Void type -> null (0), other IR types -> inline ValueAsMetadata.
+                        if ((rec.vals.size() & 1u) != 0u) {
+                            e = "MD_OLD_NODE odd operand count";
+                            return false;
+                        }
+                        AirMetadata md;
+                        md.kind = MdKind::Node;
+                        const uint32_t node_idx = static_cast<uint32_t>(mod_.metadata.size());
+                        md.operands.reserve(rec.vals.size() / 2u);
+                        for (size_t i = 0; i + 1 < rec.vals.size(); i += 2) {
+                            const uint64_t raw_tid = rec.vals[i];
+                            const uint64_t raw_vid = rec.vals[i + 1];
+                            if (raw_tid >= mod_.types.size()) {
+                                e = "MD_OLD_NODE invalid type ID";
+                                return false;
+                            }
+                            const uint32_t tid = static_cast<uint32_t>(raw_tid);
+                            const uint32_t vid = static_cast<uint32_t>(raw_vid);
+                            const TypeKind tk = mod_.types[tid].kind;
+                            if (tk == TypeKind::Void) {
+                                md.operands.push_back(0u);
+                            } else if (tk == TypeKind::Metadata) {
+                                md.operands.push_back(vid + 1u);
+                            } else {
+                                const uint32_t slot = static_cast<uint32_t>(md.operands.size());
+                                md.operands.push_back(0u);
+                                pending_old_md_values_.push_back({node_idx, slot, tid, vid});
+                            }
+                        }
                         mod_.metadata.push_back(std::move(md));
                         return true;
                     }
@@ -1398,10 +1516,18 @@ private:
                         }
                         uint32_t ftid = explicit_ftid;
                         if (ftid == 0 && callee_tid < mod_.types.size()) {
-                            if (mod_.types[callee_tid].kind == TypeKind::Pointer)
+                            if (mod_.types[callee_tid].kind == TypeKind::Pointer && !mod_.types[callee_tid].is_opaque_ptr)
                                 ftid = mod_.types[callee_tid].elem_type;
-                            else
+                            else if (mod_.types[callee_tid].kind == TypeKind::Function)
                                 ftid = callee_tid;
+                        }
+                        if (ftid == 0) {
+                            if (const AirConstant *cc = mod_.lookup_constant(fn, callee);
+                                cc && cc->kind == ValueKind::ConstInlineAsm && cc->has_explicit_fnty &&
+                                cc->opcode < mod_.types.size() &&
+                                mod_.types[cc->opcode].kind == TypeKind::Function) {
+                                ftid = cc->opcode;
+                            }
                         }
                         const AirType *ft = (ftid < mod_.types.size() && mod_.types[ftid].kind == TypeKind::Function)
                                                 ? &mod_.types[ftid]
@@ -1521,6 +1647,12 @@ private:
                     case FN_INST_FENCE: {
                         AirInst inst;
                         inst.kind = InstKind::Fence;
+                        // LLVM bitcode FUNC_CODE_INST_FENCE: [ordering, synchscope]
+                        // ordering: 0=NotAtomic, 1=Unordered, 2=Monotonic(Relaxed), 3=Acquire,
+                        //           4=Release, 5=AcqRel, 6=SeqCst
+                        // synchscope: 0=singlethread, 1=cross-thread (system/device)
+                        inst.opcode = rec.vals.size() > 0 ? static_cast<uint32_t>(rec.vals[0]) : 6u;
+                        inst.flags  = rec.vals.size() > 1 ? static_cast<uint32_t>(rec.vals[1]) : 1u;
                         return emit_inst(std::move(inst), false, false);
                     }
                     case FN_INST_ATOMICRMW_OLD:
@@ -1788,7 +1920,7 @@ const AirValueRef *AirModule::lookup_value(const AirFunction *fn, uint32_t val_i
 const AirConstant *AirModule::lookup_constant(const AirFunction *fn, uint32_t val_id) const {
     const AirValueRef *ref = lookup_value(fn, val_id);
     if (!ref) return nullptr;
-    if (ref->kind < ValueKind::ConstNull || ref->kind > ValueKind::ConstExprGep) return nullptr;
+    if (ref->kind < ValueKind::ConstNull || ref->kind > ValueKind::ConstInlineAsm) return nullptr;
     if (val_id < values.size()) {
         return ref->index < constants.size() ? &constants[ref->index] : nullptr;
     }
@@ -1868,9 +2000,15 @@ static uint32_t compute_type_align_memo(const std::vector<AirType> &types, uint3
             res = compute_type_align_memo(types, t.elem_type, size_cache, align_cache, depth + 1u);
             break;
         case TypeKind::Vector: {
+            // simdgroup_matrix_8x8 storage (<64 x f16/bf16/f32>) holds 2 elements per lane.
+            const bool is_sgm = (t.count == 64u && t.elem_type < types.size() &&
+                                 (types[t.elem_type].kind == TypeKind::Half ||
+                                  types[t.elem_type].kind == TypeKind::BFloat16 ||
+                                  types[t.elem_type].kind == TypeKind::Float));
+            const uint32_t eff_cnt = is_sgm ? 2u : static_cast<uint32_t>(t.count);
             // Metal/AIR datalayout: v16:16, v24:32, v32:32, v48:64, v64:64, v96:128, v128:128
             const uint32_t raw = compute_type_size_memo(types, t.elem_type, size_cache, align_cache, depth + 1u) *
-                                 static_cast<uint32_t>(t.count);
+                                 eff_cnt;
             if (raw <= 2) res = 2u;
             else if (raw <= 4) res = 4u;
             else if (raw <= 8) res = 8u;
@@ -1936,8 +2074,13 @@ static uint32_t compute_type_size_memo(const std::vector<AirType> &types, uint32
             break;
         }
         case TypeKind::Vector: {
+            const bool is_sgm = (t.count == 64u && t.elem_type < types.size() &&
+                                 (types[t.elem_type].kind == TypeKind::Half ||
+                                  types[t.elem_type].kind == TypeKind::BFloat16 ||
+                                  types[t.elem_type].kind == TypeKind::Float));
+            const uint32_t eff_cnt = is_sgm ? 2u : static_cast<uint32_t>(t.count);
             const uint32_t raw = compute_type_size_memo(types, t.elem_type, size_cache, align_cache, depth + 1u) *
-                                 static_cast<uint32_t>(t.count);
+                                 eff_cnt;
             res = align_up(raw, compute_type_align_memo(types, id, size_cache, align_cache, depth + 1u));
             break;
         }

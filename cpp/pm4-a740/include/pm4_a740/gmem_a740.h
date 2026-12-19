@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Adreno 740 (0x43050a01) GMEM Binning & Resolve Tile Planner (C11/C++20/ObjC++ ABI).
  * Hardware parameters locked to Mesa 85fda3b36405 freedreno_devices.py (FD740):
  *   - GMEM total = 3 MiB (0x300000), usable = 0x2F4000 (48 KiB color CCU carveout @ 0x2F4000)
@@ -71,14 +71,24 @@ extern "C" {
 #define NM_A740_GMEM_ALIGN_H            UINT32_C(4)
 #define NM_A740_GMEM_MAX_TILES          UINT32_C(256)
 #define NM_A740_VSC_MAX_PIPES           UINT32_C(32)
-#define NM_A740_VSC_PRIM_STRM_PITCH     UINT32_C(131072) /* 128 KiB/pipe * 32 = 4 MiB */
-#define NM_A740_VSC_DRAW_STRM_PITCH     UINT32_C(65536)  /* 64 KiB/pipe * 32 = 2 MiB */
+#define NM_A740_VSC_PRIM_STRM_PITCH     UINT32_C(131072)  /* 128 KiB/pipe * 32 = 4 MiB */
+#define NM_A740_VSC_DRAW_STRM_PITCH     UINT32_C(65536)   /* 64 KiB/pipe * 32 = 2 MiB */
 #define NM_A740_VSC_PAD_BYTES           UINT32_C(0x100)
 #define NM_A740_VSC_PRIM_OFFSET         UINT32_C(0x000000)
 #define NM_A740_VSC_DRAW_OFFSET         UINT32_C(0x400000)
 #define NM_A740_VSC_SIZE_OFFSET         UINT32_C(0x600000)
 #define NM_A740_VSC_STATE_OFFSET        UINT32_C(0x601000)
 #define NM_A740_VSC_MIN_BO_BYTES        UINT32_C(0x602000)
+/* Adreno 750 fixed VSC slot layout (40 MiB/slot, fits 4096-draw / 4K+ scenes without overflow). */
+#define NM_A750_VSC_PRIM_STRM_PITCH     UINT32_C(1048576) /* 1 MiB/pipe * 32 = 32 MiB */
+#define NM_A750_VSC_DRAW_STRM_PITCH     UINT32_C(262144)  /* 256 KiB/pipe * 32 = 8 MiB */
+#define NM_A750_VSC_PRIM_OFFSET         UINT32_C(0x0000000)
+#define NM_A750_VSC_DRAW_OFFSET         UINT32_C(0x2000000)
+#define NM_A750_VSC_SIZE_OFFSET         UINT32_C(0x2800000)
+#define NM_A750_VSC_STATE_OFFSET        UINT32_C(0x2801000)
+#define NM_A750_VSC_MIN_BO_BYTES        UINT32_C(0x2802000)
+#define NM_A750_VSC_SLOT_STRIDE         UINT32_C(0x2900000) /* 41 MiB per VSC slot for double-buffered A750 CB */
+#define NM_A750_VSC_CB_MIN_BO_BYTES     (2u * NM_A750_VSC_SLOT_STRIDE)
 
 typedef struct NmA740VscPlan {
     uint32_t pipe_w;
@@ -86,6 +96,11 @@ typedef struct NmA740VscPlan {
     uint32_t pipe_count_x;
     uint32_t pipe_count_y;
     uint32_t used_pipes;
+    uint32_t prim_strm_pitch;
+    uint32_t draw_strm_pitch;
+    uint32_t prim_offset;
+    uint32_t draw_offset;
+    uint32_t size_offset;
     uint32_t pipe_config[NM_A740_VSC_MAX_PIPES];
     uint32_t pipe_sizes[NM_A740_VSC_MAX_PIPES];
 } NmA740VscPlan;
@@ -159,6 +174,11 @@ int nm_a740_gmem_color_store_uses_cp_blit(const NmRenderPassAttachmentDesc *att,
                                           uint32_t sample_count,
                                           uint32_t render_w,
                                           uint32_t render_h);
+
+/* Shared Mesa tu_clear_blit.cc:2313 pack_blit_event_clear_value helper for RB_RESOLVE_CLEAR_COLOR_DW0..3. */
+void nm_a740_pack_resolve_clear_color(uint16_t pixel_format,
+                                      const uint32_t clear_bits[4],
+                                      uint32_t out_dw[4]);
 
 #ifdef __cplusplus
 }

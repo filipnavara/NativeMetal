@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Unit tests for cpp/pm4-a740:
 //   1. Compute pipeline bind + dispatch + inline constants + bindless + barrier + timestamp
 //   2. Blit buffer fill + buffer copy + A2D texture clear + A2D texture copy + scanout barrier
@@ -10,6 +10,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -132,6 +133,79 @@ std::vector<uint8_t> build_batch(uint64_t as_gen,
     uint32_t crc = nm_command_batch_compute_checksum(out.data(), out.size());
     std::memcpy(out.data() + offsetof(NmCommandBatchHeader, checksum), &crc, sizeof(crc));
     return out;
+}
+
+void test_standalone_scanout() {
+    constexpr uint64_t gen=1, base=0x100100000ull;
+    nm::pm4::IbLimits limits{};
+    limits.chip_id=NM_ADRENO750_CHIP_ID;
+    const char *setting=std::getenv("NATIVE_METAL_DISABLE_SHORT_PRESENT");
+    const bool full=setting && setting[0] && setting[0]!='0';
+    for (auto layout : {NM_LAYOUT_LINEAR,NM_LAYOUT_UBWC_4}) {
+        auto surface=make_res(1,NM_RES_EXTERNAL_IOSURFACE,base,3026944,gen,
+                              NM_FMT_BGRA8_UNORM,1024,724,4096,layout);
+        surface.visibility.capability_flags=NM_VIS_SCANOUT_COMPATIBLE |
+            (layout==NM_LAYOUT_UBWC_4 ? static_cast<uint32_t>(NM_VIS_UBWC_APPROVED_BY_BACKEND) : 0u);
+        NmCommandRecord present{};
+        present.opcode=NM_CMD_PRESENT_SCANOUT;
+        present.flags=NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        present.resource_count=1;
+        present.inline_args[0]=base;
+        present.inline_args[1]=1024;
+        present.inline_args[2]=724;
+        present.inline_args[3]=4096;
+        present.inline_args[4]=NM_FMT_BGRA8_UNORM;
+        NmRelocEntry read{0,0,0,base,1,0};
+        auto one=build_batch(gen,{present},{surface},{read},{},{});
+        nm::pm4::SegmentedBatch output;
+        auto emit=[&](const std::vector<uint8_t> &blob) {
+            return nm::pm4::emit_command_batch(blob.data(),blob.size(),gen,limits,output);
+        };
+        assert(emit(one)==NM_EMIT_OK);
+        assert(output.segments.size()==1 && output.segments[0].word_count==output.words.size());
+        assert(output.segments[0].flags & NM_IB_SEG_HAS_POST_BARRIER);
+        assert(output.bo_refs.size()==1 && output.bo_refs[0].id==1);
+        assert(output.relocs.size()==1 && output.relocs[0].expected_va==base);
+        assert(full ? output.words.size()>200 : output.words.size()<=64);
+        unsigned waits=0,events=0,threads=0;
+        std::vector<uint32_t> sync;
+        for (size_t i=0;i<output.words.size();) {
+            const uint32_t h=output.words[i++];
+            assert((h>>28)==7 || (full && (h>>28)==4));
+            const unsigned op=(h>>16)&127, count=(h>>28)==7 ? h&0x3fff : h&0x7f;
+            assert(i+count<=output.words.size());
+            if ((h>>28)==7) {
+                waits+=op==0x26;
+                events+=op==0x46;
+                threads+=op==0x17;
+                if (op==0x46 || op==0x17 || op==0x12 || op==0x26) {
+                    sync.push_back(h);
+                    for (unsigned k=0;k<count;++k) sync.push_back(output.words[i+k]);
+                }
+            }
+            i+=count;
+        }
+        printf("scanout layout=%d words=%zu events=%u waits=%u thread_controls=%u\n",
+               int(layout),output.words.size(),events,waits,threads);
+        const char *fs_off_env=std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+        const bool fs_off=fs_off_env && fs_off_env[0] && fs_off_env[0]!='0';
+        if (!fs_off) {
+            assert(waits>=3 && events==5 && threads==2);
+            // The full state setup waits once more before reprogramming CCU.
+            // Compare all cache, memory wait and thread-control words.
+            constexpr uint32_t tc=0x70970001, event=0x70460001, idle=0x70268000, writes=0x70928000;
+            std::vector<uint32_t> expected={tc,3,event,0x19,event,0x18,event,0x28,event,0x33,idle};
+            if (full) expected.push_back(idle);
+            expected.insert(expected.end(),{tc,0x08000001,writes,idle,event,0x33,writes,idle});
+            assert(sync==expected);
+        }
+        read.command_index=1;
+        auto two=build_batch(gen,{present,present},{surface},{{0,0,0,base,1,0},read},{},{});
+        assert(emit(two)==NM_EMIT_OK && output.words.size()>200);
+        assert(emit(one)==NM_EMIT_OK);
+        one.back()^=1;
+        assert(emit(one)!=NM_EMIT_OK);
+    }
 }
 
 void test_compute_and_blit_full_rd(const char *rd_out_path) {
@@ -432,6 +506,16 @@ void test_negative_alignment_and_segment_limit() {
     bad_fill.resource_count = 1;
     bad_fill.inline_args[0] = ress[0].gpu_addr.va + 1; // misaligned!
     bad_fill.inline_args[1] = 16;
+    // Since the A2D byte-fill implementation, a nonzero unaligned
+    // byte fill is legal. Zero length remains invalid.
+    {
+        auto byte_batch = build_batch(as_gen, {bad_fill}, ress, {}, {}, {});
+        NmPm4SegmentedResult byte_res{};
+        assert(nm_pm4_a740_emit_batch(byte_batch.data(), byte_batch.size(), as_gen, nullptr, &byte_res) == NM_EMIT_OK);
+        assert(byte_res.word_count && byte_res.segment_count == 1);
+        nm_pm4_a740_result_free(&byte_res);
+    }
+    bad_fill.inline_args[1] = 0;
     auto batch = build_batch(as_gen, {bad_fill}, ress, {}, {}, {});
     NmPm4SegmentedResult res{};
     assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, nullptr, &res) ==
@@ -795,18 +879,24 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
     }
 
     // A pass whose fragment shaders read its own attachments (framebuffer fetch) must serialize overlapping
-    // primitives: GRAS_SC_CNTL.single_prim_mode = FLUSH_PER_OVERLAP_AND_OVERWRITE (1) in sysmem, NO_FLUSH otherwise.
-    for (const bool fb : {false, true}) {
-        nm::pm4::IbWriter fw(nm::pm4::IbLimits{4096, 64, 128, 16});
-        assert(fw.ensure_budget(512, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
-        NmRenderPassBeginPayload sys_rp = rp;
-        sys_rp.render_mode = NM_RENDER_MODE_SYSMEM;
-        assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(fw, sys_rp, nullptr, 0u, fb) == NM_EMIT_OK);
-        nm::pm4::SegmentedBatch fsb{};
-        assert(fw.finish(fsb) == NM_EMIT_OK);
-        uint32_t sc = 0;
-        assert(last_reg_value(fsb.words, 0x80a0u /* GRAS_SC_CNTL */, &sc));
-        assert(((sc >> 3u) & 3u) == (fb ? 1u : 0u));
+    // primitives: GRAS_SC_CNTL.single_prim_mode = FLUSH_PER_OVERLAP (3) on A740 (Mesa Turnip a7xx
+    // has_coherent_ubwc_flag_caches), FLUSH_PER_OVERLAP_AND_OVERWRITE (1) on A750, NO_FLUSH (0) otherwise.
+    for (const uint32_t chip : {NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+        for (const bool fb : {false, true}) {
+            nm::pm4::IbLimits lim{4096, 64, 128, 16};
+            lim.chip_id = chip;
+            nm::pm4::IbWriter fw(lim);
+            assert(fw.ensure_budget(512, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            NmRenderPassBeginPayload sys_rp = rp;
+            sys_rp.render_mode = NM_RENDER_MODE_SYSMEM;
+            assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(fw, sys_rp, nullptr, 0u, fb) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch fsb{};
+            assert(fw.finish(fsb) == NM_EMIT_OK);
+            uint32_t sc = 0;
+            assert(last_reg_value(fsb.words, 0x80a0u /* GRAS_SC_CNTL */, &sc));
+            const uint32_t want = fb ? (chip == NM_ADRENO750_CHIP_ID ? 1u : 3u) : 0u;
+            assert(((sc >> 3u) & 3u) == want);
+        }
     }
 
     NmRenderPipelinePayload pso{};
@@ -2157,8 +2247,14 @@ void test_phase3_layer3_ubwc4_layout_gmem_and_transitions(const char *rd_ubwc_pa
         // Strict negative validation checks
         NmA740Ubwc4Layout bad{};
         assert(nm_a740_compute_ubwc4_layout(15, 64, NM_FMT_BGRA8_UNORM, 1, 1, 1, &bad) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
-        assert(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_BGRA8_UNORM, 1, 4, 1, &bad) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
-        assert(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_DEPTH32_FLOAT_STENCIL8, 1, 1, 1, &bad) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        NmA740Ubwc4MipLayout chain{};
+        assert(nm_a740_compute_ubwc4_mip_layout(256, 256, NM_FMT_BGRA8_UNORM, 1, 4, 1, &chain) == NM_EMIT_OK);
+        assert(chain.base.total_bo_bytes > 256u * 256u * 4u);
+        assert(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_BGRA8_UNORM, 1, 17, 1, &bad) == NM_EMIT_ERR_INVALID_ARGUMENT);
+        NmA740Ubwc4Layout ds{};
+        assert(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_DEPTH32_FLOAT_STENCIL8, 1, 1, 1, &ds) == NM_EMIT_OK);
+        assert(ds.total_bo_bytes >= 256u * 256u * 5u);
+        assert(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_DEPTH32_FLOAT_STENCIL8, 1, 2, 1, &bad) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         assert(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_YCBCR_P010, 1, 1, 1, &bad) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         assert(nm_a740_validate_ubwc4_surface(0x105336040ULL, 0x11000ULL, 1, 128, 128, 512, NM_FMT_BGRA8_UNORM, 1, 1, 1, &bad) == NM_EMIT_ERR_INVALID_ALIGNMENT);
         assert(nm_a740_validate_ubwc4_surface(0x105336000ULL, 0x11000ULL, 1, 128, 128, 576, NM_FMT_BGRA8_UNORM, 1, 1, 1, &bad) == NM_EMIT_ERR_INVALID_ALIGNMENT);
@@ -2207,16 +2303,23 @@ void test_phase3_layer3_ubwc4_layout_gmem_and_transitions(const char *rd_ubwc_pa
         assert((desc[3] & A6XX_TEX_MEMOBJ_3_FLAG) != 0u);
         assert((desc[3] & A6XX_TEX_MEMOBJ_3_TILE_ALL) != 0u);
 
-        // Negative TPL1 UBWC checks: misaligned VA, 1D/3D, mip_levels > 1
+        // A 3D UBWC view may have one level. A 2D view may have a mip chain.
         NmA740TextureDescParams bad = p;
         bad.gpu_va = 0x0000000105336040ULL;
         assert(nm_a740_pack_texture_descriptor(&bad, desc) == NM_EMIT_ERR_INVALID_ALIGNMENT);
         bad = p;
         bad.tex_type = NM_A740_TEX_3D;
+        assert(nm_a740_pack_texture_descriptor(&bad, desc) == NM_EMIT_OK);
+        bad.mip_levels = 2;
+        assert(nm_a740_pack_texture_descriptor(&bad, desc) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        bad = p;
+        bad.tex_type = NM_A740_TEX_1D;
+        bad.height = 1;
         assert(nm_a740_pack_texture_descriptor(&bad, desc) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         bad = p;
         bad.mip_levels = 3;
-        assert(nm_a740_pack_texture_descriptor(&bad, desc) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        assert(nm_a740_pack_texture_descriptor(&bad, desc) == NM_EMIT_OK);
+        assert((desc[0] & A6XX_TEX_MEMOBJ_0_MIPLVLS__MASK) == A6XX_TEX_MEMOBJ_0_MIPLVLS(2));
     }
 
     // 3. Full UBWC 4.0 PM4 Emission -> export ubwc4.rd for real Mesa cffdump verification:
@@ -3152,12 +3255,64 @@ void test_phase3_layer6_and_layer7_indirect_swizzle_mipgen_events_mrt4(const cha
     }
     nm_pm4_a740_result_free(&res);
 
+    // 2b. Hoisted GMEM MTLFence barriers (event_va == 0) are attributed to Fence, never to
+    //     EventSignal/EventWait. Build a variant without event fences or mid-pass fences, with a
+    //     leading WAIT_FENCE and trailing SIGNAL_FENCE (both event_va = 0) around GMEM pass 1.
+    {
+        const char *log_env = std::getenv("NATIVE_METAL_LOG_FAST_SYNC");
+        if (log_env && log_env[0] != '\0' && log_env[0] != '0') {
+            using nm::pm4::NmBarrierOrigin;
+            constexpr size_t kN = static_cast<size_t>(NmBarrierOrigin::Count);
+            std::vector<NmCommandRecord> v;
+            for (const auto &c : cmds) {
+                const bool is_fence = c.opcode == NM_CMD_SIGNAL_FENCE || c.opcode == NM_CMD_WAIT_FENCE;
+                if (is_fence) continue;
+                if (c.opcode == NM_CMD_BIND_RENDER_PIPELINE && c.pass_id == 1) {
+                    NmCommandRecord f{};
+                    f.opcode = NM_CMD_WAIT_FENCE;
+                    f.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                    f.pass_id = 1;
+                    v.push_back(f);
+                }
+                if (c.opcode == NM_CMD_END_PASS && c.pass_id == 1) {
+                    NmCommandRecord f{};
+                    f.opcode = NM_CMD_SIGNAL_FENCE;
+                    f.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                    f.pass_id = 1;
+                    v.push_back(f);
+                }
+                v.push_back(c);
+            }
+            auto vb = build_batch(as_gen, v, ress, {}, {}, payload);
+            uint64_t z0[kN], i0[kN], z1[kN], i1[kN];
+            nm::pm4::fast_sync_origin_counts(z0, i0);
+            NmPm4SegmentedResult vres{};
+            assert(nm_pm4_a740_emit_batch(vb.data(), vb.size(), as_gen, &cfg, &vres) == NM_EMIT_OK);
+            nm_pm4_a740_result_free(&vres);
+            nm::pm4::fast_sync_origin_counts(z1, i1);
+            const size_t fi = static_cast<size_t>(NmBarrierOrigin::Fence);
+            const size_t es = static_cast<size_t>(NmBarrierOrigin::EventSignal);
+            const size_t ew = static_cast<size_t>(NmBarrierOrigin::EventWait);
+            // Trailing intra-queue SIGNAL_FENCE (event_va == 0) is elided (covered by GMEM epilogue /
+            // consumer WAIT_FENCE), so the hoisted leading WAIT_FENCE accounts for >= 1 Fence entry.
+            assert(z1[fi] - z0[fi] >= 1u);
+            assert(z1[es] == z0[es] && i1[es] == i0[es]);
+            assert(z1[ew] == z0[ew] && i1[ew] == i0[ew]);
+        }
+    }
+
     // 3. Negative Contract 7 checks:
     //    - UBWC_4 mipmap generation rejected honestly!
     //    - Misaligned indirect compute buffer rejected honestly!
     {
         NmMipmapGenPayload bad_mip = mip_pl;
         bad_mip.layout = NM_LAYOUT_UBWC_4;
+        // UBWC chains are supported; a linear allocation has no room for the flags.
+        // Exercise both bounds and unknown layouts.
+        NmA740Ubwc4Layout needed{};
+        assert(nm_a740_compute_ubwc4_layout(bad_mip.width0, bad_mip.height0, bad_mip.pixel_format,
+                                            1, bad_mip.mip_levels, bad_mip.array_layers, &needed) == NM_EMIT_OK);
+        assert(bad_mip.total_size_bytes < needed.total_bo_bytes);
         std::vector<uint8_t> bpl(sizeof(bad_mip));
         std::memcpy(bpl.data(), &bad_mip, sizeof(bad_mip));
         NmCommandRecord c{};
@@ -3165,6 +3320,11 @@ void test_phase3_layer6_and_layer7_indirect_swizzle_mipgen_events_mrt4(const cha
         c.payload_bytes = static_cast<uint32_t>(bpl.size());
         auto b = build_batch(as_gen, {c}, ress, {}, {}, bpl);
         NmPm4SegmentedResult bad_res{};
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &bad_res) ==
+               NM_EMIT_ERR_BOUNDS_OVERFLOW);
+        bad_mip.layout = 0xff;
+        std::memcpy(bpl.data(), &bad_mip, sizeof(bad_mip));
+        b = build_batch(as_gen, {c}, ress, {}, {}, bpl);
         assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &bad_res) ==
                NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
@@ -7967,8 +8127,13 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
         lim.emit_ib1_preamble = false;
         lim.chip_id = chip_id;
 
-        // 1. GMEM pass epilogue: cleans, then (through emit_a740_barrier, Mesa tu6_emit_flushes order) invalidates before
-        //    CP_WAIT_MEM_WRITES and the final WFI.
+        const bool fast_sync = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+            return !(e && e[0] != '\0' && e[0] != '0');
+        }();
+        // 1. GMEM pass epilogue:
+        //    FastSync (default): cleans -> invalidates -> CP_WAIT_MEM_WRITES -> WFI#1 (single WFI).
+        //    Legacy (DISABLE_FAST_SYNC=1): cleans -> CP_WAIT_MEM_WRITES -> WFI#1 -> invalidates -> WFI#2.
         {
             nm::pm4::IbWriter w(lim);
             assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
@@ -7980,29 +8145,35 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
             const int ccu_cd = find_event(ops, static_cast<uint32_t>(CCU_CLEAN_DEPTH));
             const int res_cl = find_event(ops, static_cast<uint32_t>(CCU_RESOLVE_CLEAN));
             const int uche_cl = find_event(ops, static_cast<uint32_t>(CACHE_CLEAN));
+            const int uche_fl = find_event(ops, static_cast<uint32_t>(CACHE_FLUSH7));
             const int wmw = find_op(ops, CP_WAIT_MEM_WRITES);
             const int wfi1 = find_op(ops, CP_WAIT_FOR_IDLE, 0);
             const int ccu_ic = find_event(ops, static_cast<uint32_t>(CCU_INVALIDATE_COLOR));
             const int ccu_id = find_event(ops, static_cast<uint32_t>(CCU_INVALIDATE_DEPTH));
             const int uche_inv = find_event(ops, static_cast<uint32_t>(CACHE_INVALIDATE7));
             const int wfi2 = find_op(ops, CP_WAIT_FOR_IDLE, wfi1 + 1);
-            const int wfi3 = find_op(ops, CP_WAIT_FOR_IDLE, wfi2 + 1);
 
             assert(ccu_cc >= 0 && ccu_cd >= 0 && res_cl >= 0);
-            assert(is_a750 ? (uche_cl >= 0 && uche_cl < wmw) : (uche_cl < 0));
+            assert(is_a750 ? (uche_cl >= 0 && uche_cl < wmw && uche_fl < 0)
+                           : (uche_cl < 0 && uche_fl >= 0 && uche_fl < wmw));
             assert(wmw > ccu_cc && wmw > ccu_cd && wmw > res_cl);
-            assert(wfi1 > wmw);
-            const int last_wfi = wfi2 > wfi1 ? wfi2 : wfi1;
-            assert(ccu_ic >= 0 && ccu_id >= 0 && uche_inv >= 0);
-            assert(ccu_ic > ccu_cc && ccu_id > ccu_cd);
-            assert(ccu_ic < last_wfi && ccu_id < last_wfi && uche_inv < last_wfi);
-            (void)wfi3;
-            int wfis = 0;
-            for (const auto &op : ops) wfis += (op.opcode == CP_WAIT_FOR_IDLE) ? 1 : 0;
-            assert(wfis == 1 && "GMEM epilogue barrier waits for idle once (Mesa tu6_emit_flushes)");
+            assert(wfi1 == wmw + 1);
+            // A750 intentionally splits CACHE_CLEAN and CACHE_INVALIDATE7 across two WFIs
+            // (cleans -> WMW -> WFI#1 -> invalidates -> WFI#2) to avoid the PC_DCALL/HLSQ hang.
+            if (fast_sync && !is_a750) {
+                assert(ccu_ic > ccu_cc && ccu_ic < wmw);
+                assert(ccu_id > ccu_cd && ccu_id < wmw);
+                assert(uche_inv > res_cl && uche_inv < wmw);
+                assert(wfi2 < 0 && "FastSync GMEM epilogue must coalesce behind a single WFI");
+            } else {
+                const int wfi3 = find_op(ops, CP_WAIT_FOR_IDLE, wfi2 + 1);
+                assert(ccu_ic > wfi1 && ccu_id > wfi1 && uche_inv > wfi1);
+                assert(wfi2 > ccu_ic && wfi2 > ccu_id && wfi2 > uche_inv);
+                assert(wfi3 < 0 && "Legacy GMEM epilogue must use at most 2 WFIs (Mesa tu6_emit_flushes)");
+            }
         }
 
-        // 2. Full barrier (flush + invalidate + clean_ccu): cleans -> inv -> WMW -> one WFI.
+        // 2. Full barrier (flush + invalidate + clean_ccu): FastSync single-WFI vs legacy double-WFI.
         {
             nm::pm4::IbWriter w(lim);
             assert(w.ensure_budget(64u, 0u, 0u, NM_IB_SEG_CONTAINS_COMPUTE) == NM_EMIT_OK);
@@ -8014,13 +8185,17 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
             const int wfi1 = find_op(ops, CP_WAIT_FOR_IDLE, 0);
             const int uche_inv = find_event(ops, static_cast<uint32_t>(CACHE_INVALIDATE7));
             const int wfi2 = find_op(ops, CP_WAIT_FOR_IDLE, wfi1 + 1);
-            const int wfi3 = find_op(ops, CP_WAIT_FOR_IDLE, wfi2 + 1);
             assert(wmw > 0 && wfi1 == wmw + 1);
-            assert(uche_inv >= 0 && uche_inv < wmw && wfi2 < 0);
-            (void)wfi3;
+            if (fast_sync && !is_a750) {
+                assert(uche_inv >= 0 && uche_inv < wmw && wfi2 < 0);
+            } else {
+                const int wfi3 = find_op(ops, CP_WAIT_FOR_IDLE, wfi2 + 1);
+                assert(uche_inv > wfi1 && wfi2 > uche_inv && wfi3 < 0);
+            }
         }
 
-        // 3. FB-fetch barrier: cleans -> WMW -> WFI#1 -> inv -> WFI#2 (2 WFIs even on A750).
+        // 3. FB-fetch barrier: unified A740+A750 slim 1-WFI when FastSync is on (splitting
+        //    clean/invalidate on A750 when UCHE is dirty, or on legacy/NATIVE_METAL_SPLIT_ALL_BARRIERS).
         {
             nm::pm4::IbWriter w(lim);
             assert(w.ensure_budget(64u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
@@ -8030,11 +8205,46 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
             auto ops = decode_ops(batch.words);
             const int wmw = find_op(ops, CP_WAIT_MEM_WRITES);
             const int wfi1 = find_op(ops, CP_WAIT_FOR_IDLE, 0);
+            const int ccu_ic = find_event(ops, static_cast<uint32_t>(CCU_INVALIDATE_COLOR));
             const int uche_inv = find_event(ops, static_cast<uint32_t>(CACHE_INVALIDATE7));
             const int wfi2 = find_op(ops, CP_WAIT_FOR_IDLE, wfi1 + 1);
-            const int wfi3 = find_op(ops, CP_WAIT_FOR_IDLE, wfi2 + 1);
             assert(wmw > 0 && wfi1 == wmw + 1);
-            assert(uche_inv > wfi1 && wfi2 > uche_inv && wfi3 < 0);
+            if (fast_sync) {
+                assert(ccu_ic < 0 && "FastSync FB-fetch barrier must not wipe Color CCU");
+                if (!is_a750) {
+                    assert(uche_inv >= 0 && uche_inv < wmw && wfi2 < 0);
+                } else {
+                    const int wfi3 = find_op(ops, CP_WAIT_FOR_IDLE, wfi2 + 1);
+                    assert(uche_inv > wfi1 && wfi2 > uche_inv && wfi3 < 0);
+                }
+            } else {
+                const int wfi3 = find_op(ops, CP_WAIT_FOR_IDLE, wfi2 + 1);
+                assert(ccu_ic > wfi1 && uche_inv > wfi1 && wfi2 > uche_inv && wfi3 < 0);
+            }
+        }
+        // 3b. FB-fetch barrier with clean UCHE (color-only dirty): 1-WFI on BOTH A740 and A750,
+        //     0 CCU_INVALIDATE_COLOR, 0 CCU_RESOLVE_CLEAN, 0 CACHE_CLEAN; second call coalesces to 0.
+        if (fast_sync) {
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(64u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            w.clear_dirty_domains();
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR);
+            assert(w.emit_a740_fb_fetch_barrier() == NM_EMIT_OK);
+            const uint32_t words_after_first = w.word_count();
+            assert(w.emit_a740_fb_fetch_barrier() == NM_EMIT_OK);
+            assert(w.word_count() == words_after_first && "Redundant FB-fetch barrier must coalesce");
+            nm::pm4::SegmentedBatch batch{};
+            assert(w.finish(batch) == NM_EMIT_OK);
+            auto ops = decode_ops(batch.words);
+            const int wmw = find_op(ops, CP_WAIT_MEM_WRITES);
+            const int wfi1 = find_op(ops, CP_WAIT_FOR_IDLE, 0);
+            const int wfi2 = find_op(ops, CP_WAIT_FOR_IDLE, wfi1 + 1);
+            assert(find_event(ops, static_cast<uint32_t>(CCU_CLEAN_COLOR)) >= 0);
+            assert(find_event(ops, static_cast<uint32_t>(CCU_RESOLVE_CLEAN)) < 0);
+            assert(find_event(ops, static_cast<uint32_t>(CACHE_CLEAN)) < 0);
+            assert(find_event(ops, static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) < 0);
+            const int uche_inv = find_event(ops, static_cast<uint32_t>(CACHE_INVALIDATE7));
+            assert(uche_inv >= 0 && uche_inv < wmw && wfi1 == wmw + 1 && wfi2 < 0);
         }
     }
 }
@@ -8489,10 +8699,24 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         nm::pm4::SegmentedBatch batch{};
         assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, lim, batch) == NM_EMIT_OK);
         assert(batch.segments.size() == 1u);
-        // Must STAY in GMEM + IB2. The body is split after the framebuffer-fetch bind so the
-        // SB6_FS_TEX load follows its SP_UPDATE_CNTL: 4 patches per tile = 2 CP_INDIRECT_BUFFER
-        // (bind | barrier+draws) + CP_LOAD_STATE6_FRAG + SP_PS_TEXMEMOBJ_BASE.
-        assert(batch.ib2_patches.size() == static_cast<size_t>(plan.total_tiles) * 4u);
+        // Must STAY in GMEM + IB2. With zero-split inline IB2 FB-load (default), the SB6_FS_TEX
+        // load is spliced once into the single body IB2 (1 CP_INDIRECT_BUFFER patch per tile +
+        // 2 IB2-in-IB2 patches for CP_LOAD_STATE6_FRAG and SP_PS_TEXMEMOBJ_BASE). With
+        // NATIVE_METAL_DISABLE_INLINE_FB_LOAD=1, the body splits into 2 IB2s (4 patches/tile).
+        const bool inline_fb_disabled = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_INLINE_FB_LOAD");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        if (inline_fb_disabled) {
+            assert(batch.ib2_patches.size() == static_cast<size_t>(plan.total_tiles) * 4u);
+        } else {
+            assert(batch.ib2_patches.size() == static_cast<size_t>(plan.total_tiles) + 2u);
+            size_t in_ib2_cnt = 0u;
+            for (const auto &p : batch.ib2_patches) {
+                if ((p.ib1_word_offset & 0x80000000u) != 0u) ++in_ib2_cnt;
+            }
+            assert(in_ib2_cnt == 2u);
+        }
         // Verify packed GMEM descriptor in ib2_words tail has TILE6_2 (2) + WZYX (0) + GMEM_BASE!
         const size_t desc_off = batch.ib2_words.size() - 16u;
         const uint32_t tex0 = batch.ib2_words[desc_off + 0u];
@@ -9159,8 +9383,20 @@ void test_fb_fetch_fs_tex_load_follows_sp_update_cntl() {
                     self(batch.ib2_words.data() + p->ib2_word_offset, p->ib2_word_count, false, self);
                 } else if (op == CP_LOAD_STATE6_FRAG && cnt == 3u &&
                            (words[i + 1u] & load_tex_mask) == load_tex_val) {
-                    // SS6_INDIRECT descriptor loads are patched into IB1 only.
-                    assert(is_ib1);
+                    if (!is_ib1) {
+                        // Zero-split inline IB2 FB-load uses an IB2-in-IB2 patch (high bit set) on va_lo.
+                        const uint32_t ib2_va_off =
+                            static_cast<uint32_t>(words - batch.ib2_words.data()) + i + 2u;
+                        bool found_patch = false;
+                        for (const auto &cand : batch.ib2_patches) {
+                            if (cand.segment_index == seg.ib_index &&
+                                cand.ib1_word_offset == (0x80000000u | ib2_va_off)) {
+                                found_patch = true;
+                                break;
+                            }
+                        }
+                        assert(found_patch);
+                    }
                     out.push_back(Ev::LoadFsTex);
                 } else if (op == CP_DRAW_INDX_OFFSET) {
                     out.push_back(Ev::Draw);
@@ -10224,8 +10460,14 @@ void test_gmem_scissor_union_clip_and_tile_culling() {
             assert(s.tiles == 4u && s.ops.size() == 8u);
         }
     }
+    const bool prefer_gmem_1x = []() {
+        const char *e = std::getenv("NATIVE_METAL_PREFER_GMEM_1X");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
     // 2. Union of two scissors: [16,2304) x [16,1700).
-    {
+    //    PR #69/PR #71 early-demotes A750 multi-tile 1x persistent passes without VSC to SYSMEM
+    //    unless NATIVE_METAL_PREFER_GMEM_1X=1.
+    if (prefer_gmem_1x) {
         Cfg cfg{};
         cfg.steps = {{Step::Scissor, 16u, 16u, 100u, 50u}, draw, {Step::Scissor, 2000u, 1500u, 300u, 200u}, draw};
         NmA740GmemTilePlan plan{};
@@ -10265,7 +10507,7 @@ void test_gmem_scissor_union_clip_and_tile_culling() {
     }
     // 5. Two fused Load+Store passes: the union spans both; a P2 draw without its own scissor runs
     //    with the seam's full-target default scissor, so nothing is clipped.
-    {
+    if (prefer_gmem_1x) {
         Cfg cfg{};
         cfg.steps = {dirty, draw};
         cfg.p2_steps = {{Step::Scissor, 100u, 100u, 50u, 50u}, draw};
@@ -10289,7 +10531,7 @@ void test_gmem_scissor_union_clip_and_tile_culling() {
         assert(run(full, nm::pm4::IbLimits{}, plan).tiles == 0u); // full-target scissor: SYSMEM
     }
     // 7. Controls that must keep the whole pass.
-    {
+    if (prefer_gmem_1x) {
         auto control = [&](Cfg cfg) {
             NmA740GmemTilePlan plan{};
             expect_full(run(cfg, desk_a750, plan), plan);
@@ -10950,37 +11192,80 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
         return ops;
     };
 
-    // Upstream bd92010 (dirty-domain fast sync): the close barrier cleans and invalidates only the dirty caches, all
-    // events first in Mesa tu6_emit_flushes order, then one CP_WAIT_MEM_WRITES and one CP_WAIT_FOR_IDLE. A
-    // compute-only segment dirties only UCHE, so its tail is the UCHE clean (CACHE_FLUSH7, or CACHE_CLEAN for the
-    // A750 ubwc_coherency_quirk) and CACHE_INVALIDATE7.
-    auto assert_close_tail = [&](const uint32_t *words, uint32_t count, uint32_t uche_clean) {
+    const bool fast_sync = []() {
+        const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+        return !(e && e[0] != '\0' && e[0] != '0');
+    }();
+    const bool fast_submit_end = fast_sync && []() {
+        const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SUBMIT_END");
+        return !(e && e[0] != '\0' && e[0] != '0');
+    }();
+    auto assert_close_tail = [&](const uint32_t *words, uint32_t count, bool is_a750, bool is_final) {
         const auto ops = decode_tail_ops(words, count);
-        assert(ops.size() >= 4u);
-        const size_t n = ops.size();
-        assert(ops[n - 1u].first == CP_WAIT_FOR_IDLE);
-        assert(ops[n - 2u].first == CP_WAIT_MEM_WRITES);
-        static const uint32_t order[] = {CCU_CLEAN_COLOR, CCU_CLEAN_DEPTH, CCU_RESOLVE_CLEAN, CACHE_FLUSH7, CACHE_CLEAN,
-                                         CCU_INVALIDATE_COLOR, CCU_INVALIDATE_DEPTH, CACHE_INVALIDATE7};
-        size_t i = n - 2u, pos = sizeof(order) / sizeof(order[0]);
-        bool saw_uche_clean = false, saw_uche_inv = false;
-        while (i > 0u && ops[i - 1u].first == CP_EVENT_WRITE7) {
-            const uint32_t ev = ops[i - 1u].second;
-            size_t k = 0;
-            while (k < pos && order[k] != ev) ++k;
-            assert(k < pos && "close-tail events out of Mesa order");
-            pos = k;
-            saw_uche_clean |= ev == uche_clean;
-            saw_uche_inv |= ev == static_cast<uint32_t>(CACHE_INVALIDATE7);
-            --i;
+        // A740 closes with CACHE_CLEAN (writeback only) under FastSync unless
+        // NATIVE_METAL_DISABLE_A740_CACHE_CLEAN_ONLY=1 (cd88bv); CP_MEM_WRITE-dirty closes are not
+        // exercised here.
+        const bool a740_clean_only = fast_sync && []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_A740_CACHE_CLEAN_ONLY");
+            return !(e && e[0] != '\0' && e[0] != '0');
+        }();
+        const uint32_t uche_clean_ev = (is_a750 || a740_clean_only)
+            ? static_cast<uint32_t>(CACHE_CLEAN)
+            : static_cast<uint32_t>(CACHE_FLUSH7);
+        if (fast_submit_end && !is_a750 && is_final) {
+            // A740 final-segment fast submit-end sync: pure-compute submits emit ZERO trailing
+            // CACHE_FLUSH7 / CACHE_INVALIDATE7 / CCU_INVALIDATE_* / WFI (kernel epilogue
+            // NativeAdrenoRing::emitFramedFence handles CCU_INVALIDATE_* + CACHE_CLEAN + IRQ).
+            assert(!ops.empty());
+            assert(ops.back().first == CP_EXEC_CS);
+            return;
         }
-        assert(saw_uche_clean && saw_uche_inv);
+        if (fast_sync && !is_a750) {
+            // A740 mid-batch split or DISABLE_FAST_SUBMIT_END=1 close under FastSync:
+            // UCHE clean + CCU/UCHE invalidates + WMW + single WFI + CP_WAIT_FOR_ME (dst_stages==0).
+            assert(ops.size() >= 7u);
+            const size_t n = ops.size();
+            assert(ops[n - 7u].first == CP_EVENT_WRITE7 && ops[n - 7u].second == uche_clean_ev);
+            assert(ops[n - 6u].first == CP_EVENT_WRITE7 && ops[n - 6u].second == static_cast<uint32_t>(CCU_INVALIDATE_COLOR));
+            assert(ops[n - 5u].first == CP_EVENT_WRITE7 && ops[n - 5u].second == static_cast<uint32_t>(CCU_INVALIDATE_DEPTH));
+            assert(ops[n - 4u].first == CP_EVENT_WRITE7 && ops[n - 4u].second == static_cast<uint32_t>(CACHE_INVALIDATE7));
+            assert(ops[n - 3u].first == CP_WAIT_MEM_WRITES);
+            assert(ops[n - 2u].first == CP_WAIT_FOR_IDLE);
+            assert(ops[n - 1u].first == CP_WAIT_FOR_ME);
+        } else if (fast_sync && is_a750) {
+            // A750 close under FastSync splits CACHE_CLEAN and CACHE_INVALIDATE7 across two WFIs
+            // (UCHE clean -> WMW -> WFI#1 -> CCU/UCHE invalidates -> WFI#2 -> CP_WAIT_FOR_ME) to avoid PC_DCALL/HLSQ hangs.
+            assert(ops.size() >= 8u);
+            const size_t n = ops.size();
+            assert(ops[n - 8u].first == CP_EVENT_WRITE7 && ops[n - 8u].second == uche_clean_ev);
+            assert(ops[n - 7u].first == CP_WAIT_MEM_WRITES);
+            assert(ops[n - 6u].first == CP_WAIT_FOR_IDLE);
+            assert(ops[n - 5u].first == CP_EVENT_WRITE7 && ops[n - 5u].second == static_cast<uint32_t>(CCU_INVALIDATE_COLOR));
+            assert(ops[n - 4u].first == CP_EVENT_WRITE7 && ops[n - 4u].second == static_cast<uint32_t>(CCU_INVALIDATE_DEPTH));
+            assert(ops[n - 3u].first == CP_EVENT_WRITE7 && ops[n - 3u].second == static_cast<uint32_t>(CACHE_INVALIDATE7));
+            assert(ops[n - 2u].first == CP_WAIT_FOR_IDLE);
+            assert(ops[n - 1u].first == CP_WAIT_FOR_ME);
+        } else {
+            // Legacy DISABLE_FAST_SYNC=1: full CCU+resolve+UCHE clean -> WMW -> WFI -> CCU+UCHE inv -> WFI.
+            assert(ops.size() >= 10u);
+            const size_t n = ops.size();
+            assert(ops[n - 10u].first == CP_EVENT_WRITE7 && ops[n - 10u].second == static_cast<uint32_t>(CCU_CLEAN_COLOR));
+            assert(ops[n - 9u].first == CP_EVENT_WRITE7 && ops[n - 9u].second == static_cast<uint32_t>(CCU_CLEAN_DEPTH));
+            assert(ops[n - 8u].first == CP_EVENT_WRITE7 && ops[n - 8u].second == static_cast<uint32_t>(CCU_RESOLVE_CLEAN));
+            assert(ops[n - 7u].first == CP_EVENT_WRITE7 && ops[n - 7u].second == uche_clean_ev);
+            assert(ops[n - 6u].first == CP_WAIT_MEM_WRITES);
+            assert(ops[n - 5u].first == CP_WAIT_FOR_IDLE);
+            assert(ops[n - 4u].first == CP_EVENT_WRITE7 && ops[n - 4u].second == static_cast<uint32_t>(CCU_INVALIDATE_COLOR));
+            assert(ops[n - 3u].first == CP_EVENT_WRITE7 && ops[n - 3u].second == static_cast<uint32_t>(CCU_INVALIDATE_DEPTH));
+            assert(ops[n - 2u].first == CP_EVENT_WRITE7 && ops[n - 2u].second == static_cast<uint32_t>(CACHE_INVALIDATE7));
+            assert(ops[n - 1u].first == CP_WAIT_FOR_IDLE);
+        }
     };
-    auto assert_a740_close_tail = [&](const uint32_t *words, uint32_t count) {
-        assert_close_tail(words, count, static_cast<uint32_t>(CACHE_FLUSH7));
+    auto assert_a740_close_tail = [&](const uint32_t *words, uint32_t count, bool is_final) {
+        assert_close_tail(words, count, false, is_final);
     };
     auto assert_a750_close_tail = [&](const uint32_t *words, uint32_t count) {
-        assert_close_tail(words, count, static_cast<uint32_t>(CACHE_CLEAN));
+        assert_close_tail(words, count, true, true);
     };
 
     // 1. Single-segment and auto-split IB1 segments emit full CCU+blit+UCHE clean on close (A740 & A750),
@@ -11016,7 +11301,7 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
             assert(nm_pm4_a740_emit_batch(single_batch.data(), single_batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
             assert(res.segment_count == 1u);
             assert((res.segments[0].flags & NM_IB_SEG_HAS_POST_BARRIER) != 0u);
-            assert_a740_close_tail(res.words, res.segments[0].word_count);
+            assert_a740_close_tail(res.words, res.segments[0].word_count, true);
             nm_pm4_a740_result_free(&res);
         }
         // Single-segment A750
@@ -11029,7 +11314,7 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
             assert_a750_close_tail(res.words, res.segments[0].word_count);
             nm_pm4_a740_result_free(&res);
         }
-        // Auto-split multi-segment A740: EVERY segment ends with full close clean
+        // Auto-split multi-segment A740: mid-batch splits keep full close clean; final uses fast submit-end
         {
             std::vector<NmCommandRecord> cmds = {bind};
             for (int k = 0; k < 10; ++k) cmds.push_back(disp);
@@ -11040,7 +11325,8 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
             assert(res.segment_count >= 2u);
             for (uint32_t s = 0; s < res.segment_count; ++s) {
                 assert((res.segments[s].flags & NM_IB_SEG_HAS_POST_BARRIER) != 0u);
-                assert_a740_close_tail(res.words + res.segments[s].word_offset, res.segments[s].word_count);
+                assert_a740_close_tail(res.words + res.segments[s].word_offset, res.segments[s].word_count,
+                                       s + 1u == res.segment_count);
             }
             nm_pm4_a740_result_free(&res);
         }
@@ -11060,10 +11346,11 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
         }
     }
 
-    // 2. In-pass SYSMEM NM_CMD_SIGNAL_FENCE emits CCU_CLEAN_COLOR (strictly more than without fence).
+    // 2. In-pass SYSMEM intra-queue MTLFence (event_va == 0): SIGNAL_FENCE is an elided producer
+    //    mark (0 extra CCU_CLEAN_COLOR), while WAIT_FENCE emits CCU_CLEAN_COLOR on the consumer.
     {
         const uint64_t as_gen = 911;
-        auto count_ccu_clean_in_sysmem_pass = [&](bool with_fence) -> uint32_t {
+        auto count_ccu_clean_in_sysmem_pass = [&](uint16_t fence_opcode) -> uint32_t {
             std::vector<NmResourceDescriptor> ress = {
                 make_res(9110, NM_RES_TEXTURE_2D, 0x0000000192000000ULL, 256ULL * 256ULL * 4ULL, as_gen,
                          NM_FMT_BGRA8_UNORM, 256, 256, 1024, NM_LAYOUT_LINEAR),
@@ -11127,7 +11414,7 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
             bind_p.payload_offset = pso_off;
             bind_p.payload_bytes = sizeof(pso);
             NmCommandRecord sf{};
-            sf.opcode = NM_CMD_SIGNAL_FENCE;
+            sf.opcode = fence_opcode;
             sf.pass_id = 1;
             NmCommandRecord dr{};
             dr.opcode = NM_CMD_DRAW_PRIMITIVES;
@@ -11142,7 +11429,7 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
             ep.pass_id = 1;
             ep.inline_args[0] = 1;
 
-            std::vector<NmCommandRecord> cmds = with_fence
+            std::vector<NmCommandRecord> cmds = (fence_opcode != NM_CMD_NOP)
                 ? std::vector<NmCommandRecord>{bp, bind_p, dr, sf, dr, ep}
                 : std::vector<NmCommandRecord>{bp, bind_p, dr, dr, ep};
             auto b = build_batch(as_gen, cmds, ress, {}, {}, pl);
@@ -11169,9 +11456,11 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
             nm_pm4_a740_result_free(&res);
             return clean_cnt;
         };
-        const uint32_t without_fence = count_ccu_clean_in_sysmem_pass(false);
-        const uint32_t with_fence = count_ccu_clean_in_sysmem_pass(true);
-        assert(with_fence == without_fence + 1u);
+        const uint32_t without_fence = count_ccu_clean_in_sysmem_pass(NM_CMD_NOP);
+        const uint32_t with_signal = count_ccu_clean_in_sysmem_pass(NM_CMD_SIGNAL_FENCE);
+        const uint32_t with_wait = count_ccu_clean_in_sysmem_pass(NM_CMD_WAIT_FENCE);
+        assert(with_signal == without_fence);
+        assert(with_wait == without_fence + 1u);
     }
 
     // 3. Unbound-stencil guard: color-only and depth-only passes clear RB_STENCIL_CNTL.STENCIL_ENABLE,
@@ -12144,12 +12433,23 @@ void test_r1c_a2d_blit_regs_and_gmem_memoryless_ds_fb_fetch() {
         nm_pm4_a740_result_free(&res);
     }
 
-    // 1b. NM_CMD_BLIT_FILL_BUFFER (>=512B, misaligned head + tail) -> CCU clean before head AND before tail CP_MEM_WRITE
+    // 1b. NM_CMD_BLIT_FILL_BUFFER (>=512B, misaligned head + tail) -> CCU clean before head (when CCU dirty)
+    //     AND before tail CP_MEM_WRITE.
     {
         const uint64_t as_gen = 961;
         std::vector<NmResourceDescriptor> ress = {
             make_res(9611, NM_RES_BUFFER, 0x0000000196100000ULL, 65536ULL, as_gen),
         };
+        // Pre-dirty CCU via an aligned 512B A2D fill so FastSync MUST flush dirty CCU before
+        // the misaligned head CP_MEM_WRITE of the second fill.
+        NmCommandRecord pre_fill{};
+        pre_fill.opcode = NM_CMD_BLIT_FILL_BUFFER;
+        pre_fill.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        pre_fill.resource_start = 0;
+        pre_fill.resource_count = 1;
+        pre_fill.inline_args[0] = ress[0].gpu_addr.va;
+        pre_fill.inline_args[1] = 1024ULL;
+        pre_fill.inline_args[2] = 0x11111111ULL;
         NmCommandRecord fill{};
         fill.opcode = NM_CMD_BLIT_FILL_BUFFER;
         fill.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
@@ -12158,7 +12458,7 @@ void test_r1c_a2d_blit_regs_and_gmem_memoryless_ds_fb_fetch() {
         fill.inline_args[0] = ress[0].gpu_addr.va + 12ULL; // 52B head_misalign
         fill.inline_args[1] = 4096ULL + 128ULL + 52ULL + 20ULL; // 52B head + 2 A2D chunks + 20B tail
         fill.inline_args[2] = 0x55667788ULL;
-        auto b = build_batch(as_gen, {fill}, ress, {}, {}, {});
+        auto b = build_batch(as_gen, {pre_fill, fill}, ress, {}, {}, {});
         NmPm4EmitConfig cfg{16384, 256, 1024, 128, NM_ADRENO740_CHIP_ID, 0u};
         NmPm4SegmentedResult res{};
         assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
@@ -12167,10 +12467,9 @@ void test_r1c_a2d_blit_regs_and_gmem_memoryless_ds_fb_fetch() {
         int first_clean, first_mw, first_blit, clean_after, last_mw;
         scan_a2d_blit_regs(res.words, res.word_count, all_ok, blits,
                            first_clean, first_mw, first_blit, clean_after, last_mw);
-        assert(blits == 2u && all_ok && "every A2D chunk must program TPL1/SP/GRAS_SRC regs before CP_BLIT");
-        // Upstream bd92010 dirty-domain barriers: nothing has dirtied the CCU since segment init, so the pre-head
-        // clean before the misaligned head CP_MEM_WRITE is elided (emit_a740_barrier is still called).
-        assert(first_mw >= 0 && "misaligned head must be written with CP_MEM_WRITE");
+        assert(blits == 3u && all_ok && "every A2D chunk must program TPL1/SP/GRAS_SRC regs before CP_BLIT");
+        assert(first_clean >= 0 && first_mw > first_clean &&
+               "pre-head CCU clean must precede misaligned head CP_MEM_WRITE when CCU is dirty");
         assert(clean_after > first_blit && last_mw > clean_after &&
                "A2D CCU clean must precede tail CP_MEM_WRITE");
         nm_pm4_a740_result_free(&res);
@@ -13443,8 +13742,13 @@ void test_occlusion_queries() {
         const Pm4Stats st = scan_res(r_with_cfg);
         assert(st.sample_cntl_writes == 0u && st.zpass_begin == 0u && st.zpass_end == 0u);
         assert(st.mem_write_zero_scratch == 0u && st.m2m_1src == 0u && st.cond_write5 == 0u);
-        // Since upstream bd92010 an A2C + sample-shading PSO takes A6XX_LATE_Z as in Mesa tu6_build_depth_plane_z_mode;
-        // the occlusion-query config must not change that (the identical-output checks above).
+        // PR #69 (Mesa Turnip correctness): A2C / SampleShading PSOs always use A6XX_LATE_Z
+        // so alpha-to-coverage discards cannot pollute Early-Z depth writes.
+        bool saw_late_z = false;
+        for (uint32_t zv : st.depth_plane_zmodes) {
+            if ((zv & A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE__MASK) == A6XX_LATE_Z) saw_late_z = true;
+        }
+        assert(saw_late_z);
         nm_pm4_a740_result_free(&r_none);
         nm_pm4_a740_result_free(&r_with_cfg);
     }
@@ -13537,7 +13841,7 @@ void test_occlusion_queries() {
         assert(st.zpass_begin == 2u && st.zpass_end == 2u);
         assert(st.sample_cntl_copy == 2u && st.sample_cntl_reset >= 1u);
         assert(st.m2m_1src == 2u && st.m2m_2src == 0u && st.cond_write5 == 0u);
-        assert(st.cache_inv7 >= 2u);
+        assert(st.cache_inv7 >= 1u); // OQ epilogue mandatory CACHE_INVALIDATE7 (static_init/submit_end skip redundant ones on A740)
         // A2C pipe must flip EARLY_Z -> LATE_Z on OQ enable, then back to EARLY_Z on Disabled!
         assert(st.depth_plane_zmodes.size() >= 3u);
         assert((st.depth_plane_zmodes[st.depth_plane_zmodes.size() - 2u] &
@@ -13672,7 +13976,2062 @@ void test_occlusion_queries() {
     std::printf("PASS: test_occlusion_queries (ZeroOverhead/Counting/Boolean/Reset/Accumulate/GmemMultiBin/Reuse/AutoClose/Negatives)\n");
 }
 
+void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
+    const bool fast_sync = []() {
+        const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+        return !(e && e[0] != '\0' && e[0] != '0');
+    }();
+    auto count_events = [](const std::vector<uint32_t> &words, uint32_t target_ev) -> uint32_t {
+        uint32_t hits = 0u;
+        for (size_t i = 0u; i < words.size();) {
+            const uint32_t hdr = words[i];
+            const uint32_t type = hdr >> 28u;
+            if (type == 4u) {
+                i += 1u + (hdr & 0x7Fu);
+            } else if (type == 7u) {
+                const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                const uint32_t cnt = hdr & 0x7FFFu;
+                if (op == CP_EVENT_WRITE7 && cnt >= 1u && (words[i + 1u] & 0x3Fu) == (target_ev & 0x3Fu)) {
+                    ++hits;
+                }
+                i += 1u + cnt;
+            } else {
+                break;
+            }
+        }
+        return hits;
+    };
+    auto count_pkt7 = [](const std::vector<uint32_t> &words, uint32_t target_op) -> uint32_t {
+        uint32_t hits = 0u;
+        for (size_t i = 0u; i < words.size();) {
+            const uint32_t hdr = words[i];
+            const uint32_t type = hdr >> 28u;
+            if (type == 4u) {
+                i += 1u + (hdr & 0x7Fu);
+            } else if (type == 7u) {
+                const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                const uint32_t cnt = hdr & 0x7FFFu;
+                if (op == target_op) ++hits;
+                i += 1u + cnt;
+            } else {
+                break;
+            }
+        }
+        return hits;
+    };
+
+    // 1. A740 Turnip SYSMEM FastSync: clear sync, pre-DS clear sync, Fast Path B (CCU->CCU WFI-only),
+    //    COLOR_OUTPUT -> FRAGMENT selective CCU color clean + UCHE inv (preserving dirty depth),
+    //    and skip unconditional full barrier at emit_sysmem_render_pass_end().
+    if (fast_sync) {
+        nm::pm4::IbLimits lim{};
+        lim.emit_ib1_preamble = false;
+        lim.chip_id = NM_ADRENO740_CHIP_ID;
+
+        // 1a. SYSMEM A2D color clear sync: CCU_CLEAN_COLOR + CCU_INVALIDATE_COLOR + WFI, 0 UCHE clean/inv.
+        {
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(64u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(w.emit_a740_sysmem_clear_sync(true, false) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch b{};
+            assert(w.finish(b) == NM_EMIT_OK);
+            assert(count_events(b.words, static_cast<uint32_t>(CCU_CLEAN_COLOR)) == 1u);
+            assert(count_events(b.words, static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) == 1u);
+            assert(count_events(b.words, static_cast<uint32_t>(CCU_CLEAN_DEPTH)) == 0u);
+            assert(count_events(b.words, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
+            assert(count_events(b.words, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 0u);
+            assert(count_pkt7(b.words, CP_WAIT_FOR_IDLE) == 1u);
+        }
+
+        // 1b. Pre-DS clear sync: flushes & invalidates CCU depth when NM_DIRTY_CCU_DEPTH is set.
+        {
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(64u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_DEPTH);
+            assert(w.emit_a740_sysmem_pre_ds_clear_sync() == NM_EMIT_OK);
+            assert((w.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_CCU_DEPTH) == 0u);
+            nm::pm4::SegmentedBatch b{};
+            assert(w.finish(b) == NM_EMIT_OK);
+            assert(count_events(b.words, static_cast<uint32_t>(CCU_CLEAN_DEPTH)) == 1u);
+            assert(count_events(b.words, static_cast<uint32_t>(CCU_INVALIDATE_DEPTH)) == 1u);
+            assert(count_pkt7(b.words, CP_WAIT_FOR_IDLE) == 1u);
+        }
+
+        // 1c. Fast Path B (COLOR_OUTPUT -> COLOR_OUTPUT): WFI-only, ZERO CCU/UCHE events.
+        {
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(64u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR);
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_COLOR_OUTPUT, NM_STAGE_COLOR_OUTPUT, 0u) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch b{};
+            assert(w.finish(b) == NM_EMIT_OK);
+            assert(count_pkt7(b.words, CP_WAIT_FOR_IDLE) == 1u);
+            assert(count_pkt7(b.words, CP_EVENT_WRITE7) == 0u);
+        }
+
+        // 1d. COLOR_OUTPUT -> FRAGMENT: CCU_CLEAN_COLOR + CACHE_INVALIDATE7 only; keeps dirty depth intact.
+        {
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(64u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR | nm::pm4::IbWriter::NM_DIRTY_CCU_DEPTH);
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_COLOR_OUTPUT, NM_STAGE_FRAGMENT, 0u) == NM_EMIT_OK);
+            assert((w.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR) == 0u);
+            assert((w.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_CCU_DEPTH) != 0u);
+            nm::pm4::SegmentedBatch b{};
+            assert(w.finish(b) == NM_EMIT_OK);
+            assert(count_events(b.words, static_cast<uint32_t>(CCU_CLEAN_COLOR)) == 1u);
+            assert(count_events(b.words, static_cast<uint32_t>(CCU_CLEAN_DEPTH)) == 0u);
+            assert(count_events(b.words, static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) == 0u);
+            assert(count_events(b.words, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
+            assert(count_events(b.words, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 1u);
+        }
+
+        // 1e. emit_sysmem_render_pass_end skips unconditional full barrier by default.
+        {
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(64u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(nm::pm4::emit_sysmem_render_pass_end(w) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch b{};
+            assert(w.finish(b) == NM_EMIT_OK);
+            assert(count_pkt7(b.words, CP_EVENT_WRITE7) == 0u);
+        }
+
+        // Helper for Fix #1 tests: find the first/last packet index of a CP_EVENT_WRITE7 event
+        // in words[start_word..], returning -1 if absent.
+        auto find_event_from = [](const std::vector<uint32_t> &words, size_t start_word, uint32_t target_ev) -> int {
+            int pkt_idx = 0;
+            for (size_t i = start_word; i < words.size();) {
+                const uint32_t hdr = words[i];
+                if ((hdr >> 28) == 4u) {
+                    i += 1u + (hdr & 0x7Fu);
+                } else if ((hdr >> 28) == 7u) {
+                    const uint32_t op = (hdr >> 16) & 0x7Fu;
+                    const uint32_t cnt = hdr & 0x7FFFu;
+                    if (op == CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < words.size() &&
+                        (words[i + 1u] & 0x3Fu) == target_ev) {
+                        return pkt_idx;
+                    }
+                    i += 1u + cnt;
+                } else {
+                    break;
+                }
+                ++pkt_idx;
+            }
+            return -1;
+        };
+        auto slice_words = [](const std::vector<uint32_t> &words, size_t start_word) {
+            return std::vector<uint32_t>(words.begin() + static_cast<std::ptrdiff_t>(start_word), words.end());
+        };
+        auto reset_to_clean_then_cs = [&](nm::pm4::IbWriter &w) {
+            assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            assert(w.dirty_domains() == 0u);
+            const uint32_t cs_pl[4] = {0u, 1u, 1u, 1u};
+            assert(w.emit_pkt7(CP_EXEC_CS, cs_pl, 4u) == NM_EMIT_OK);
+            assert(w.dirty_domains() == nm::pm4::IbWriter::NM_DIRTY_UCHE_WRITE);
+        };
+
+        // 1f. Fix #1: VERTEX|FRAGMENT -> COLOR_OUTPUT WAR with dirty CCU Color MUST clean CCU Color
+        //     strictly BEFORE CCU_INVALIDATE_COLOR (zero data loss on unflushed prior SYSMEM RT),
+        //     with a single WFI and zero redundant UCHE flush/invalidate.
+        {
+            nm::pm4::IbWriter w(lim);
+            reset_to_clean_then_cs(w);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR);
+            const size_t start_w = w.word_count();
+            assert(w.emit_a740_barrier_ex(false, true, true,
+                                          NM_STAGE_VERTEX | NM_STAGE_FRAGMENT,
+                                          NM_STAGE_COLOR_OUTPUT, 0u) == NM_EMIT_OK);
+            assert((w.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR) == 0u);
+            nm::pm4::SegmentedBatch b{};
+            assert(w.finish(b) == NM_EMIT_OK);
+            auto tail = slice_words(b.words, start_w);
+            const int clean_c = find_event_from(tail, 0u, static_cast<uint32_t>(CCU_CLEAN_COLOR));
+            const int inv_c = find_event_from(tail, 0u, static_cast<uint32_t>(CCU_INVALIDATE_COLOR));
+            assert(clean_c >= 0 && inv_c > clean_c);
+            assert(count_events(tail, static_cast<uint32_t>(CCU_CLEAN_DEPTH)) == 0u);
+            assert(count_events(tail, static_cast<uint32_t>(CCU_INVALIDATE_DEPTH)) == 0u);
+            assert(count_events(tail, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
+            assert(count_events(tail, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 0u);
+            assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
+        }
+
+        // 1g. Fix #1: VERTEX|FRAGMENT -> COLOR_OUTPUT WAR when CCU is NOT dirty emits NO redundant CCU_CLEAN.
+        {
+            nm::pm4::IbWriter w(lim);
+            reset_to_clean_then_cs(w);
+            const size_t start_w = w.word_count();
+            assert(w.emit_a740_barrier_ex(false, true, true,
+                                          NM_STAGE_VERTEX | NM_STAGE_FRAGMENT,
+                                          NM_STAGE_COLOR_OUTPUT, 0u) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch b{};
+            assert(w.finish(b) == NM_EMIT_OK);
+            auto tail = slice_words(b.words, start_w);
+            assert(count_events(tail, static_cast<uint32_t>(CCU_CLEAN_COLOR)) == 0u);
+            assert(count_events(tail, static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) == 1u);
+            assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
+        }
+
+        // 1h. Fix #1: BLIT -> COLOR_OUTPUT RAW/WAW after CP_BLIT MUST emit CCU_CLEAN_COLOR +
+        //     CCU_RESOLVE_CLEAN strictly BEFORE CCU_INVALIDATE_COLOR (single WFI).
+        {
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            const uint32_t blit_op = 0u;
+            assert(w.emit_pkt7(CP_BLIT, &blit_op, 1u) == NM_EMIT_OK);
+            assert((w.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR) != 0u);
+            assert((w.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_BLIT_CACHE) != 0u);
+            const size_t start_w = w.word_count();
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_BLIT, NM_STAGE_COLOR_OUTPUT, 1u) == NM_EMIT_OK);
+            assert((w.dirty_domains() & (nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR |
+                                         nm::pm4::IbWriter::NM_DIRTY_BLIT_CACHE)) == 0u);
+            nm::pm4::SegmentedBatch b{};
+            assert(w.finish(b) == NM_EMIT_OK);
+            auto tail = slice_words(b.words, start_w);
+            const int clean_c = find_event_from(tail, 0u, static_cast<uint32_t>(CCU_CLEAN_COLOR));
+            const int clean_b = find_event_from(tail, 0u, static_cast<uint32_t>(CCU_RESOLVE_CLEAN));
+            const int inv_c = find_event_from(tail, 0u, static_cast<uint32_t>(CCU_INVALIDATE_COLOR));
+            assert(clean_c >= 0 && clean_b >= 0 && inv_c > clean_c && inv_c > clean_b);
+            assert(count_events(tail, static_cast<uint32_t>(CCU_CLEAN_DEPTH)) == 0u);
+            assert(count_events(tail, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
+            assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
+        }
+
+        // 1i. Fix #1: BLIT -> DEPTH_STENCIL RAW/WAW MUST clean CCU Color + blit cache (and CCU Depth
+        //     when dirty) strictly BEFORE CCU_INVALIDATE_DEPTH, since A2D CP_BLIT writes via CCU Color.
+        for (int dirty_z = 0; dirty_z < 2; ++dirty_z) {
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            const uint32_t blit_op = 0u;
+            assert(w.emit_pkt7(CP_BLIT, &blit_op, 1u) == NM_EMIT_OK);
+            if (dirty_z) {
+                w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_DEPTH);
+            }
+            const size_t start_w = w.word_count();
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_BLIT, NM_STAGE_DEPTH_STENCIL, 1u) == NM_EMIT_OK);
+            assert((w.dirty_domains() & (nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR |
+                                         nm::pm4::IbWriter::NM_DIRTY_BLIT_CACHE |
+                                         nm::pm4::IbWriter::NM_DIRTY_CCU_DEPTH)) == 0u);
+            nm::pm4::SegmentedBatch b{};
+            assert(w.finish(b) == NM_EMIT_OK);
+            auto tail = slice_words(b.words, start_w);
+            const int clean_c = find_event_from(tail, 0u, static_cast<uint32_t>(CCU_CLEAN_COLOR));
+            const int clean_b = find_event_from(tail, 0u, static_cast<uint32_t>(CCU_RESOLVE_CLEAN));
+            const int clean_d = find_event_from(tail, 0u, static_cast<uint32_t>(CCU_CLEAN_DEPTH));
+            const int inv_d = find_event_from(tail, 0u, static_cast<uint32_t>(CCU_INVALIDATE_DEPTH));
+            assert(clean_c >= 0 && clean_b >= 0 && inv_d > clean_c && inv_d > clean_b);
+            if (dirty_z) {
+                assert(clean_d >= 0 && inv_d > clean_d);
+            } else {
+                assert(clean_d < 0);
+            }
+            assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
+        }
+
+        // 1j. Fix #1: COMPUTE -> COLOR_OUTPUT with dirty CCU Color MUST clean CCU Color + CACHE_FLUSH7
+        //     strictly BEFORE CCU_INVALIDATE_COLOR (single WFI).
+        {
+            nm::pm4::IbWriter w(lim);
+            reset_to_clean_then_cs(w);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR);
+            const size_t start_w = w.word_count();
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_COMPUTE, NM_STAGE_COLOR_OUTPUT, 1u) == NM_EMIT_OK);
+            assert((w.dirty_domains() & (nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR |
+                                         nm::pm4::IbWriter::NM_DIRTY_UCHE_WRITE)) == 0u);
+            nm::pm4::SegmentedBatch b{};
+            assert(w.finish(b) == NM_EMIT_OK);
+            auto tail = slice_words(b.words, start_w);
+            const int clean_c = find_event_from(tail, 0u, static_cast<uint32_t>(CCU_CLEAN_COLOR));
+            // cd88bv: CP_MEM_WRITE is clean here, so FastSync A740 writes back with CACHE_CLEAN
+            // unless NATIVE_METAL_DISABLE_A740_CACHE_CLEAN_ONLY=1 (legacy: CACHE_FLUSH7).
+            const char *cco_off = std::getenv("NATIVE_METAL_DISABLE_A740_CACHE_CLEAN_ONLY");
+            const char *fs_off = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+            const bool uche_is_clean =
+                !(cco_off && cco_off[0] != '\0' && cco_off[0] != '0') &&
+                !(fs_off && fs_off[0] != '\0' && fs_off[0] != '0');
+            const int flush_u = find_event_from(
+                tail, 0u,
+                static_cast<uint32_t>(uche_is_clean ? CACHE_CLEAN : CACHE_FLUSH7));
+            const int inv_c = find_event_from(tail, 0u, static_cast<uint32_t>(CCU_INVALIDATE_COLOR));
+            assert(clean_c >= 0 && flush_u >= 0 && inv_c > clean_c && inv_c > flush_u);
+            assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
+        }
+
+        // 1k. Fix #1: Cross-domain CCU aliasing (COLOR|DEPTH -> COLOR, DEPTH -> COLOR, COLOR -> DEPTH)
+        //     MUST NOT hit Fast Path B and MUST clean dirty source/target CCU before invalidating.
+        {
+            // COLOR|DEPTH -> COLOR (both dirty)
+            nm::pm4::IbWriter w(lim);
+            reset_to_clean_then_cs(w);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR | nm::pm4::IbWriter::NM_DIRTY_CCU_DEPTH);
+            const size_t start_w = w.word_count();
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_COLOR_OUTPUT | NM_STAGE_DEPTH_STENCIL,
+                                          NM_STAGE_COLOR_OUTPUT, 1u) == NM_EMIT_OK);
+            assert((w.dirty_domains() & (nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR |
+                                         nm::pm4::IbWriter::NM_DIRTY_CCU_DEPTH)) == 0u);
+            nm::pm4::SegmentedBatch b{};
+            assert(w.finish(b) == NM_EMIT_OK);
+            auto tail = slice_words(b.words, start_w);
+            const int clean_c = find_event_from(tail, 0u, static_cast<uint32_t>(CCU_CLEAN_COLOR));
+            const int clean_d = find_event_from(tail, 0u, static_cast<uint32_t>(CCU_CLEAN_DEPTH));
+            const int inv_c = find_event_from(tail, 0u, static_cast<uint32_t>(CCU_INVALIDATE_COLOR));
+            assert(clean_c >= 0 && clean_d >= 0 && inv_c > clean_c && inv_c > clean_d);
+            assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
+        }
+        for (int dirty_c = 0; dirty_c < 2; ++dirty_c) {
+            // DEPTH -> COLOR (depth dirty; color clean or dirty)
+            nm::pm4::IbWriter w(lim);
+            reset_to_clean_then_cs(w);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_DEPTH |
+                         (dirty_c ? nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR : 0u));
+            const size_t start_w = w.word_count();
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_DEPTH_STENCIL, NM_STAGE_COLOR_OUTPUT, 1u) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch b{};
+            assert(w.finish(b) == NM_EMIT_OK);
+            auto tail = slice_words(b.words, start_w);
+            const int clean_c = find_event_from(tail, 0u, static_cast<uint32_t>(CCU_CLEAN_COLOR));
+            const int clean_d = find_event_from(tail, 0u, static_cast<uint32_t>(CCU_CLEAN_DEPTH));
+            const int inv_c = find_event_from(tail, 0u, static_cast<uint32_t>(CCU_INVALIDATE_COLOR));
+            assert(clean_d >= 0 && inv_c > clean_d);
+            if (dirty_c) {
+                assert(clean_c >= 0 && inv_c > clean_c);
+            } else {
+                assert(clean_c < 0);
+            }
+            assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
+        }
+        {
+            // Exact same-domain DEPTH -> DEPTH still hits Fast Path B (WFI-only).
+            nm::pm4::IbWriter w(lim);
+            reset_to_clean_then_cs(w);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_DEPTH);
+            const size_t start_w = w.word_count();
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_DEPTH_STENCIL, NM_STAGE_DEPTH_STENCIL, 0u) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch b{};
+            assert(w.finish(b) == NM_EMIT_OK);
+            auto tail = slice_words(b.words, start_w);
+            assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
+            assert(count_pkt7(tail, CP_EVENT_WRITE7) == 0u);
+        }
+
+        // 1l. Fix #1: Mid-GMEM-tile barrier (clean_ccu=false) must NEVER emit CCU_INVALIDATE_* or CCU_CLEAN_*.
+        {
+            nm::pm4::IbWriter w(lim);
+            reset_to_clean_then_cs(w);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR | nm::pm4::IbWriter::NM_DIRTY_CCU_DEPTH);
+            const size_t start_w = w.word_count();
+            assert(w.emit_a740_barrier(true, true, false) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch b{};
+            assert(w.finish(b) == NM_EMIT_OK);
+            auto tail = slice_words(b.words, start_w);
+            assert(count_events(tail, static_cast<uint32_t>(CCU_CLEAN_COLOR)) == 0u);
+            assert(count_events(tail, static_cast<uint32_t>(CCU_CLEAN_DEPTH)) == 0u);
+            assert(count_events(tail, static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) == 0u);
+            assert(count_events(tail, static_cast<uint32_t>(CCU_INVALIDATE_DEPTH)) == 0u);
+            assert(count_events(tail, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 1u);
+            assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
+        }
+
+        // 1m. Fix #2: SYSMEM Draw #0 [[color(0)]] programmable blending MUST emit pre-Draw-#0
+        //     CCU_CLEAN_COLOR + CCU_INVALIDATE_COLOR + CACHE_INVALIDATE7 after BOTH LoadAction::Clear
+        //     and LoadAction::Load (even with zero explicit NM_CMD_BARRIER before Draw #0).
+        for (int pass_load = 0; pass_load < 2; ++pass_load) {
+            const uint64_t as_gen_fb = 985u + static_cast<uint64_t>(pass_load);
+            const uint32_t W = 256u, H = 256u;
+            const uint32_t stride = W * 4u;
+            const uint64_t sz = static_cast<uint64_t>(stride) * H;
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(9851, NM_RES_TEXTURE_2D, 0x000000019B000000ULL, sz, as_gen_fb,
+                         NM_FMT_BGRA8_UNORM, W, H, stride, NM_LAYOUT_LINEAR),
+                make_res(9852, NM_RES_SHADER_BINARY, 0x000000019B100000ULL, 4096u, as_gen_fb),
+                make_res(9853, NM_RES_SHADER_BINARY, 0x000000019B110000ULL, 4096u, as_gen_fb),
+            };
+            std::vector<uint8_t> pay;
+            auto push_pod = [&](const auto &v) {
+                while (pay.size() % 8u != 0u) pay.push_back(0u);
+                const uint32_t off = static_cast<uint32_t>(pay.size());
+                pay.resize(off + sizeof(v));
+                std::memcpy(pay.data() + off, &v, sizeof(v));
+                return std::pair<uint32_t, uint32_t>{off, static_cast<uint32_t>(sizeof(v))};
+            };
+            NmRenderPassBeginPayload rp{};
+            rp.render_width = W;
+            rp.render_height = H;
+            rp.color_count = 1u;
+            rp.sample_count = 1u;
+            rp.render_mode = NM_RENDER_MODE_SYSMEM;
+            rp.colors[0].va = ress[0].gpu_addr.va;
+            rp.colors[0].size_bytes = sz;
+            rp.colors[0].width = W;
+            rp.colors[0].height = H;
+            rp.colors[0].stride_bytes = stride;
+            rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+            rp.colors[0].layout = NM_LAYOUT_LINEAR;
+            rp.colors[0].load_action = pass_load ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_CLEAR;
+            rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+            auto [rp_off, rp_sz] = push_pod(rp);
+
+            NmRenderPipelinePayload pso{};
+            pso.vs_va = ress[1].gpu_addr.va;
+            pso.fs_va = ress[2].gpu_addr.va;
+            pso.vs_instrlen = 1u;
+            pso.fs_instrlen = 1u;
+            pso.vs_constlen_vec4s = 4u;
+            pso.fs_constlen_vec4s = 4u;
+            pso.vs_full_regs = 4u;
+            pso.fs_full_regs = 4u;
+            pso.vpc_stride = 4u;
+            pso.pos_loc = 0u;
+            pso.psize_loc = 255u;
+            pso.vs_out_count = 1u;
+            pso.vfd_vertex_regid = 0xFCu;
+            pso.vfd_instance_regid = 0xFCu;
+            pso.ps_ij_persp_pixel_regid = 0xFCu;
+            pso.ps_output_regid = 0u;
+            pso.color_write_mask = 0xFu;
+            pso.sample_count = 1u;
+            pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+            pso.fs_flags = (1u << 8u); // [[color(0)]] framebuffer fetch
+            auto [pso_off, pso_sz] = push_pod(pso);
+
+            std::vector<NmCommandRecord> cmds;
+            NmCommandRecord bp{};
+            bp.opcode = NM_CMD_BEGIN_PASS;
+            bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bp.pass_id = 1u;
+            bp.resource_start = 0u;
+            bp.resource_count = 1u;
+            bp.payload_offset = rp_off;
+            bp.payload_bytes = rp_sz;
+            bp.inline_args[0] = 1u;
+            cmds.push_back(bp);
+
+            NmCommandRecord bind{};
+            bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            bind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bind.pass_id = 1u;
+            bind.resource_start = 1u;
+            bind.resource_count = 2u;
+            bind.payload_offset = pso_off;
+            bind.payload_bytes = pso_sz;
+            cmds.push_back(bind);
+
+            NmCommandRecord drw{};
+            drw.opcode = NM_CMD_DRAW_PRIMITIVES;
+            drw.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            drw.pass_id = 1u;
+            drw.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+            drw.inline_args[1] = (3ULL << 32u);
+            drw.inline_args[2] = 1ULL;
+            cmds.push_back(drw);
+
+            NmCommandRecord ep{};
+            ep.opcode = NM_CMD_END_PASS;
+            ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ep.pass_id = 1u;
+            ep.inline_args[0] = 1u;
+            cmds.push_back(ep);
+
+            auto batch_bytes = build_batch(as_gen_fb, cmds, ress, {}, {}, pay);
+            nm::pm4::IbLimits lim_fb{};
+            lim_fb.emit_ib1_preamble = false;
+            lim_fb.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::SegmentedBatch out_fb{};
+            assert(nm::pm4::emit_command_batch(batch_bytes.data(), batch_bytes.size(), as_gen_fb,
+                                               lim_fb, out_fb) == NM_EMIT_OK);
+            // Locate Draw #0 (CP_DRAW_INDX_OFFSET) and verify CCU_CLEAN_COLOR -> CCU_INVALIDATE_COLOR +
+            // CACHE_INVALIDATE7 occurred strictly before Draw #0.
+            int draw_pkt = -1;
+            int last_clean_c = -1;
+            int last_inv_c = -1;
+            int last_inv_uche = -1;
+            int pkt_idx = 0;
+            for (size_t i = 0; i < out_fb.words.size();) {
+                const uint32_t hdr = out_fb.words[i];
+                if ((hdr >> 28) == 4u) {
+                    i += 1u + (hdr & 0x7Fu);
+                } else if ((hdr >> 28) == 7u) {
+                    const uint32_t op = (hdr >> 16) & 0x7Fu;
+                    const uint32_t cnt = hdr & 0x7FFFu;
+                    if (op == CP_DRAW_INDX_OFFSET && draw_pkt < 0) {
+                        draw_pkt = pkt_idx;
+                        break;
+                    }
+                    if (op == CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < out_fb.words.size()) {
+                        const uint32_t ev = out_fb.words[i + 1u] & 0x3Fu;
+                        if (ev == static_cast<uint32_t>(CCU_CLEAN_COLOR)) last_clean_c = pkt_idx;
+                        if (ev == static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) last_inv_c = pkt_idx;
+                        if (ev == static_cast<uint32_t>(CACHE_INVALIDATE7)) last_inv_uche = pkt_idx;
+                    }
+                    i += 1u + cnt;
+                } else {
+                    break;
+                }
+                ++pkt_idx;
+            }
+            assert(draw_pkt > 0);
+            assert(last_clean_c >= 0 && last_clean_c < draw_pkt);
+            if (pass_load == 0 || !nm::pm4::IbWriter::fast_sync_enabled()) {
+                assert(last_inv_c > last_clean_c && last_inv_c < draw_pkt);
+            } else {
+                assert(last_inv_c < 0 && "FastSync slim FB-fetch barrier keeps Color CCU hot");
+            }
+            assert(last_inv_uche > last_clean_c && last_inv_uche < draw_pkt);
+        }
+
+        // 1n. Fix #2 (2-pass): SYSMEM Pass 1 (normal draw leaving CCU Color dirty) ->
+        //     COLOR_OUTPUT -> COLOR_OUTPUT Fast Path B barrier (WFI-only) ->
+        //     SYSMEM Pass 2 (LoadAction::Load + Draw #0 [[color(0)]]) MUST emit
+        //     CCU_CLEAN_COLOR + CCU_INVALIDATE_COLOR + CACHE_INVALIDATE7 strictly between
+        //     Pass 1 Draw #0 and Pass 2 Draw #0!
+        {
+            const uint64_t as_gen_2p = 987u;
+            const uint32_t W = 256u, H = 256u;
+            const uint32_t stride = W * 4u;
+            const uint64_t sz = static_cast<uint64_t>(stride) * H;
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(9871, NM_RES_TEXTURE_2D, 0x000000019C000000ULL, sz, as_gen_2p,
+                         NM_FMT_BGRA8_UNORM, W, H, stride, NM_LAYOUT_LINEAR),
+                make_res(9872, NM_RES_SHADER_BINARY, 0x000000019C100000ULL, 4096u, as_gen_2p),
+                make_res(9873, NM_RES_SHADER_BINARY, 0x000000019C110000ULL, 4096u, as_gen_2p),
+            };
+            std::vector<uint8_t> pay;
+            auto push_pod = [&](const auto &v) {
+                while (pay.size() % 8u != 0u) pay.push_back(0u);
+                const uint32_t off = static_cast<uint32_t>(pay.size());
+                pay.resize(off + sizeof(v));
+                std::memcpy(pay.data() + off, &v, sizeof(v));
+                return std::pair<uint32_t, uint32_t>{off, static_cast<uint32_t>(sizeof(v))};
+            };
+            auto make_rp = [&](uint16_t load_act) {
+                NmRenderPassBeginPayload rp{};
+                rp.render_width = W;
+                rp.render_height = H;
+                rp.color_count = 1u;
+                rp.sample_count = 1u;
+                rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                rp.colors[0].va = ress[0].gpu_addr.va;
+                rp.colors[0].size_bytes = sz;
+                rp.colors[0].width = W;
+                rp.colors[0].height = H;
+                rp.colors[0].stride_bytes = stride;
+                rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+                rp.colors[0].layout = NM_LAYOUT_LINEAR;
+                rp.colors[0].load_action = load_act;
+                rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+                return rp;
+            };
+            auto [rp1_off, rp1_sz] = push_pod(make_rp(NM_LOAD_ACTION_CLEAR));
+            auto [rp2_off, rp2_sz] = push_pod(make_rp(NM_LOAD_ACTION_LOAD));
+
+            NmRenderPipelinePayload pso1{};
+            pso1.vs_va = ress[1].gpu_addr.va;
+            pso1.fs_va = ress[2].gpu_addr.va;
+            pso1.vs_instrlen = 1u;
+            pso1.fs_instrlen = 1u;
+            pso1.vs_constlen_vec4s = 4u;
+            pso1.fs_constlen_vec4s = 4u;
+            pso1.vs_full_regs = 4u;
+            pso1.fs_full_regs = 4u;
+            pso1.vpc_stride = 4u;
+            pso1.pos_loc = 0u;
+            pso1.psize_loc = 255u;
+            pso1.vs_out_count = 1u;
+            pso1.vfd_vertex_regid = 0xFCu;
+            pso1.vfd_instance_regid = 0xFCu;
+            pso1.ps_ij_persp_pixel_regid = 0xFCu;
+            pso1.ps_output_regid = 0u;
+            pso1.color_write_mask = 0xFu;
+            pso1.sample_count = 1u;
+            pso1.mrt0_format = NM_FMT_BGRA8_UNORM;
+            auto [pso1_off, pso1_sz] = push_pod(pso1);
+
+            NmRenderPipelinePayload pso2 = pso1;
+            pso2.fs_flags = (1u << 8u); // [[color(0)]] framebuffer fetch on Pass 2 Draw #0
+            auto [pso2_off, pso2_sz] = push_pod(pso2);
+
+            std::vector<NmCommandRecord> cmds;
+            auto push_pass = [&](uint32_t pid, uint32_t rpo, uint32_t rps, uint32_t psoo, uint32_t psos) {
+                NmCommandRecord bp{};
+                bp.opcode = NM_CMD_BEGIN_PASS;
+                bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                bp.pass_id = pid;
+                bp.resource_start = 0u;
+                bp.resource_count = 1u;
+                bp.payload_offset = rpo;
+                bp.payload_bytes = rps;
+                bp.inline_args[0] = 1u;
+                cmds.push_back(bp);
+
+                NmCommandRecord bind{};
+                bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+                bind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                bind.pass_id = pid;
+                bind.resource_start = 1u;
+                bind.resource_count = 2u;
+                bind.payload_offset = psoo;
+                bind.payload_bytes = psos;
+                cmds.push_back(bind);
+
+                NmCommandRecord drw{};
+                drw.opcode = NM_CMD_DRAW_PRIMITIVES;
+                drw.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                drw.pass_id = pid;
+                drw.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+                drw.inline_args[1] = (3ULL << 32u);
+                drw.inline_args[2] = 1ULL;
+                cmds.push_back(drw);
+
+                NmCommandRecord ep{};
+                ep.opcode = NM_CMD_END_PASS;
+                ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+                ep.pass_id = pid;
+                ep.inline_args[0] = 1u;
+                cmds.push_back(ep);
+            };
+            push_pass(1u, rp1_off, rp1_sz, pso1_off, pso1_sz);
+            NmCommandRecord bar{};
+            bar.opcode = NM_CMD_BARRIER;
+            bar.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
+                        NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+            bar.inline_args[0] = NM_STAGE_COLOR_OUTPUT;
+            bar.inline_args[1] = NM_STAGE_COLOR_OUTPUT;
+            bar.inline_args[2] = 1u;
+            cmds.push_back(bar);
+            push_pass(2u, rp2_off, rp2_sz, pso2_off, pso2_sz);
+
+            auto batch_bytes = build_batch(as_gen_2p, cmds, ress, {}, {}, pay);
+            nm::pm4::IbLimits lim_2p{};
+            lim_2p.emit_ib1_preamble = false;
+            lim_2p.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::SegmentedBatch out_2p{};
+            assert(nm::pm4::emit_command_batch(batch_bytes.data(), batch_bytes.size(), as_gen_2p,
+                                               lim_2p, out_2p) == NM_EMIT_OK);
+            int draw1 = -1, draw2 = -1;
+            int clean_between = -1, inv_c_between = -1, inv_uche_between = -1;
+            int pkt_idx = 0;
+            for (size_t i = 0; i < out_2p.words.size();) {
+                const uint32_t hdr = out_2p.words[i];
+                if ((hdr >> 28) == 4u) {
+                    i += 1u + (hdr & 0x7Fu);
+                } else if ((hdr >> 28) == 7u) {
+                    const uint32_t op = (hdr >> 16) & 0x7Fu;
+                    const uint32_t cnt = hdr & 0x7FFFu;
+                    if (op == CP_DRAW_INDX_OFFSET) {
+                        if (draw1 < 0) {
+                            draw1 = pkt_idx;
+                        } else if (draw2 < 0) {
+                            draw2 = pkt_idx;
+                            break;
+                        }
+                    } else if (draw1 >= 0 && op == CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < out_2p.words.size()) {
+                        const uint32_t ev = out_2p.words[i + 1u] & 0x3Fu;
+                        if (ev == static_cast<uint32_t>(CCU_CLEAN_COLOR)) clean_between = pkt_idx;
+                        if (ev == static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) inv_c_between = pkt_idx;
+                        if (ev == static_cast<uint32_t>(CACHE_INVALIDATE7)) inv_uche_between = pkt_idx;
+                    }
+                    i += 1u + cnt;
+                } else {
+                    break;
+                }
+                ++pkt_idx;
+            }
+            assert(draw1 > 0 && draw2 > draw1);
+            assert(clean_between > draw1 && clean_between < draw2);
+            if (!nm::pm4::IbWriter::fast_sync_enabled()) {
+                assert(inv_c_between > clean_between && inv_c_between < draw2);
+            } else {
+                assert(inv_c_between < 0 && "FastSync slim FB-fetch barrier keeps Color CCU hot");
+            }
+            assert(inv_uche_between > clean_between && inv_uche_between < draw2);
+        }
+
+        // 1o. cd88bh Turnip guard: emit_a740_sysmem_pre_color_clear_sync emits 0 events when
+        //     NM_DIRTY_CCU_COLOR is clean, and CCU_CLEAN_COLOR + CCU_INVALIDATE_COLOR + WFI
+        //     when dirty (clearing NM_DIRTY_CCU_COLOR & multi-MRT flag).
+        {
+            nm::pm4::IbWriter w(lim);
+            reset_to_clean_then_cs(w);
+            const size_t s_clean = w.word_count();
+            assert(w.emit_a740_sysmem_pre_color_clear_sync() == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch b1{};
+            assert(w.finish(b1) == NM_EMIT_OK);
+            auto tail_clean = slice_words(b1.words, s_clean);
+            assert(count_pkt7(tail_clean, CP_EVENT_WRITE7) == 0u);
+            assert(count_pkt7(tail_clean, CP_WAIT_FOR_IDLE) == 1u);
+        }
+        {
+            nm::pm4::IbWriter w(lim);
+            reset_to_clean_then_cs(w);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR);
+            w.mark_ccu_color_multi_mrt_or_layered();
+            const size_t s_dirty = w.word_count();
+            assert(w.emit_a740_sysmem_pre_color_clear_sync() == NM_EMIT_OK);
+            assert((w.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR) == 0u);
+            assert(!w.ccu_color_multi_mrt_or_layered());
+            nm::pm4::SegmentedBatch b2{};
+            assert(w.finish(b2) == NM_EMIT_OK);
+            auto tail_dirty = slice_words(b2.words, s_dirty);
+            const int clean_c = find_event_from(tail_dirty, 0u, static_cast<uint32_t>(CCU_CLEAN_COLOR));
+            const int inv_c = find_event_from(tail_dirty, 0u, static_cast<uint32_t>(CCU_INVALIDATE_COLOR));
+            assert(clean_c >= 0 && inv_c > clean_c);
+            assert(count_events(tail_dirty, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 0u);
+            assert(count_pkt7(tail_dirty, CP_WAIT_FOR_IDLE) == 1u);
+        }
+
+        // 1p. cd88bh Turnip guard (Mesa tu_cmd_buffer.h:111-125): Multi-MRT / layered
+        //     COLOR_OUTPUT -> COLOR_OUTPUT bypasses Fast Path B and emits CCU_CLEAN_COLOR
+        //     before CCU_INVALIDATE_COLOR (0 CACHE_FLUSH7, 0 CACHE_INVALIDATE7, 1 WFI),
+        //     clearing ccu_color_multi_mrt_or_layered_; single-MRT layer-0 stays WFI-only.
+        {
+            nm::pm4::IbWriter w(lim);
+            reset_to_clean_then_cs(w);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR);
+            w.mark_ccu_color_multi_mrt_or_layered();
+            const size_t start_w = w.word_count();
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_COLOR_OUTPUT, NM_STAGE_COLOR_OUTPUT, 1u) == NM_EMIT_OK);
+            assert(!w.ccu_color_multi_mrt_or_layered());
+            assert((w.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR) == 0u);
+            nm::pm4::SegmentedBatch b{};
+            assert(w.finish(b) == NM_EMIT_OK);
+            auto tail = slice_words(b.words, start_w);
+            const int clean_c = find_event_from(tail, 0u, static_cast<uint32_t>(CCU_CLEAN_COLOR));
+            const int inv_c = find_event_from(tail, 0u, static_cast<uint32_t>(CCU_INVALIDATE_COLOR));
+            assert(clean_c >= 0 && inv_c > clean_c);
+            assert(count_events(tail, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
+            assert(count_events(tail, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 0u);
+            assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
+        }
+
+        // 1q. Clear-only SYSMEM pass -> COLOR_OUTPUT -> FRAGMENT barrier still emits
+        //     CACHE_INVALIDATE7 (barrier_uche_invalidated_ remains false after sysmem_clear_sync)
+        //     and keeps 0 CACHE_FLUSH7 (Turnip-compliant per Mesa tu_cmd_buffer.cc:5641-5698).
+        {
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            const uint32_t blit_op = 0u;
+            assert(w.emit_pkt7(CP_BLIT, &blit_op, 1u) == NM_EMIT_OK);
+            assert(w.emit_a740_sysmem_clear_sync(true, false) == NM_EMIT_OK);
+            const size_t start_w = w.word_count();
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_COLOR_OUTPUT, NM_STAGE_FRAGMENT, 1u) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch b{};
+            assert(w.finish(b) == NM_EMIT_OK);
+            auto tail = slice_words(b.words, start_w);
+            assert(count_events(tail, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 1u);
+            assert(count_events(tail, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
+            assert(count_events(tail, static_cast<uint32_t>(CCU_CLEAN_COLOR)) == 0u);
+            assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
+        }
+
+        // 1r. End-to-end 2-pass SYSMEM: Pass 1 draw (dirty CCU Color) -> COLOR->COLOR WFI ->
+        //     Pass 2 LoadAction::Clear MUST emit CCU_CLEAN_COLOR + CCU_INVALIDATE_COLOR strictly
+        //     between Pass 1's CP_DRAW_INDX_OFFSET and Pass 2's A2D CP_BLIT clear!
+        {
+            const uint64_t as_gen_clr = 988u;
+            const uint32_t W = 256u, H = 256u;
+            const uint32_t stride = W * 4u;
+            const uint64_t sz = static_cast<uint64_t>(stride) * H;
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(9881, NM_RES_TEXTURE_2D, 0x000000019D000000ULL, sz, as_gen_clr,
+                         NM_FMT_BGRA8_UNORM, W, H, stride, NM_LAYOUT_LINEAR),
+                make_res(9882, NM_RES_SHADER_BINARY, 0x000000019D100000ULL, 4096u, as_gen_clr),
+                make_res(9883, NM_RES_SHADER_BINARY, 0x000000019D110000ULL, 4096u, as_gen_clr),
+            };
+            std::vector<uint8_t> pay;
+            auto push_pod = [&](const auto &v) {
+                while (pay.size() % 8u != 0u) pay.push_back(0u);
+                const uint32_t off = static_cast<uint32_t>(pay.size());
+                pay.resize(off + sizeof(v));
+                std::memcpy(pay.data() + off, &v, sizeof(v));
+                return std::pair<uint32_t, uint32_t>{off, static_cast<uint32_t>(sizeof(v))};
+            };
+            auto make_rp = [&](uint16_t load_act) {
+                NmRenderPassBeginPayload rp{};
+                rp.render_width = W;
+                rp.render_height = H;
+                rp.color_count = 1u;
+                rp.sample_count = 1u;
+                rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                rp.colors[0].va = ress[0].gpu_addr.va;
+                rp.colors[0].size_bytes = sz;
+                rp.colors[0].width = W;
+                rp.colors[0].height = H;
+                rp.colors[0].stride_bytes = stride;
+                rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+                rp.colors[0].layout = NM_LAYOUT_LINEAR;
+                rp.colors[0].load_action = load_act;
+                rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+                return rp;
+            };
+            auto [rp1_off, rp1_sz] = push_pod(make_rp(NM_LOAD_ACTION_LOAD));
+            auto [rp2_off, rp2_sz] = push_pod(make_rp(NM_LOAD_ACTION_CLEAR));
+
+            NmRenderPipelinePayload pso{};
+            pso.vs_va = ress[1].gpu_addr.va;
+            pso.fs_va = ress[2].gpu_addr.va;
+            pso.vs_instrlen = 1u;
+            pso.fs_instrlen = 1u;
+            pso.vs_constlen_vec4s = 4u;
+            pso.fs_constlen_vec4s = 4u;
+            pso.vs_full_regs = 4u;
+            pso.fs_full_regs = 4u;
+            pso.vpc_stride = 4u;
+            pso.pos_loc = 0u;
+            pso.psize_loc = 255u;
+            pso.vs_out_count = 1u;
+            pso.vfd_vertex_regid = 0xFCu;
+            pso.vfd_instance_regid = 0xFCu;
+            pso.ps_ij_persp_pixel_regid = 0xFCu;
+            pso.ps_output_regid = 0u;
+            pso.color_write_mask = 0xFu;
+            pso.sample_count = 1u;
+            pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+            auto [pso_off, pso_sz] = push_pod(pso);
+
+            std::vector<NmCommandRecord> cmds;
+            auto push_pass = [&](uint32_t pid, uint32_t rpo, uint32_t rps) {
+                NmCommandRecord bp{};
+                bp.opcode = NM_CMD_BEGIN_PASS;
+                bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                bp.pass_id = pid;
+                bp.resource_start = 0u;
+                bp.resource_count = 1u;
+                bp.payload_offset = rpo;
+                bp.payload_bytes = rps;
+                bp.inline_args[0] = 1u;
+                cmds.push_back(bp);
+
+                NmCommandRecord bind{};
+                bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+                bind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                bind.pass_id = pid;
+                bind.resource_start = 1u;
+                bind.resource_count = 2u;
+                bind.payload_offset = pso_off;
+                bind.payload_bytes = pso_sz;
+                cmds.push_back(bind);
+
+                NmCommandRecord drw{};
+                drw.opcode = NM_CMD_DRAW_PRIMITIVES;
+                drw.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                drw.pass_id = pid;
+                drw.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+                drw.inline_args[1] = (3ULL << 32u);
+                drw.inline_args[2] = 1ULL;
+                cmds.push_back(drw);
+
+                NmCommandRecord ep{};
+                ep.opcode = NM_CMD_END_PASS;
+                ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+                ep.pass_id = pid;
+                ep.inline_args[0] = 1u;
+                cmds.push_back(ep);
+            };
+            push_pass(1u, rp1_off, rp1_sz);
+            NmCommandRecord bar{};
+            bar.opcode = NM_CMD_BARRIER;
+            bar.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
+                        NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+            bar.inline_args[0] = NM_STAGE_COLOR_OUTPUT;
+            bar.inline_args[1] = NM_STAGE_COLOR_OUTPUT;
+            bar.inline_args[2] = 1u;
+            cmds.push_back(bar);
+            push_pass(2u, rp2_off, rp2_sz);
+
+            auto batch_bytes = build_batch(as_gen_clr, cmds, ress, {}, {}, pay);
+            nm::pm4::IbLimits lim_clr{};
+            lim_clr.emit_ib1_preamble = true;
+            lim_clr.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::SegmentedBatch out_clr{};
+            assert(nm::pm4::emit_command_batch(batch_bytes.data(), batch_bytes.size(), as_gen_clr,
+                                               lim_clr, out_clr) == NM_EMIT_OK);
+            int draw1 = -1, blit2 = -1;
+            int pre_clean_c = -1, pre_inv_c = -1;
+            int pkt_idx = 0;
+            for (size_t i = 0; i < out_clr.words.size();) {
+                const uint32_t hdr = out_clr.words[i];
+                if ((hdr >> 28) == 4u) {
+                    i += 1u + (hdr & 0x7Fu);
+                } else if ((hdr >> 28) == 7u) {
+                    const uint32_t op = (hdr >> 16) & 0x7Fu;
+                    const uint32_t cnt = hdr & 0x7FFFu;
+                    if (op == CP_DRAW_INDX_OFFSET && draw1 < 0) {
+                        draw1 = pkt_idx;
+                    } else if (draw1 >= 0 && op == CP_BLIT && blit2 < 0) {
+                        blit2 = pkt_idx;
+                        break;
+                    } else if (draw1 >= 0 && op == CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < out_clr.words.size()) {
+                        const uint32_t ev = out_clr.words[i + 1u] & 0x3Fu;
+                        if (ev == static_cast<uint32_t>(CCU_CLEAN_COLOR)) pre_clean_c = pkt_idx;
+                        if (ev == static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) pre_inv_c = pkt_idx;
+                    }
+                    i += 1u + cnt;
+                } else {
+                    break;
+                }
+                ++pkt_idx;
+            }
+            assert(draw1 > 0 && blit2 > draw1);
+            assert(pre_clean_c > draw1 && pre_clean_c < blit2);
+            assert(pre_inv_c > pre_clean_c && pre_inv_c < blit2);
+        }
+    }
+
+    // 2. A740 vs A750 HW-VSC & GMEM+VSC LRZ gating:
+    //    On A740 (0x43050a01), HW-VSC and GMEM+VSC LRZ stay OFF by default even if vsc_bo_va != 0,
+    //    while A750 (0x43051401) enables HW-VSC binning + LRZ_FLUSH_INVALIDATE + 5-dw BIN_DATA5.
+    {
+        const uint64_t as_gen = 980u;
+        const uint32_t W = 1024u, H = 768u; // 2..4 tiles in 3 MiB GMEM (BGRA8 + D32F = ~6 MiB)
+        NmA740Ubwc4Layout c_ubwc{};
+        assert(nm_a740_compute_ubwc4_layout(W, H, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &c_ubwc) == NM_EMIT_OK);
+        NmA740Tiled63Layout d_t63{};
+        assert(nm_a740_compute_tiled63_layout(W, H, NM_FMT_DEPTH32_FLOAT, 1u, 1u, &d_t63) == NM_EMIT_OK);
+
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(9801, NM_RES_TEXTURE_2D, 0x0000000198000000ULL, c_ubwc.total_bo_bytes, as_gen,
+                     NM_FMT_BGRA8_UNORM, W, H, c_ubwc.pixel_pitch, NM_LAYOUT_UBWC_4),
+            make_res(9802, NM_RES_TEXTURE_2D, 0x0000000199000000ULL, d_t63.total_bo_bytes, as_gen,
+                     NM_FMT_DEPTH32_FLOAT, W, H, d_t63.pixel_pitch, NM_LAYOUT_TILED_6_3),
+            make_res(9803, NM_RES_SHADER_BINARY, 0x000000019A000000ULL, 4096u, as_gen),
+            make_res(9804, NM_RES_SHADER_BINARY, 0x000000019A010000ULL, 4096u, as_gen),
+        };
+        std::vector<uint8_t> pay;
+        auto push_pod = [&](const auto &v) {
+            while (pay.size() % 8u != 0u) pay.push_back(0u);
+            const uint32_t off = static_cast<uint32_t>(pay.size());
+            pay.resize(off + sizeof(v));
+            std::memcpy(pay.data() + off, &v, sizeof(v));
+            return std::pair<uint32_t, uint32_t>{off, static_cast<uint32_t>(sizeof(v))};
+        };
+        NmRenderPassBeginPayload rp{};
+        rp.render_width = W;
+        rp.render_height = H;
+        rp.color_count = 1u;
+        rp.has_depth_stencil = 1u;
+        rp.sample_count = 1u;
+        rp.render_mode = NM_RENDER_MODE_GMEM;
+        rp.colors[0].va = ress[0].gpu_addr.va;
+        rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
+        rp.colors[0].width = W;
+        rp.colors[0].height = H;
+        rp.colors[0].stride_bytes = c_ubwc.pixel_pitch;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.depth_stencil.va = ress[1].gpu_addr.va;
+        rp.depth_stencil.size_bytes = ress[1].gpu_addr.size_bytes;
+        rp.depth_stencil.width = W;
+        rp.depth_stencil.height = H;
+        rp.depth_stencil.stride_bytes = d_t63.pixel_pitch;
+        rp.depth_stencil.array_pitch_bytes = d_t63.layer_size;
+        rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+        rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+        rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+        rp.depth_stencil.clear_value[0] = 0x3F800000u;
+        auto [rp_off, rp_sz] = push_pod(rp);
+
+        NmRenderPipelinePayload pso{};
+        pso.vs_va = ress[2].gpu_addr.va;
+        pso.fs_va = ress[3].gpu_addr.va;
+        pso.vs_instrlen = 1u;
+        pso.fs_instrlen = 1u;
+        pso.vs_constlen_vec4s = 4u;
+        pso.fs_constlen_vec4s = 4u;
+        pso.vs_full_regs = 4u;
+        pso.fs_full_regs = 4u;
+        pso.vpc_stride = 4u;
+        pso.pos_loc = 0u;
+        pso.psize_loc = 255u;
+        pso.vs_out_count = 1u;
+        pso.vfd_vertex_regid = 0xFCu;
+        pso.vfd_instance_regid = 0xFCu;
+        pso.ps_ij_persp_pixel_regid = 0xFCu;
+        pso.ps_output_regid = 0u;
+        pso.color_write_mask = 0xFu;
+        pso.sample_count = 1u;
+        pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+        auto [pso_off, pso_sz] = push_pod(pso);
+
+        std::vector<NmCommandRecord> cmds;
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bp.pass_id = 1u;
+        bp.resource_start = 0u;
+        bp.resource_count = 2u;
+        bp.payload_offset = rp_off;
+        bp.payload_bytes = rp_sz;
+        bp.inline_args[0] = 1u;
+        bp.inline_args[1] = 1u;
+        cmds.push_back(bp);
+
+        NmCommandRecord bind{};
+        bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+        bind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bind.pass_id = 1u;
+        bind.resource_start = 2u;
+        bind.resource_count = 2u;
+        bind.payload_offset = pso_off;
+        bind.payload_bytes = pso_sz;
+        cmds.push_back(bind);
+
+        for (uint32_t d = 0u; d < 8u; ++d) {
+            NmCommandRecord drw{};
+            drw.opcode = NM_CMD_DRAW_PRIMITIVES;
+            drw.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            drw.pass_id = 1u;
+            drw.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+            drw.inline_args[1] = (3ULL << 32u);
+            drw.inline_args[2] = 1ULL;
+            cmds.push_back(drw);
+        }
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ep.pass_id = 1u;
+        ep.inline_args[0] = 1u;
+        cmds.push_back(ep);
+
+        auto blob = build_batch(as_gen, cmds, ress, {}, {}, pay);
+
+        auto run_chip = [&](uint32_t chip_id, NmPm4PassEmitStats &out_st) {
+            NmPm4LrzTracker lrz{};
+            lrz.slot_bytes = 512u * 1024u;
+            for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
+                lrz.slots[si].lrz_buf_va = 0x00000001B0000000ULL + static_cast<uint64_t>(si) * 512ULL * 1024ULL;
+            }
+            NmPm4EmitConfig cfg{};
+            cfg.max_dwords_per_ib = 65536u;
+            cfg.max_bo_refs_per_ib = 256u;
+            cfg.max_relocs_per_ib = 1024u;
+            cfg.max_segments = 128u;
+            cfg.chip_id = chip_id;
+            cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+            cfg.lrz_scratch_va = 0x00000001B0000000ULL;
+            cfg.lrz_scratch_bytes = NM_PM4_LRZ_MAX_SLOTS * 512u * 1024u;
+            cfg.lrz_tracker = &lrz;
+            cfg.vsc_bo_va = 0x00000001C0000000ULL;
+            cfg.vsc_bo_bytes = (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_VSC_MIN_BO_BYTES : NM_A740_VSC_MIN_BO_BYTES;
+            nm_pm4_a740_reset_pass_emit_stats();
+            NmPm4SegmentedResult res{};
+            assert(nm_pm4_a740_emit_batch(blob.data(), blob.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+            nm_pm4_a740_get_pass_emit_stats(&out_st);
+            std::vector<uint32_t> words(res.words, res.words + res.word_count);
+            nm_pm4_a740_result_free(&res);
+            return words;
+        };
+
+        const bool a740_sys1x_off = []() {
+            const char *e = std::getenv("NATIVE_METAL_PREFER_SYSMEM_1X");
+            return e && e[0] == '0' && e[1] == '\0';
+        }();
+        NmPm4PassEmitStats st_a740{};
+        const auto w_a740 = run_chip(NM_ADRENO740_CHIP_ID, st_a740);
+        if (a740_sys1x_off) {
+            assert(st_a740.gmem_emitted == 1u && st_a740.sysmem_emitted == 0u);
+            assert(count_events(w_a740, static_cast<uint32_t>(LRZ_FLUSH_INVALIDATE)) == 0u);
+        } else {
+            assert(st_a740.sysmem_emitted == 1u && st_a740.gmem_emitted == 0u);
+            assert(count_events(w_a740, static_cast<uint32_t>(LRZ_FLUSH_INVALIDATE)) >= 1u);
+        }
+        assert(count_events(w_a740, static_cast<uint32_t>(VSC_BINNING_START)) == 0u);
+        assert(count_events(w_a740, static_cast<uint32_t>(VSC_BINNING_END)) == 0u);
+        assert(count_pkt7(w_a740, CP_SET_BIN_DATA5_OFFSET) == 0u);
+
+        NmPm4PassEmitStats st_a750{};
+        const auto w_a750 = run_chip(NM_ADRENO750_CHIP_ID, st_a750);
+        assert(st_a750.gmem_emitted == 1u && st_a750.sysmem_emitted == 0u);
+        assert(count_events(w_a750, static_cast<uint32_t>(VSC_BINNING_START)) == 1u);
+        assert(count_events(w_a750, static_cast<uint32_t>(VSC_BINNING_END)) == 1u);
+        assert(count_events(w_a750, static_cast<uint32_t>(LRZ_FLUSH_INVALIDATE)) >= 2u);
+        assert(count_pkt7(w_a750, CP_SET_BIN_DATA5_OFFSET) >= 2u);
+    }
+
+    // 2b. Wave 2 H2: Dynamic VSC stream sizing (8/16/32 MiB) & A740 4-dw vs A750 5-dw BIN_DATA5_OFFSET.
+    {
+        using namespace nm::pm4;
+        const uint32_t W = 2048u, H = 1536u;
+        NmA740Ubwc4Layout u{};
+        assert(nm_a740_compute_ubwc4_layout(W, H, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &u) == NM_EMIT_OK);
+        NmRenderPassBeginPayload rp{};
+        rp.render_width = W;
+        rp.render_height = H;
+        rp.color_count = 1u;
+        rp.sample_count = 1u;
+        rp.colors[0].va = 0x0000000180000000ULL;
+        rp.colors[0].size_bytes = u.total_bo_bytes;
+        rp.colors[0].width = W;
+        rp.colors[0].height = H;
+        rp.colors[0].stride_bytes = u.pixel_pitch;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        NmA740GmemTilePlan tp{};
+        assert(nm_a740_plan_gmem_tiles(&rp, &tp) == NM_EMIT_OK && tp.total_tiles >= 2u);
+
+        NmA740VscPlan v_bad{};
+        assert(!plan_gmem_vsc_pipes(tp, v_bad, NM_A740_VSC_MIN_BO_BYTES - 4096u));
+
+        NmA740VscPlan v8{}, v16{}, v32{};
+        assert(plan_gmem_vsc_pipes(tp, v8, 8u * 1024u * 1024u));
+        assert(v8.prim_strm_pitch == NM_A740_VSC_PRIM_STRM_PITCH);
+        assert(v8.draw_strm_pitch == NM_A740_VSC_DRAW_STRM_PITCH);
+        assert(v8.prim_offset == NM_A740_VSC_PRIM_OFFSET);
+        assert(v8.draw_offset == NM_A740_VSC_DRAW_OFFSET);
+        assert(v8.size_offset == NM_A740_VSC_SIZE_OFFSET);
+
+        assert(plan_gmem_vsc_pipes(tp, v16, 16u * 1024u * 1024u));
+        assert(v16.prim_strm_pitch == 2u * NM_A740_VSC_PRIM_STRM_PITCH);
+        assert(v16.draw_strm_pitch == 2u * NM_A740_VSC_DRAW_STRM_PITCH);
+        assert(v16.draw_offset == 0x800000u);
+        assert(v16.size_offset == 0xC00000u);
+
+        assert(plan_gmem_vsc_pipes(tp, v32, 32u * 1024u * 1024u));
+        assert(v32.prim_strm_pitch == 4u * NM_A740_VSC_PRIM_STRM_PITCH);
+        assert(v32.draw_strm_pitch == 4u * NM_A740_VSC_DRAW_STRM_PITCH);
+        assert(v32.draw_offset == 0x1000000u);
+        assert(v32.size_offset == 0x1800000u);
+
+        const uint32_t test_tx = (tp.tile_count_x > 1u) ? 1u : 0u;
+        const uint32_t test_ty = (tp.tile_count_y > 1u) ? 1u : 0u;
+        const uint32_t px = test_tx / v16.pipe_w;
+        const uint32_t py = test_ty / v16.pipe_h;
+        const uint32_t expected_pipe = py * v16.pipe_count_x + px;
+        const uint32_t last_w = ((tp.tile_count_x - 1u) % v16.pipe_w) + 1u;
+        const uint32_t pw = (px + 1u == v16.pipe_count_x) ? last_w : v16.pipe_w;
+        const uint32_t expected_slot = (test_ty % v16.pipe_h) * pw + (test_tx % v16.pipe_w);
+        const uint32_t expected_slot_mask = 1u << expected_slot;
+
+        auto verify_bin_data5 = [&](uint32_t chip_id, uint32_t expected_bin_dw) {
+            IbLimits lim{};
+            lim.max_dwords_per_ib = 4096u;
+            lim.max_bo_refs_per_ib = 64u;
+            lim.max_relocs_per_ib = 64u;
+            lim.max_segments = 4u;
+            lim.chip_id = chip_id;
+            IbWriter w(lim);
+            assert(w.ensure_budget(512u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            const uint64_t vsc_va = 0x00000001D0000000ULL;
+            assert(emit_gmem_binning_pass_begin(w, rp, tp, v16, vsc_va) == NM_EMIT_OK);
+            assert(emit_gmem_tile_begin(w, rp, tp, test_tx, test_ty, 0u, 0u, 0u, false, nullptr, &v16) == NM_EMIT_OK);
+            SegmentedBatch sb{};
+            assert(w.finish(sb) == NM_EMIT_OK);
+
+            bool saw_pseudo = false;
+            bool saw_bin5 = false;
+            size_t i = 0u;
+            while (i < sb.words.size()) {
+                const uint32_t h = sb.words[i];
+                const uint32_t type = h >> 28u;
+                if (type == 7u) {
+                    const uint32_t op = (h >> 16u) & 0x7Fu;
+                    const uint32_t cnt = h & 0x7FFFu;
+                    if (op == static_cast<uint32_t>(CP_SET_PSEUDO_REG)) {
+                        assert(cnt == 9u);
+                        assert(sb.words[i + 2u] == static_cast<uint32_t>((vsc_va + 0x800000u) & 0xFFFFFFFFu));
+                        assert(sb.words[i + 5u] == static_cast<uint32_t>((vsc_va + 0xC00000u) & 0xFFFFFFFFu));
+                        assert(sb.words[i + 8u] == static_cast<uint32_t>(vsc_va & 0xFFFFFFFFu));
+                        saw_pseudo = true;
+                    } else if (op == static_cast<uint32_t>(CP_SET_BIN_DATA5_OFFSET)) {
+                        assert(cnt == expected_bin_dw);
+                        if (expected_bin_dw == 4u) {
+                            assert((sb.words[i + 1u] & (1u << 28u)) == 0u); // ABS_MASK=0 on A740
+                            assert(sb.words[i + 2u] == expected_pipe * v16.draw_strm_pitch);
+                            assert(sb.words[i + 3u] == expected_pipe * 4u);
+                            assert(sb.words[i + 4u] == expected_pipe * v16.prim_strm_pitch);
+                        } else {
+                            assert((sb.words[i + 1u] & (1u << 28u)) != 0u); // ABS_MASK=1 on A750
+                            assert(sb.words[i + 2u] == expected_slot_mask);
+                            assert(sb.words[i + 3u] == expected_pipe * v16.draw_strm_pitch);
+                            assert(sb.words[i + 4u] == expected_pipe * 4u);
+                            assert(sb.words[i + 5u] == expected_pipe * v16.prim_strm_pitch);
+                        }
+                        saw_bin5 = true;
+                    }
+                    i += 1u + cnt;
+                } else if (type == 4u) {
+                    const uint32_t cnt = h & 0x7Fu;
+                    i += 1u + cnt;
+                } else {
+                    break;
+                }
+            }
+            assert(saw_pseudo && saw_bin5);
+        };
+        verify_bin_data5(NM_ADRENO740_CHIP_ID, 4u);
+        verify_bin_data5(NM_ADRENO750_CHIP_ID, 5u);
+    }
+
+    // 2c. Wave 1 P2-1: Opt-in NATIVE_METAL_ENABLE_A740_GMEM_CLEAR_UBWC=1 routing on A740.
+    //     Default OFF keeps Wave 0 routing unchanged; opt-in keeps Clear+Store UBWC4/TILED6_3
+    //     passes with (tiles<=4 || draws<=8) in GMEM (0 HW-VSC), while still demoting >4 tiles
+    //     with >8 draws, Load+Store passes, and LINEAR targets to SYSMEM.
+    {
+        auto run_p21_case = [&](uint32_t W, uint32_t H, uint16_t fmt, uint32_t layout,
+                                uint32_t load_act, uint32_t draws, int override_val,
+                                NmPm4PassEmitStats &out_st) {
+            const uint64_t as_gen = 985u;
+            uint32_t stride = W * ((fmt == NM_FMT_RGBA16_FLOAT) ? 8u : 4u);
+            uint64_t bo_sz = static_cast<uint64_t>(stride) * H;
+            if (layout == NM_LAYOUT_UBWC_4) {
+                NmA740Ubwc4Layout u{};
+                assert(nm_a740_compute_ubwc4_layout(W, H, fmt, 1u, 1u, 1u, &u) == NM_EMIT_OK);
+                stride = u.pixel_pitch;
+                bo_sz = u.total_bo_bytes;
+            }
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(9851, NM_RES_TEXTURE_2D, 0x000000019C000000ULL, bo_sz, as_gen,
+                         fmt, W, H, stride, layout),
+                make_res(9852, NM_RES_SHADER_BINARY, 0x000000019E000000ULL, 4096u, as_gen),
+                make_res(9853, NM_RES_SHADER_BINARY, 0x000000019E010000ULL, 4096u, as_gen),
+            };
+            std::vector<uint8_t> pay;
+            auto push_pod = [&](const auto &v) {
+                while (pay.size() % 8u != 0u) pay.push_back(0u);
+                const uint32_t off = static_cast<uint32_t>(pay.size());
+                pay.resize(off + sizeof(v));
+                std::memcpy(pay.data() + off, &v, sizeof(v));
+                return std::pair<uint32_t, uint32_t>{off, static_cast<uint32_t>(sizeof(v))};
+            };
+            NmRenderPassBeginPayload rp{};
+            rp.render_width = W;
+            rp.render_height = H;
+            rp.color_count = 1u;
+            rp.has_depth_stencil = 0u;
+            rp.sample_count = 1u;
+            rp.render_mode = NM_RENDER_MODE_GMEM;
+            rp.colors[0].va = ress[0].gpu_addr.va;
+            rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
+            rp.colors[0].width = W;
+            rp.colors[0].height = H;
+            rp.colors[0].stride_bytes = stride;
+            rp.colors[0].pixel_format = fmt;
+            rp.colors[0].layout = layout;
+            rp.colors[0].load_action = load_act;
+            rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+            auto [rp_off, rp_sz] = push_pod(rp);
+
+            NmRenderPipelinePayload pso{};
+            pso.vs_va = ress[1].gpu_addr.va;
+            pso.fs_va = ress[2].gpu_addr.va;
+            pso.vs_instrlen = 1u;
+            pso.fs_instrlen = 1u;
+            pso.vs_constlen_vec4s = 4u;
+            pso.fs_constlen_vec4s = 4u;
+            pso.vs_full_regs = 4u;
+            pso.fs_full_regs = 4u;
+            pso.vpc_stride = 4u;
+            pso.pos_loc = 0u;
+            pso.psize_loc = 255u;
+            pso.vs_out_count = 1u;
+            pso.vfd_vertex_regid = 0xFCu;
+            pso.vfd_instance_regid = 0xFCu;
+            pso.ps_ij_persp_pixel_regid = 0xFCu;
+            pso.ps_output_regid = 0u;
+            pso.color_write_mask = 0xFu;
+            pso.sample_count = 1u;
+            pso.mrt0_format = fmt;
+            auto [pso_off, pso_sz] = push_pod(pso);
+
+            std::vector<NmCommandRecord> cmds;
+            NmCommandRecord bp{};
+            bp.opcode = NM_CMD_BEGIN_PASS;
+            bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bp.pass_id = 1u;
+            bp.resource_start = 0u;
+            bp.resource_count = 1u;
+            bp.payload_offset = rp_off;
+            bp.payload_bytes = rp_sz;
+            bp.inline_args[0] = 1u;
+            bp.inline_args[1] = 1u;
+            cmds.push_back(bp);
+
+            NmCommandRecord bind{};
+            bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            bind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bind.pass_id = 1u;
+            bind.resource_start = 1u;
+            bind.resource_count = 2u;
+            bind.payload_offset = pso_off;
+            bind.payload_bytes = pso_sz;
+            cmds.push_back(bind);
+
+            for (uint32_t d = 0u; d < draws; ++d) {
+                NmCommandRecord drw{};
+                drw.opcode = NM_CMD_DRAW_PRIMITIVES;
+                drw.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                drw.pass_id = 1u;
+                drw.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+                drw.inline_args[1] = (3ULL << 32u);
+                drw.inline_args[2] = 1ULL;
+                cmds.push_back(drw);
+            }
+            NmCommandRecord ep{};
+            ep.opcode = NM_CMD_END_PASS;
+            ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ep.pass_id = 1u;
+            ep.inline_args[0] = 1u;
+            cmds.push_back(ep);
+
+            auto blob = build_batch(as_gen, cmds, ress, {}, {}, pay);
+            NmPm4EmitConfig cfg{};
+            cfg.max_dwords_per_ib = 65536u;
+            cfg.max_bo_refs_per_ib = 256u;
+            cfg.max_relocs_per_ib = 1024u;
+            cfg.max_segments = 128u;
+            cfg.chip_id = NM_ADRENO740_CHIP_ID;
+            cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+            cfg.vsc_bo_va = 0x00000001C0000000ULL;
+            cfg.vsc_bo_bytes = 8u * 1024u * 1024u;
+
+            nm_pm4_a740_set_a740_gmem_clear_ubwc_override(override_val);
+            nm_pm4_a740_reset_pass_emit_stats();
+            NmPm4SegmentedResult res{};
+            assert(nm_pm4_a740_emit_batch(blob.data(), blob.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+            nm_pm4_a740_get_pass_emit_stats(&out_st);
+            std::vector<uint32_t> words(res.words, res.words + res.word_count);
+            nm_pm4_a740_result_free(&res);
+            nm_pm4_a740_set_a740_gmem_clear_ubwc_override(-1);
+            return words;
+        };
+
+        NmPm4PassEmitStats st{};
+        // (1) 1024x768 RGBA16F HDR Clear+Store UBWC4 (<=4 tiles, 8 draws):
+        //     default OFF -> SYSMEM (a740_hdr_or_heavy_depth); opt-in ON -> GMEM (0 VSC).
+        (void)run_p21_case(1024u, 768u, NM_FMT_RGBA16_FLOAT, NM_LAYOUT_UBWC_4, NM_LOAD_ACTION_CLEAR, 8u, 0, st);
+        assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u);
+        const auto w_hdr_on = run_p21_case(1024u, 768u, NM_FMT_RGBA16_FLOAT, NM_LAYOUT_UBWC_4, NM_LOAD_ACTION_CLEAR, 8u, 1, st);
+        assert(st.gmem_emitted == 1u && st.sysmem_emitted == 0u);
+        assert(count_events(w_hdr_on, static_cast<uint32_t>(VSC_BINNING_START)) == 0u);
+
+        // (2) 2048x1536 BGRA8 Clear+Store UBWC4 (>4 tiles, 6 draws <= 8):
+        //     default OFF -> SYSMEM (a740_high_tile_demoted); opt-in ON -> GMEM (0 VSC).
+        (void)run_p21_case(2048u, 1536u, NM_FMT_BGRA8_UNORM, NM_LAYOUT_UBWC_4, NM_LOAD_ACTION_CLEAR, 6u, 0, st);
+        assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u);
+        const auto w_hi_on = run_p21_case(2048u, 1536u, NM_FMT_BGRA8_UNORM, NM_LAYOUT_UBWC_4, NM_LOAD_ACTION_CLEAR, 6u, 1, st);
+        assert(st.gmem_emitted == 1u && st.sysmem_emitted == 0u);
+        assert(count_events(w_hi_on, static_cast<uint32_t>(VSC_BINNING_START)) == 0u);
+
+        // (3) 2048x1536 BGRA8 Clear+Store UBWC4 (>4 tiles, 16 draws > 8):
+        //     STILL demotes to SYSMEM even with opt-in ON (no N*tiles replay amplification).
+        (void)run_p21_case(2048u, 1536u, NM_FMT_BGRA8_UNORM, NM_LAYOUT_UBWC_4, NM_LOAD_ACTION_CLEAR, 16u, 1, st);
+        assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u);
+
+        // (4) Load+Store UBWC4 HDR AND Clear+Store LINEAR >4 tiles:
+        //     BOTH STILL demote to SYSMEM even with opt-in ON.
+        (void)run_p21_case(1024u, 768u, NM_FMT_RGBA16_FLOAT, NM_LAYOUT_UBWC_4, NM_LOAD_ACTION_LOAD, 4u, 1, st);
+        assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u);
+        (void)run_p21_case(2048u, 1536u, NM_FMT_BGRA8_UNORM, NM_LAYOUT_LINEAR, NM_LOAD_ACTION_CLEAR, 4u, 1, st);
+        assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u);
+    }
+
+    // 3. ETC2/EAC & ASTC descriptors (Linear + TILED_6_3 + MSAA rejection) and raw texture-to-texture copy.
+    {
+        const uint16_t fmts[] = {
+            NM_FMT_ETC2_RGB8,
+            NM_FMT_EAC_RGBA8_SRGB,
+            NM_FMT_ASTC_4X4_LDR,
+            NM_FMT_ASTC_6X5_SRGB,
+            NM_FMT_ASTC_8X6_LDR,
+            NM_FMT_ASTC_12X12_HDR,
+        };
+        for (uint16_t fmt : fmts) {
+            NmA740Tiled63Layout t63{};
+            assert(nm_a740_compute_tiled63_layout(64u, 64u, fmt, 1u, 1u, &t63) == NM_EMIT_OK);
+            NmA740TextureDescParams p{};
+            p.gpu_va = 0x00000001A8000000ULL;
+            p.width = 64u;
+            p.height = 64u;
+            p.depth_or_layers = 1u;
+            p.stride_bytes = t63.pixel_pitch;
+            p.array_pitch_bytes = t63.layer_size;
+            p.pixel_format = fmt;
+            p.layout = NM_LAYOUT_TILED_6_3;
+            p.tex_type = NM_A740_TEX_2D;
+            p.mip_levels = 1u;
+            p.sample_count = 1u;
+            uint32_t desc[16]{};
+            assert(nm_a740_pack_texture_descriptor(&p, desc) == NM_EMIT_OK);
+            p.sample_count = 4u;
+            assert(nm_a740_pack_texture_descriptor(&p, desc) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        }
+
+        // Raw compressed texture-to-texture copy: ASTC_6X5_LDR -> ASTC_6X5_SRGB succeeds; 4X4 -> 8X8 rejects.
+        const uint64_t as_gen = 981u;
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_TEXTURE_2D, 0x00000001A9000000ULL, 65536u, as_gen,
+                     NM_FMT_ASTC_6X5_LDR, 60u, 50u, 256u, NM_LAYOUT_LINEAR),
+            make_res(2, NM_RES_TEXTURE_2D, 0x00000001A9100000ULL, 65536u, as_gen,
+                     NM_FMT_ASTC_6X5_SRGB, 60u, 50u, 256u, NM_LAYOUT_LINEAR),
+        };
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_BLIT_COPY_TEXTURE;
+        c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        c.resource_start = 0u;
+        c.resource_count = 2u;
+        c.inline_args[0] = ress[0].gpu_addr.va;
+        c.inline_args[1] = ress[1].gpu_addr.va;
+        c.inline_args[2] = 60ULL | (50ULL << 32u);
+        c.inline_args[3] = 256ULL | (256ULL << 32u);
+        c.inline_args[4] = static_cast<uint64_t>(NM_FMT_ASTC_6X5_LDR) |
+                           (static_cast<uint64_t>(NM_FMT_ASTC_6X5_SRGB) << 16u) |
+                           (static_cast<uint64_t>(NM_LAYOUT_LINEAR) << 32u) |
+                           (static_cast<uint64_t>(NM_LAYOUT_LINEAR) << 48u);
+        auto b_ok = build_batch(as_gen, {c}, ress, {}, {}, {});
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(b_ok.data(), b_ok.size(), as_gen, nullptr, &res) == NM_EMIT_OK);
+        nm_pm4_a740_result_free(&res);
+
+        c.inline_args[4] = static_cast<uint64_t>(NM_FMT_ASTC_4X4_LDR) |
+                           (static_cast<uint64_t>(NM_FMT_ASTC_8X8_LDR) << 16u);
+        auto b_bad = build_batch(as_gen, {c}, ress, {}, {}, {});
+        NmPm4SegmentedResult bad{};
+        assert(nm_pm4_a740_emit_batch(b_bad.data(), b_bad.size(), as_gen, nullptr, &bad) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+
+    std::printf("PASS: test_pr71_fastsync_a740_vsc_gate_and_etc2_astc\n");
+}
+
+void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
+    using namespace nm::pm4;
+
+    const uint32_t reg_ps_cntl0 = A6XX_SP_PS_CNTL_0(.dword = 0u).reg;
+    const uint32_t reg_ps_cfg = A6XX_SP_PS_CONFIG(.enabled = false).reg;
+    const uint32_t reg_ps_ccfg = SP_PS_CONST_CONFIG(A7XX, .constlen = 4u, .enabled = false).reg;
+    const uint32_t reg_ps_base = pack_A6XX_SP_PS_BASE({.qword = 0ULL}).reg;
+    const uint32_t reg_ps_isz = A6XX_SP_PS_INSTR_SIZE(.sp_ps_instr_size = 0u).reg;
+    const uint32_t reg_ps_cntl1 = SP_PS_CNTL_1(A7XX, .dword = 0u).reg;
+    const uint32_t reg_ps_out_cntl = A6XX_SP_PS_OUTPUT_CNTL(.dword = 0u).reg;
+    const uint32_t reg_ps_out_mask = A6XX_SP_PS_OUTPUT_MASK(.dword = 0u).reg;
+    const uint32_t reg_ps_mrt_cntl = A6XX_SP_PS_MRT_CNTL(.dword = 0u).reg;
+    const uint32_t reg_ps_init_tex = A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL(.dword = 0u).reg;
+    const uint32_t reg_rb_mrt0 = A6XX_RB_MRT_CONTROL(0u, .dword = 0u).reg;
+    const uint32_t reg_sp_upd = SP_UPDATE_CNTL(A7XX, .dword = 0u).reg;
+    const uint32_t reg_vs_base = pack_A6XX_SP_VS_BASE({.qword = 0ULL}).reg;
+    const uint32_t reg_vs_cfg = A6XX_SP_VS_CONFIG(.enabled = false).reg;
+    const uint32_t reg_vs_cntl0 = A6XX_SP_VS_CNTL_0(.dword = 0u).reg;
+    const uint32_t reg_vpc_vs = VPC_VS_CNTL(A7XX, .dword = 0u).reg;
+    const uint32_t reg_pc_vs = PC_VS_CNTL(A7XX, .dword = 0u).reg;
+    const uint32_t reg_vfd0 = A6XX_VFD_CNTL_0(.dword = 0u).reg;
+    const uint32_t reg_vfd1 = A6XX_VFD_CNTL_1(.dword = 0u).reg;
+    const uint32_t reg_gras_su = GRAS_SU_CNTL(A7XX, .dword = 0u).reg;
+    const uint32_t reg_gras_cl = GRAS_CL_CNTL(A7XX, .dword = 0u).reg;
+
+    const uint32_t bit_ps_cfg_en = static_cast<uint32_t>(A6XX_SP_PS_CONFIG(.enabled = true).value);
+    const uint32_t bit_ps_ccfg_en = static_cast<uint32_t>(SP_PS_CONST_CONFIG(A7XX, .enabled = true).value);
+    const uint32_t val_ps_ccfg_dis4 = static_cast<uint32_t>(SP_PS_CONST_CONFIG(A7XX, .constlen = 4u, .enabled = false).value);
+    const uint32_t bit_upd_fs = static_cast<uint32_t>(SP_UPDATE_CNTL(A7XX, .fs_state = true).value);
+    const uint32_t bit_upd_vs = static_cast<uint32_t>(SP_UPDATE_CNTL(A7XX, .vs_state = true).value);
+
+    // Helper: visit every PKT4 and CP_CONTEXT_REG_BUNCH register write in a word stream.
+    auto visit_reg_writes = [](const uint32_t *words, size_t n, auto &&fn) {
+        for (size_t i = 0; i < n;) {
+            const uint32_t h = words[i];
+            const uint32_t ty = h >> 28u;
+            const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+            assert(i + 1u + cnt <= n);
+            if (ty == 4u) {
+                const uint32_t base = (h >> 8u) & 0x3FFFFu;
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    fn(base + k, words[i + 1u + k], i);
+                }
+            } else if (ty == 7u && ((h >> 16u) & 0x7Fu) == CP_CONTEXT_REG_BUNCH) {
+                for (uint32_t k = 0; k + 1u < cnt; k += 2u) {
+                    fn(words[i + 1u + k], words[i + 2u + k], i);
+                }
+            }
+            i += 1u + cnt;
+        }
+    };
+
+    // 1. Direct A740 helper verification:
+    //    - emit_gmem_binning_pass_begin clears SP_PS_CNTL_0/SP_PS_CONFIG/SP_PS_CONST_CONFIG before VSC_BINNING_START
+    //    - emit_render_pipeline_state_binning_vs_only emits VS/VPC/VFD/GRAS state and ZERO FS shader/SDS/SP_PS_CNTL_0
+    //    - emit_gmem_binning_pass_end clears SP_PS_CNTL_0=0
+    //    - emit_gmem_tile_begin clears SP_PS_CNTL_0=0 before VISIBILITY_OVERRIDE(0) when vsc != nullptr
+    //    - emit_gmem_pass_epilogue restores VISIBILITY_OVERRIDE(1) and RM6_DIRECT_RENDER
+    {
+        const uint32_t W = 1024u, H = 1024u;
+        NmA740Ubwc4Layout u{};
+        assert(nm_a740_compute_ubwc4_layout(W, H, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &u) == NM_EMIT_OK);
+        NmRenderPassBeginPayload rp{};
+        rp.render_width = W;
+        rp.render_height = H;
+        rp.color_count = 1u;
+        rp.sample_count = 1u;
+        rp.colors[0].va = 0x0000000180000000ULL;
+        rp.colors[0].size_bytes = u.total_bo_bytes;
+        rp.colors[0].width = W;
+        rp.colors[0].height = H;
+        rp.colors[0].stride_bytes = u.pixel_pitch;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        NmA740GmemTilePlan plan{};
+        assert(nm_a740_plan_gmem_tiles(&rp, &plan) == NM_EMIT_OK);
+        assert(plan.total_tiles >= 2u);
+        NmA740VscPlan vsc{};
+        assert(plan_gmem_vsc_pipes(plan, vsc, NM_A740_VSC_MIN_BO_BYTES));
+
+        IbLimits lim{};
+        lim.chip_id = NM_ADRENO740_CHIP_ID;
+        lim.emit_ib1_preamble = false;
+
+        // 1a. emit_gmem_binning_pass_begin
+        {
+            IbWriter w(lim);
+            assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(emit_gmem_binning_pass_begin(w, rp, plan, vsc, 0x00000001C0000000ULL) == NM_EMIT_OK);
+            SegmentedBatch sb{};
+            assert(w.finish(sb) == NM_EMIT_OK);
+            size_t pos_bin_start = SIZE_MAX, pos_ps_cntl0 = SIZE_MAX, pos_ps_cfg = SIZE_MAX, pos_ps_ccfg = SIZE_MAX;
+            for (size_t i = 0; i < sb.words.size();) {
+                const uint32_t h = sb.words[i];
+                const uint32_t ty = h >> 28u;
+                const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+                if (ty == 7u && ((h >> 16u) & 0x7Fu) == CP_EVENT_WRITE7 && cnt >= 1u &&
+                    (sb.words[i + 1u] & 0xFFu) == static_cast<uint32_t>(VSC_BINNING_START)) {
+                    pos_bin_start = i;
+                }
+                i += 1u + cnt;
+            }
+            visit_reg_writes(sb.words.data(), sb.words.size(), [&](uint32_t reg, uint32_t val, size_t off) {
+                if (reg == reg_ps_cntl0) { assert(val == 0u); pos_ps_cntl0 = off; }
+                if (reg == reg_ps_cfg) { assert((val & bit_ps_cfg_en) == 0u); pos_ps_cfg = off; }
+                if (reg == reg_ps_ccfg) { assert(val == val_ps_ccfg_dis4); pos_ps_ccfg = off; }
+            });
+            assert(pos_bin_start != SIZE_MAX);
+            assert(pos_ps_cntl0 < pos_bin_start && pos_ps_cfg < pos_bin_start && pos_ps_ccfg < pos_bin_start);
+        }
+
+        // 1b. emit_render_pipeline_state_binning_vs_only
+        {
+            NmRenderPipelinePayload pso{};
+            pso.vs_va = 0x0000000160000000ULL;
+            pso.fs_va = 0x0000000160010000ULL;
+            pso.vs_instrlen = 4u;
+            pso.fs_instrlen = 8u;
+            pso.vs_constlen_vec4s = 12u;
+            pso.fs_constlen_vec4s = 16u;
+            pso.vs_full_regs = 6u;
+            pso.fs_full_regs = 10u;
+            pso.vs_flags = 1u;
+            pso.fs_flags = 1u; // EARLYPREAMBLE = 1 in FS
+            pso.vpc_stride = 8u;
+            pso.pos_loc = 0u;
+            pso.psize_loc = 255u;
+            pso.vs_out_count = 2u;
+            pso.vfd_vertex_regid = 0u;
+            pso.vfd_instance_regid = 1u;
+            pso.ps_output_regid = 0u;
+            pso.color_write_mask = 0xFu;
+            pso.sample_count = 1u;
+            pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+
+            IbWriter w(lim);
+            assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(emit_render_pipeline_state_binning_vs_only(w, pso) == NM_EMIT_OK);
+            SegmentedBatch sb{};
+            assert(w.finish(sb) == NM_EMIT_OK);
+
+            bool saw_vs_base = false, saw_vs_cfg = false, saw_vs_cntl0 = false;
+            bool saw_vpc_vs = false, saw_pc_vs = false, saw_vfd0 = false, saw_vfd1 = false;
+            bool saw_gras_su = false, saw_gras_cl = false;
+            bool saw_ps_cfg = false, saw_ps_ccfg = false, saw_sp_upd = false;
+            visit_reg_writes(sb.words.data(), sb.words.size(), [&](uint32_t reg, uint32_t val, size_t) {
+                assert(reg != reg_ps_cntl0 && "VS-only binning must NEVER emit SP_PS_CNTL_0");
+                assert(reg != reg_ps_base && reg != reg_ps_base + 1u && "VS-only binning must NEVER emit SP_PS_BASE");
+                assert(reg != reg_ps_isz && reg != reg_ps_cntl1 && reg != reg_ps_out_cntl &&
+                       reg != reg_ps_out_mask && reg != reg_ps_mrt_cntl && reg != reg_ps_init_tex &&
+                       reg != reg_rb_mrt0 && "VS-only binning must NEVER emit FS/MRT state");
+                if (reg == reg_ps_cfg) {
+                    assert((val & bit_ps_cfg_en) == 0u);
+                    saw_ps_cfg = true;
+                }
+                if (reg == reg_ps_ccfg) {
+                    assert((val & bit_ps_ccfg_en) == 0u && val == val_ps_ccfg_dis4);
+                    saw_ps_ccfg = true;
+                }
+                if (reg == reg_sp_upd) {
+                    assert((val & bit_upd_fs) == 0u && "BINNING_PASS must never set SP_UPDATE_CNTL.fs_state=1");
+                    assert((val & bit_upd_vs) != 0u);
+                    saw_sp_upd = true;
+                }
+                if (reg == reg_vs_base) saw_vs_base = true;
+                if (reg == reg_vs_cfg) saw_vs_cfg = true;
+                if (reg == reg_vs_cntl0) saw_vs_cntl0 = true;
+                if (reg == reg_vpc_vs) saw_vpc_vs = true;
+                if (reg == reg_pc_vs) saw_pc_vs = true;
+                if (reg == reg_vfd0) saw_vfd0 = true;
+                if (reg == reg_vfd1) saw_vfd1 = true;
+                if (reg == reg_gras_su) saw_gras_su = true;
+                if (reg == reg_gras_cl) saw_gras_cl = true;
+            });
+            assert(saw_vs_base && saw_vs_cfg && saw_vs_cntl0 && saw_vpc_vs && saw_pc_vs &&
+                   saw_vfd0 && saw_vfd1 && saw_gras_su && saw_gras_cl);
+            assert(saw_ps_cfg && saw_ps_ccfg && saw_sp_upd);
+        }
+
+        // 1c. emit_gmem_binning_pass_end emits Mesa CP_COND_WRITE5 VSC overflow test when vsc != nullptr
+        //     and does NOT clobber SP_PS_CNTL_0 inline (A740+A750 disable early_preamble at compiler level).
+        {
+            IbWriter w(lim);
+            assert(w.ensure_budget(512u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(emit_gmem_binning_pass_end(w, 0x00000001C0000000ULL, false, &vsc) == NM_EMIT_OK);
+            SegmentedBatch sb{};
+            assert(w.finish(sb) == NM_EMIT_OK);
+            uint32_t cond_write_cnt = 0u;
+            bool saw_wait_mem_writes = false;
+            for (size_t i = 0; i < sb.words.size();) {
+                const uint32_t h = sb.words[i];
+                const uint32_t ty = h >> 28u;
+                const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+                if (ty == 7u) {
+                    const uint32_t op = (h >> 16u) & 0x7Fu;
+                    if (op == CP_COND_WRITE5 && cnt == 8u) cond_write_cnt += 1u;
+                    if (op == CP_WAIT_MEM_WRITES && cnt == 0u) saw_wait_mem_writes = true;
+                }
+                i += 1u + cnt;
+            }
+            assert(cond_write_cnt == 2u * vsc.used_pipes && saw_wait_mem_writes);
+            visit_reg_writes(sb.words.data(), sb.words.size(), [&](uint32_t reg, uint32_t, size_t) {
+                assert(reg != reg_ps_cntl0 && "binning_pass_end must not clobber SP_PS_CNTL_0 inline");
+            });
+        }
+
+        // 1d. emit_gmem_tile_begin emits 4-dword CP_SET_BIN_DATA5_OFFSET before VISIBILITY_OVERRIDE(0)
+        //     and never clobbers SP_PS_CNTL_0 inline.
+        {
+            IbWriter w(lim);
+            assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(emit_gmem_tile_begin(w, rp, plan, 0u, 0u, 0u, 0u, 0u, false, nullptr, &vsc) == NM_EMIT_OK);
+            SegmentedBatch sb{};
+            assert(w.finish(sb) == NM_EMIT_OK);
+            size_t pos_vis_off = SIZE_MAX, pos_bin5 = SIZE_MAX;
+            for (size_t i = 0; i < sb.words.size();) {
+                const uint32_t h = sb.words[i];
+                const uint32_t ty = h >> 28u;
+                const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+                if (ty == 7u && ((h >> 16u) & 0x7Fu) == CP_SET_BIN_DATA5_OFFSET) {
+                    assert(cnt == 4u && "A740 must emit 4-dword CP_SET_BIN_DATA5_OFFSET");
+                    pos_bin5 = i;
+                } else if (ty == 7u && ((h >> 16u) & 0x7Fu) == CP_SET_VISIBILITY_OVERRIDE && cnt == 1u &&
+                           sb.words[i + 1u] == 0u) {
+                    pos_vis_off = i;
+                }
+                i += 1u + cnt;
+            }
+            visit_reg_writes(sb.words.data(), sb.words.size(), [&](uint32_t reg, uint32_t, size_t) {
+                assert(reg != reg_ps_cntl0 && "tile_begin must not clobber SP_PS_CNTL_0 inline");
+            });
+            assert(pos_bin5 != SIZE_MAX && pos_vis_off != SIZE_MAX);
+            assert(pos_bin5 < pos_vis_off);
+        }
+
+        // 1d2. nm_pm4_a740_compile_pso_draw_state_binning emits VS-only immutable SDS with SP_REG_PROG_ID_0..3
+        //      and ZERO FS state.
+        {
+            NmRenderPipelinePayload pso{};
+            pso.vs_va = 0x0000000160000000ULL;
+            pso.fs_va = 0x0000000160010000ULL;
+            pso.vs_instrlen = 4u;
+            pso.fs_instrlen = 8u;
+            pso.vs_constlen_vec4s = 12u;
+            pso.fs_constlen_vec4s = 16u;
+            pso.vs_full_regs = 6u;
+            pso.fs_full_regs = 10u;
+            pso.vpc_stride = 8u;
+            pso.pos_loc = 0u;
+            pso.psize_loc = 255u;
+            pso.vs_out_count = 2u;
+            pso.vfd_vertex_regid = 0u;
+            pso.vfd_instance_regid = 1u;
+            pso.ps_output_regid = 0u;
+            pso.color_write_mask = 0xFu;
+            pso.sample_count = 1u;
+            pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+            uint32_t bin_sds[256]{};
+            uint32_t bin_cnt = 0u;
+            assert(nm_pm4_a740_compile_pso_draw_state_binning(
+                       &pso, nullptr, nullptr, nullptr, bin_sds, 256u, &bin_cnt) == NM_EMIT_OK);
+            assert(bin_cnt > 0u && bin_cnt < 128u);
+            const uint32_t reg_prog0 = SP_REG_PROG_ID_0(A7XX, .dword = 0u).reg;
+            bool saw_vs_base = false, saw_prog0 = false, saw_vfd1 = false;
+            visit_reg_writes(bin_sds, bin_cnt, [&](uint32_t reg, uint32_t, size_t) {
+                assert(reg != reg_ps_cntl0 && reg != reg_ps_base && reg != reg_ps_cfg && reg != reg_vfd0);
+                if (reg == reg_vs_base) saw_vs_base = true;
+                if (reg == reg_prog0) saw_prog0 = true;
+                if (reg == reg_vfd1) saw_vfd1 = true;
+            });
+            assert(saw_vs_base && saw_prog0 && saw_vfd1);
+        }
+
+        // 1e. emit_gmem_pass_epilogue restores VISIBILITY_OVERRIDE(1) and RM6_DIRECT_RENDER (USES_GMEM=0)
+        {
+            IbWriter w(lim);
+            assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(emit_gmem_pass_epilogue(w) == NM_EMIT_OK);
+            SegmentedBatch sb{};
+            assert(w.finish(sb) == NM_EMIT_OK);
+            bool saw_vis = false;
+            uint32_t last_vis = 0xFFFFFFFFu;
+            bool saw_marker = false;
+            uint32_t last_marker = 0xFFFFFFFFu;
+            for (size_t i = 0; i < sb.words.size();) {
+                const uint32_t h = sb.words[i];
+                const uint32_t ty = h >> 28u;
+                const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+                if (ty == 7u && cnt == 1u) {
+                    const uint32_t op = (h >> 16u) & 0x7Fu;
+                    if (op == CP_SET_VISIBILITY_OVERRIDE) {
+                        saw_vis = true;
+                        last_vis = sb.words[i + 1u];
+                    } else if (op == CP_SET_MARKER) {
+                        saw_marker = true;
+                        last_marker = sb.words[i + 1u];
+                    }
+                }
+                i += 1u + cnt;
+            }
+            assert(saw_vis && last_vis == 1u && "emit_gmem_pass_epilogue must restore VISIBILITY_OVERRIDE=1");
+            assert(saw_marker && last_marker == A6XX_CP_SET_MARKER_0_MODE(RM6_DIRECT_RENDER) &&
+                   "emit_gmem_pass_epilogue must restore RM6_DIRECT_RENDER (USES_GMEM=0)");
+        }
+    }
+
+    // 2. End-to-end HW-VSC batch test (SDS pipelines with EARLYPREAMBLE=1 + mid-pass WAIT_FENCE/SIGNAL_FENCE):
+    //    Verifies BOTH binning IB2 and tile-replay IB2 + IB1 epilogue!
+    {
+        const uint64_t as_gen = 9812u;
+        const uint32_t W = 1024u, H = 1024u;
+        NmA740Ubwc4Layout c_ubwc{};
+        assert(nm_a740_compute_ubwc4_layout(W, H, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &c_ubwc) == NM_EMIT_OK);
+        NmA740Tiled63Layout d_t63{};
+        assert(nm_a740_compute_tiled63_layout(W, H, NM_FMT_DEPTH32_FLOAT, 1u, 1u, &d_t63) == NM_EMIT_OK);
+
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(9810, NM_RES_TEXTURE_2D, 0x0000000180000000ULL, c_ubwc.total_bo_bytes, as_gen,
+                     NM_FMT_BGRA8_UNORM, W, H, c_ubwc.pixel_pitch, NM_LAYOUT_UBWC_4),
+            make_res(9811, NM_RES_TEXTURE_2D, 0x0000000184000000ULL, d_t63.total_bo_bytes, as_gen,
+                     NM_FMT_DEPTH32_FLOAT, W, H, d_t63.pixel_pitch, NM_LAYOUT_TILED_6_3),
+            make_res(9812, NM_RES_SHADER_BINARY, 0x0000000160000000ULL, 4096u, as_gen),
+            make_res(9813, NM_RES_SHADER_BINARY, 0x0000000160010000ULL, 4096u, as_gen),
+            make_res(9814, NM_RES_SHADER_BINARY, 0x0000000160020000ULL, 4096u, as_gen),
+            make_res(9815, NM_RES_SHADER_BINARY, 0x0000000160030000ULL, 4096u, as_gen),
+        };
+        std::vector<uint8_t> pay;
+        auto push_pod = [&](const auto &v) -> std::pair<uint32_t, uint32_t> {
+            while (pay.size() % 8u != 0u) pay.push_back(0u);
+            const uint32_t off = static_cast<uint32_t>(pay.size());
+            pay.resize(off + sizeof(v));
+            std::memcpy(pay.data() + off, &v, sizeof(v));
+            return {off, static_cast<uint32_t>(sizeof(v))};
+        };
+
+        NmRenderPassBeginPayload rp{};
+        rp.render_width = W;
+        rp.render_height = H;
+        rp.color_count = 1u;
+        rp.has_depth_stencil = 1u;
+        rp.sample_count = 1u;
+        rp.render_mode = NM_RENDER_MODE_GMEM;
+        rp.colors[0].va = ress[0].gpu_addr.va;
+        rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
+        rp.colors[0].width = W;
+        rp.colors[0].height = H;
+        rp.colors[0].stride_bytes = c_ubwc.pixel_pitch;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.depth_stencil.va = ress[1].gpu_addr.va;
+        rp.depth_stencil.size_bytes = ress[1].gpu_addr.size_bytes;
+        rp.depth_stencil.width = W;
+        rp.depth_stencil.height = H;
+        rp.depth_stencil.stride_bytes = d_t63.pixel_pitch;
+        rp.depth_stencil.array_pitch_bytes = d_t63.layer_size;
+        rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+        rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+        rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+        rp.depth_stencil.clear_value[0] = 0x3F800000u;
+        auto [rp_off, rp_sz] = push_pod(rp);
+
+        auto make_pso = [&](uint64_t vs_va, uint64_t fs_va) {
+            NmRenderPipelinePayload pso{};
+            pso.vs_va = vs_va;
+            pso.fs_va = fs_va;
+            pso.vs_instrlen = 2u;
+            pso.fs_instrlen = 4u;
+            pso.vs_constlen_vec4s = 8u;
+            pso.fs_constlen_vec4s = 12u;
+            pso.vs_full_regs = 4u;
+            pso.fs_full_regs = 8u;
+            pso.fs_flags = 1u; // EARLYPREAMBLE=1
+            pso.vpc_stride = 4u;
+            pso.pos_loc = 0u;
+            pso.psize_loc = 255u;
+            pso.vs_out_count = 1u;
+            pso.vfd_vertex_regid = 0xFCu;
+            pso.vfd_instance_regid = 0xFCu;
+            pso.ps_ij_persp_pixel_regid = 0xFCu;
+            pso.ps_output_regid = 0u;
+            pso.color_write_mask = 0xFu;
+            pso.sample_count = 1u;
+            pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+            return push_pod(pso);
+        };
+        auto [pso1_off, pso1_sz] = make_pso(ress[2].gpu_addr.va, ress[3].gpu_addr.va);
+        auto [pso2_off, pso2_sz] = make_pso(ress[4].gpu_addr.va, ress[5].gpu_addr.va);
+        const uint64_t sds1_va = 0x0000000170000000ULL;
+        const uint64_t sds2_va = 0x0000000170001000ULL;
+        const uint32_t sds_dw = 120u;
+
+        std::vector<NmCommandRecord> cmds;
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bp.pass_id = 1u;
+        bp.resource_start = 0u;
+        bp.resource_count = 2u;
+        bp.payload_offset = rp_off;
+        bp.payload_bytes = rp_sz;
+        bp.inline_args[0] = 1u;
+        bp.inline_args[1] = 1u;
+        cmds.push_back(bp);
+
+        auto add_bind = [&](uint32_t res_start, uint32_t off, uint32_t sz, uint64_t sds_va) {
+            NmCommandRecord b{};
+            b.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            b.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            b.pass_id = 1u;
+            b.resource_start = res_start;
+            b.resource_count = 2u;
+            b.payload_offset = off;
+            b.payload_bytes = sz;
+            b.inline_args[2] = sds_va;
+            b.inline_args[3] = sds_dw;
+            cmds.push_back(b);
+        };
+        auto add_draw = [&]() {
+            NmCommandRecord drw{};
+            drw.opcode = NM_CMD_DRAW_PRIMITIVES;
+            drw.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            drw.pass_id = 1u;
+            drw.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+            drw.inline_args[1] = (3ULL << 32u);
+            drw.inline_args[2] = 1ULL;
+            cmds.push_back(drw);
+        };
+        auto add_fence = [&](uint16_t op) {
+            NmCommandRecord f{};
+            f.opcode = op;
+            f.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            f.pass_id = 1u;
+            f.inline_args[0] = 0ULL;
+            cmds.push_back(f);
+        };
+
+        // Bind PSO1 (twice to verify dedup in binning_only!), 4 draws, mid-pass WAIT_FENCE + SIGNAL_FENCE,
+        // then switch to PSO2 and emit 4 more draws!
+        add_bind(2u, pso1_off, pso1_sz, sds1_va);
+        add_bind(2u, pso1_off, pso1_sz, sds1_va);
+        for (int k = 0; k < 4; ++k) add_draw();
+        add_fence(NM_CMD_WAIT_FENCE);
+        add_fence(NM_CMD_SIGNAL_FENCE);
+        add_bind(4u, pso2_off, pso2_sz, sds2_va);
+        for (int k = 0; k < 4; ++k) add_draw();
+
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ep.pass_id = 1u;
+        ep.inline_args[0] = 1u;
+        cmds.push_back(ep);
+
+        auto blob = build_batch(as_gen, cmds, ress, {}, {}, pay);
+
+        NmPm4EmitConfig cfg{};
+        cfg.max_dwords_per_ib = 65536u;
+        cfg.max_bo_refs_per_ib = 256u;
+        cfg.max_relocs_per_ib = 1024u;
+        cfg.max_segments = 128u;
+        cfg.chip_id = NM_ADRENO750_CHIP_ID; // HW-VSC enabled by default on A750
+        cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        cfg.vsc_bo_va = 0x00000001C0000000ULL;
+        cfg.vsc_bo_bytes = NM_A750_VSC_MIN_BO_BYTES;
+
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(blob.data(), blob.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+        assert(res.segment_count == 1u);
+        const auto &seg = res.segments[0];
+        const uint32_t ib1_n = seg.word_count;
+        const uint32_t *all_w = res.words + seg.word_offset;
+
+        // Locate binning IB2 call (between VSC_BINNING_START and VSC_BINNING_END) and tile body IB2 call
+        // via exact res.ib2_patches!
+        bool in_binning = false;
+        bool in_tile = false;
+        uint32_t bin_ib2_off = UINT32_MAX, bin_ib2_cnt = 0u;
+        uint32_t body_ib2_off = UINT32_MAX, body_ib2_cnt = 0u;
+        uint32_t ib1_vis_override_last = 0xFFFFFFFFu;
+        uint32_t ib1_marker_last = 0xFFFFFFFFu;
+        uint32_t tile_ps_cntl0_zero_cnt = 0u;
+        uint32_t tile_start_cnt = 0u;
+
+        auto find_ib2_patch = [&](uint32_t ib1_pkt_word_idx, uint32_t &out_off, uint32_t &out_cnt) -> bool {
+            // ib1_word_offset in NmPm4Ib2Patch points to payload[0] (IB_BASE_LO = header + 1).
+            for (uint32_t p = 0u; p < res.ib2_patch_count; ++p) {
+                if (res.ib2_patches[p].segment_index == 0u &&
+                    res.ib2_patches[p].ib1_word_offset == ib1_pkt_word_idx + 1u) {
+                    out_off = res.ib2_patches[p].ib2_word_offset;
+                    out_cnt = res.ib2_patches[p].ib2_word_count;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        for (uint32_t i = 0u; i < ib1_n;) {
+            const uint32_t h = all_w[i];
+            const uint32_t ty = h >> 28u;
+            const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+            assert(i + 1u + cnt <= ib1_n);
+            if (ty == 4u && cnt >= 1u) {
+                const uint32_t reg = (h >> 8u) & 0x3FFFFu;
+                if (in_tile && reg == reg_ps_cntl0 && all_w[i + 1u] == 0u) {
+                    tile_ps_cntl0_zero_cnt += 1u;
+                }
+            } else if (ty == 7u) {
+                const uint32_t op = (h >> 16u) & 0x7Fu;
+                if (op == CP_EVENT_WRITE7 && cnt >= 1u) {
+                    const uint32_t ev = all_w[i + 1u] & 0xFFu;
+                    if (ev == static_cast<uint32_t>(VSC_BINNING_START)) in_binning = true;
+                    if (ev == static_cast<uint32_t>(VSC_BINNING_END)) in_binning = false;
+                } else if (op == CP_SET_MARKER && cnt == 1u) {
+                    ib1_marker_last = all_w[i + 1u];
+                    const uint32_t m = ib1_marker_last & 0xFu;
+                    if (m == static_cast<uint32_t>(RM6_BIN_RENDER_START)) {
+                        in_tile = true;
+                        tile_start_cnt += 1u;
+                    } else if (m == static_cast<uint32_t>(RM6_BIN_END_OF_DRAWS)) {
+                        in_tile = false;
+                    }
+                } else if (op == CP_SET_VISIBILITY_OVERRIDE && cnt == 1u) {
+                    ib1_vis_override_last = all_w[i + 1u];
+                } else if (op == CP_INDIRECT_BUFFER && cnt == 3u) {
+                    uint32_t p_off = 0u, p_cnt = 0u;
+                    assert(find_ib2_patch(i, p_off, p_cnt));
+                    if (in_binning) {
+                        bin_ib2_off = p_off;
+                        bin_ib2_cnt = p_cnt;
+                    } else if (in_tile && body_ib2_off == UINT32_MAX) {
+                        body_ib2_off = p_off;
+                        body_ib2_cnt = p_cnt;
+                    }
+                }
+            }
+            i += 1u + cnt;
+        }
+        assert(bin_ib2_off != UINT32_MAX && bin_ib2_cnt > 0u && bin_ib2_off + bin_ib2_cnt <= res.ib2_word_count);
+        assert(body_ib2_off != UINT32_MAX && body_ib2_cnt > 0u && body_ib2_off + body_ib2_cnt <= res.ib2_word_count);
+        assert(tile_start_cnt >= 2u && tile_ps_cntl0_zero_cnt == 0u);
+        assert(ib1_vis_override_last == 1u && "IB1 after GMEM epilogue must leave VISIBILITY_OVERRIDE=1");
+        assert(ib1_marker_last == A6XX_CP_SET_MARKER_0_MODE(RM6_DIRECT_RENDER) &&
+               "IB1 after GMEM epilogue must leave RM6_DIRECT_RENDER");
+
+        // Verify binning IB2: ZERO SDS binds, ZERO SP_PS_CNTL_0/SP_PS_BASE, FS disabled,
+        // ZERO CACHE_INVALIDATE7 (mid-pass WAIT_FENCE/SIGNAL_FENCE skipped!), 2 VS binds (deduped!), 8 draws!
+        const uint32_t *bin_w = res.ib2_words + bin_ib2_off;
+        uint32_t bin_sds_en = 0u, bin_cache_inv = 0u, bin_draws = 0u, bin_vs_base_cnt = 0u;
+        for (uint32_t i = 0u; i < bin_ib2_cnt;) {
+            const uint32_t h = bin_w[i];
+            const uint32_t ty = h >> 28u;
+            const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+            assert(i + 1u + cnt <= bin_ib2_cnt);
+            if (ty == 7u) {
+                const uint32_t op = (h >> 16u) & 0x7Fu;
+                if (op == CP_SET_DRAW_STATE && cnt == 3u &&
+                    (bin_w[i + 1u] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) == 0u) {
+                    bin_sds_en += 1u;
+                } else if (op == CP_EVENT_WRITE7 && cnt >= 1u &&
+                           (bin_w[i + 1u] & 0xFFu) == static_cast<uint32_t>(CACHE_INVALIDATE7)) {
+                    bin_cache_inv += 1u;
+                } else if (op == CP_DRAW_INDX_OFFSET) {
+                    bin_draws += 1u;
+                }
+            }
+            i += 1u + cnt;
+        }
+        visit_reg_writes(bin_w, bin_ib2_cnt, [&](uint32_t reg, uint32_t val, size_t) {
+            assert(reg != reg_ps_cntl0 && "BINNING_PASS IB2 must NEVER write SP_PS_CNTL_0");
+            assert(reg != reg_ps_base && reg != reg_ps_base + 1u && "BINNING_PASS IB2 must NEVER write SP_PS_BASE");
+            if (reg == reg_ps_cfg) assert((val & bit_ps_cfg_en) == 0u);
+            if (reg == reg_ps_ccfg) assert((val & bit_ps_ccfg_en) == 0u);
+            if (reg == reg_sp_upd) assert((val & bit_upd_fs) == 0u);
+            if (reg == reg_vs_base) bin_vs_base_cnt += 1u;
+        });
+        assert(bin_sds_en == 0u && "BINNING_PASS IB2 must NEVER bind combined VS+FS SDS");
+        assert(bin_cache_inv == 0u && "Mid-pass WAIT_FENCE/SIGNAL_FENCE must NOT emit CACHE_INVALIDATE7 in BINNING_PASS");
+        assert(bin_vs_base_cnt == 2u && "BINNING_PASS IB2 should deduplicate duplicate pipeline bind (2 distinct VS)");
+        assert(bin_draws == 8u);
+
+        // Verify tile-replay body IB2:
+        // - 2 distinct PSOs bound via CP_SET_DRAW_STATE with ZERO inline SP_PS_CNTL_0 clobbers!
+        // - Mid-pass WAIT_FENCE/SIGNAL_FENCE still emits CACHE_INVALIDATE7 inside body IB2!
+        const uint32_t *body_w = res.ib2_words + body_ib2_off;
+        uint32_t body_sds_en = 0u, body_cache_inv = 0u;
+        for (uint32_t i = 0u; i < body_ib2_cnt;) {
+            const uint32_t h = body_w[i];
+            const uint32_t ty = h >> 28u;
+            const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+            assert(i + 1u + cnt <= body_ib2_cnt);
+            if (ty == 4u && cnt == 1u) {
+                assert(((h >> 8u) & 0x3FFFFu) != reg_ps_cntl0 &&
+                       "VSC tile replay must not clobber live SP_PS_CNTL_0 inline before deferred SDS");
+            } else if (ty == 7u) {
+                const uint32_t op = (h >> 16u) & 0x7Fu;
+                if (op == CP_SET_DRAW_STATE && cnt == 3u &&
+                    (body_w[i + 1u] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) == 0u) {
+                    body_sds_en += 1u;
+                } else if (op == CP_EVENT_WRITE7 && cnt >= 1u &&
+                           (body_w[i + 1u] & 0xFFu) == static_cast<uint32_t>(CACHE_INVALIDATE7)) {
+                    body_cache_inv += 1u;
+                }
+            }
+            i += 1u + cnt;
+        }
+        assert(body_sds_en == 2u);
+        assert(body_cache_inv >= 1u);
+
+        nm_pm4_a740_result_free(&res);
+    }
+
+    std::printf("PASS: test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence\n");
+}
+
 int main(int argc, char **argv) {
+    test_standalone_scanout();
+    if (argc == 2 && !std::strcmp(argv[1], "--scanout-only")) return 0;
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
     const char *split_rd = (argc >= 3) ? argv[2] : nullptr;
     const char *rd_3d = (argc >= 4) ? argv[3] : nullptr;
@@ -13734,6 +16093,8 @@ int main(int argc, char **argv) {
     test_r6_a740_high_tile_demote_and_pass_emit_stats();
     test_r11c_gl_yflip_empty_viewport_and_scissor();
     test_occlusion_queries();
+    test_pr71_fastsync_a740_vsc_gate_and_etc2_astc();
+    test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence();
     {
         // R15-2: Verify NM_CMD_DISPATCH_COMPUTE_INDIRECT accepts 64B-aligned bindless VA
         // (not 4 KiB-aligned) and rejects 32B-aligned bindless VA.
@@ -13932,6 +16293,2591 @@ int main(int argc, char **argv) {
             assert((cl_val & bit_zero_gb_scale_z) == 0u);
         }
         std::printf("PASS: GLES LineLoop/TriangleFan + OpenGL [-1,1] Z-clip + vp_xform_disable PM4\n");
+    }
+    {
+        // Track A Phase 2: Empty-pass elision, 0-draw LINEAR multi-tile SYSMEM demote,
+        // and P0-1 BLIT (kind=4) / CS_IND (kind=5) profiler buckets.
+        auto make_empty_1024_rp = [](uint32_t load_act, uint32_t store_act) {
+            NmRenderPassBeginPayload rp{};
+            rp.render_width = 1024;
+            rp.render_height = 1024;
+            rp.sample_count = 1;
+            rp.render_mode = NM_RENDER_MODE_GMEM;
+            rp.color_count = 3;
+            for (uint32_t k = 0; k < 3u; ++k) {
+                rp.colors[k].va = 0x30000000ULL + static_cast<uint64_t>(k) * 0x400000ULL;
+                rp.colors[k].size_bytes = 0x400000ULL;
+                rp.colors[k].width = 1024;
+                rp.colors[k].height = 1024;
+                rp.colors[k].stride_bytes = 1024u * 4u;
+                rp.colors[k].pixel_format = NM_FMT_RGBA8_UNORM;
+                rp.colors[k].layout = NM_LAYOUT_LINEAR;
+                rp.colors[k].load_action = load_act;
+                rp.colors[k].store_action = store_act;
+            }
+            rp.has_depth_stencil = 1;
+            rp.depth_stencil.va = 0x31000000ULL;
+            rp.depth_stencil.size_bytes = 0x200000ULL;
+            rp.depth_stencil.width = 1024;
+            rp.depth_stencil.height = 1024;
+            rp.depth_stencil.stride_bytes = 1024u * 2u;
+            rp.depth_stencil.pixel_format = NM_FMT_DEPTH16_UNORM;
+            rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+            rp.depth_stencil.load_action = load_act;
+            rp.depth_stencil.store_action = store_act;
+            return rp;
+        };
+        auto has_pkt7 = [](const std::vector<uint32_t> &words, uint8_t op) -> bool {
+            size_t i = 0;
+            while (i < words.size()) {
+                uint32_t h = words[i];
+                uint32_t type = h >> 28;
+                if (type == 7u) {
+                    uint8_t cur_op = static_cast<uint8_t>((h >> 16) & 0x7Fu);
+                    uint32_t cnt = h & 0x7FFFu;
+                    if (cur_op == op) return true;
+                    i += 1u + cnt;
+                } else if (type == 4u) {
+                    uint32_t cnt = h & 0x7Fu;
+                    i += 1u + cnt;
+                } else {
+                    ++i;
+                }
+            }
+            return false;
+        };
+        // 1. Pure 0-draw LOAD+STORE pass -> completely elided (zero CP_BLIT / CP_SET_MARKER).
+        {
+            NmRenderPassBeginPayload rp = make_empty_1024_rp(NM_LOAD_ACTION_LOAD, NM_STORE_ACTION_STORE);
+            std::vector<uint8_t> payload(sizeof(rp));
+            std::memcpy(payload.data(), &rp, sizeof(rp));
+            std::vector<NmCommandRecord> cmds(2);
+            cmds[0].opcode = NM_CMD_BEGIN_PASS;
+            cmds[0].inline_args[0] = 1;
+            cmds[0].payload_offset = 0;
+            cmds[0].payload_bytes = static_cast<uint32_t>(sizeof(rp));
+            cmds[1].opcode = NM_CMD_END_PASS;
+            cmds[1].inline_args[0] = 1;
+            auto bytes = build_batch(1, cmds, {}, {}, {}, payload);
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::SegmentedBatch out;
+            assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), 1, lim, out) == NM_EMIT_OK);
+            assert(!has_pkt7(out.words, static_cast<uint8_t>(CP_BLIT)));
+            assert(!has_pkt7(out.words, static_cast<uint8_t>(CP_SET_MARKER)));
+        }
+        // 2. 0-draw LOAD+STORE pass WITH inner NM_CMD_BARRIER -> NOT elided.
+        {
+            NmRenderPassBeginPayload rp = make_empty_1024_rp(NM_LOAD_ACTION_LOAD, NM_STORE_ACTION_STORE);
+            std::vector<uint8_t> payload(sizeof(rp));
+            std::memcpy(payload.data(), &rp, sizeof(rp));
+            std::vector<NmCommandRecord> cmds(3);
+            cmds[0].opcode = NM_CMD_BEGIN_PASS;
+            cmds[0].inline_args[0] = 1;
+            cmds[0].payload_offset = 0;
+            cmds[0].payload_bytes = static_cast<uint32_t>(sizeof(rp));
+            cmds[1].opcode = NM_CMD_BARRIER;
+            cmds[1].flags = NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+            cmds[2].opcode = NM_CMD_END_PASS;
+            cmds[2].inline_args[0] = 1;
+            auto bytes = build_batch(1, cmds, {}, {}, {}, payload);
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::SegmentedBatch out;
+            assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), 1, lim, out) == NM_EMIT_OK);
+            assert(has_pkt7(out.words, static_cast<uint8_t>(CP_SET_MARKER)));
+        }
+        // 3. 0-draw CLEAR+STORE multi-tile LINEAR pass on A740 -> NOT elided, demoted to SYSMEM A2D clear.
+        {
+            NmRenderPassBeginPayload rp = make_empty_1024_rp(NM_LOAD_ACTION_CLEAR, NM_STORE_ACTION_STORE);
+            std::vector<uint8_t> payload(sizeof(rp));
+            std::memcpy(payload.data(), &rp, sizeof(rp));
+            std::vector<NmCommandRecord> cmds(2);
+            cmds[0].opcode = NM_CMD_BEGIN_PASS;
+            cmds[0].inline_args[0] = 1;
+            cmds[0].payload_offset = 0;
+            cmds[0].payload_bytes = static_cast<uint32_t>(sizeof(rp));
+            cmds[1].opcode = NM_CMD_END_PASS;
+            cmds[1].inline_args[0] = 1;
+            auto bytes = build_batch(1, cmds, {}, {}, {}, payload);
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::SegmentedBatch out;
+            nm_pm4_a740_profile_arm(0x40000000ULL, 64u);
+            assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), 1, lim, out) == NM_EMIT_OK);
+            NmPm4PassProfileEntry entries[8]{};
+            uint32_t ts_total = 0, bs = 0, be = 0;
+            uint32_t n = nm_pm4_a740_profile_take(entries, 8u, &ts_total, &bs, &be);
+            assert(n == 1u);
+            assert(entries[0].kind == 2u); // SYSMEM (not GMEM!)
+            assert(has_pkt7(out.words, static_cast<uint8_t>(CP_BLIT)));
+        }
+        // 4. P0-1 BLIT (kind=4) and CS_IND (kind=5) profiler buckets.
+        {
+            std::vector<NmResourceDescriptor> ress(4);
+            ress[0] = make_res(1, NM_RES_SHADER_BINARY, 0x20000000ULL, 4096, 1);
+            ress[1] = make_res(2, NM_RES_BUFFER, 0x20010000ULL, 4096, 1);
+            ress[2] = make_res(3, NM_RES_BUFFER, 0x20020000ULL, 4096, 1);
+            ress[3] = make_res(4, NM_RES_BUFFER, 0x20030000ULL, 4096, 1);
+            std::vector<NmCommandRecord> cmds;
+            NmCommandRecord cp{};
+            cp.opcode = NM_CMD_BLIT_COPY_BUFFER;
+            cp.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            cp.resource_start = 1;
+            cp.resource_count = 2;
+            cp.inline_args[0] = ress[1].gpu_addr.va + 4ULL;  // mod-64 mismatch vs dst
+            cp.inline_args[1] = ress[2].gpu_addr.va;
+            cp.inline_args[2] = 256ULL;
+            cmds.push_back(cp);
+            NmCommandRecord pipe{};
+            pipe.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+            pipe.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            pipe.resource_start = 0;
+            pipe.resource_count = 1;
+            pipe.inline_args[0] = ress[0].gpu_addr.va;
+            pipe.inline_args[1] = 4;
+            pipe.inline_args[2] = 4;
+            pipe.inline_args[3] = 2;
+            pipe.inline_args[4] = 1;
+            cmds.push_back(pipe);
+            NmCommandRecord ind{};
+            ind.opcode = NM_CMD_DISPATCH_COMPUTE_INDIRECT;
+            ind.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ind.resource_start = 1;
+            ind.resource_count = 3;
+            ind.inline_args[0] = ress[1].gpu_addr.va + 4ULL; // unaligned -> scratch_copy
+            ind.inline_args[1] = 8ULL | (4ULL << 32u);
+            ind.inline_args[2] = 2ULL | (4ULL << 32u); // valid num_wg_constid
+            ind.inline_args[3] = 0ULL;
+            ind.inline_args[4] = ress[3].gpu_addr.va;
+            cmds.push_back(ind);
+            auto bytes = build_batch(1, cmds, ress, {}, {}, {});
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::SegmentedBatch out;
+            nm_pm4_a740_profile_arm(0x40000000ULL, 64u);
+            assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), 1, lim, out) == NM_EMIT_OK);
+            NmPm4PassProfileEntry entries[8]{};
+            uint32_t ts_total = 0, bs = 0, be = 0;
+            uint32_t n = nm_pm4_a740_profile_take(entries, 8u, &ts_total, &bs, &be);
+            assert(n == 2u);
+            assert(entries[0].kind == 4u && entries[0].c0_fmt == NM_CMD_BLIT_COPY_BUFFER &&
+                   entries[0].width == 256u && entries[0].flags == 1u);
+            assert(entries[1].kind == 5u && entries[1].width == 8u &&
+                   entries[1].height == 4u && entries[1].draws == 2u && entries[1].flags == 1u);
+        }
+        std::printf("PASS: Track A empty-pass elision, 0-draw LINEAR SYSMEM demote, and BLIT/CS_IND P0-1 profiling\n");
+    }
+    {
+        // Track A Phase 2B: Cross-opcode CP_MEMCPY coalescing (CopyBuf CP + B2T CP + trailing BARRIER)
+        // must emit a single CACHE_INVALIDATE7 for the entire burst (no per-call or double L2 wipe),
+        // and NM_DIRTY_CP_MEM_WRITE must still block Compute Fast Path A from skipping UCHE invalidate.
+        auto count_uche_inv = [](const std::vector<uint32_t> &words) -> uint32_t {
+            uint32_t cnt = 0;
+            size_t i = 0;
+            while (i < words.size()) {
+                uint32_t h = words[i];
+                uint32_t type = h >> 28;
+                if (type == 7u) {
+                    uint8_t op = static_cast<uint8_t>((h >> 16) & 0x7Fu);
+                    uint32_t n = h & 0x7FFFu;
+                    if (op == static_cast<uint8_t>(CP_EVENT_WRITE7) && n >= 1u &&
+                        (words[i + 1u] & 0x3Fu) == static_cast<uint32_t>(CACHE_INVALIDATE7)) {
+                        ++cnt;
+                    }
+                    i += 1u + n;
+                } else if (type == 4u) {
+                    i += 1u + (h & 0x7Fu);
+                } else {
+                    ++i;
+                }
+            }
+            return cnt;
+        };
+        auto count_pkt7 = [](const std::vector<uint32_t> &words, uint8_t target_op) -> uint32_t {
+            uint32_t cnt = 0;
+            size_t i = 0;
+            while (i < words.size()) {
+                uint32_t h = words[i];
+                uint32_t type = h >> 28;
+                if (type == 7u) {
+                    uint8_t op = static_cast<uint8_t>((h >> 16) & 0x7Fu);
+                    uint32_t n = h & 0x7FFFu;
+                    if (op == target_op) ++cnt;
+                    i += 1u + n;
+                } else if (type == 4u) {
+                    i += 1u + (h & 0x7Fu);
+                } else {
+                    ++i;
+                }
+            }
+            return cnt;
+        };
+        const bool coalesce_disabled = []() {
+            const char *v = std::getenv("NATIVE_METAL_DISABLE_BLIT_COALESCE");
+            return v && v[0] && v[0] != '0';
+        }();
+        // 1. Mixed burst: CopyBuf(CP) + B2T(CP) + B2T(CP) + CopyBuf(CP) + BARRIER(BLIT->FRAG, inv).
+        {
+            std::vector<NmResourceDescriptor> ress(3);
+            ress[0] = make_res(1, NM_RES_BUFFER, 0x20010000ULL, 65536, 1);
+            ress[1] = make_res(2, NM_RES_BUFFER, 0x20020000ULL, 65536, 1);
+            ress[2] = make_res(3, NM_RES_TEXTURE_2D, 0x20030000ULL, 65536, 1);
+            NmBufferTextureCopyPayload b2t{};
+            b2t.buf_va = ress[0].gpu_addr.va + 4ULL; // unaligned -> CP_MEMCPY
+            b2t.tex_va = ress[2].gpu_addr.va;
+            b2t.tex_size_bytes = 65536;
+            b2t.buf_bytes_per_row = 128;
+            b2t.tex_bytes_per_row = 128;
+            b2t.tex_width = 32;
+            b2t.tex_height = 8;
+            b2t.copy_width = 32;
+            b2t.copy_height = 8;
+            b2t.pixel_format = NM_FMT_RGBA8_UNORM;
+            b2t.tex_layout = NM_LAYOUT_LINEAR;
+            std::vector<uint8_t> payload(sizeof(b2t));
+            std::memcpy(payload.data(), &b2t, sizeof(b2t));
+
+            auto mk_cb = [&]() {
+                NmCommandRecord c{};
+                c.opcode = NM_CMD_BLIT_COPY_BUFFER;
+                c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+                c.resource_start = 0; c.resource_count = 2;
+                c.inline_args[0] = ress[0].gpu_addr.va + 4ULL;
+                c.inline_args[1] = ress[1].gpu_addr.va;
+                c.inline_args[2] = 256ULL;
+                return c;
+            };
+            auto mk_b2t = [&]() {
+                NmCommandRecord c{};
+                c.opcode = NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE;
+                c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+                c.resource_start = 0; c.resource_count = 3;
+                c.payload_offset = 0;
+                c.payload_bytes = static_cast<uint32_t>(sizeof(b2t));
+                return c;
+            };
+            NmCommandRecord init_bar{};
+            init_bar.opcode = NM_CMD_BARRIER;
+            init_bar.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
+                             NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+            NmCommandRecord bar{};
+            bar.opcode = NM_CMD_BARRIER;
+            bar.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
+                        NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+            bar.inline_args[0] = NM_STAGE_BLIT;
+            bar.inline_args[1] = NM_STAGE_FRAGMENT;
+
+            std::vector<NmCommandRecord> cmds = {init_bar, mk_cb(), mk_b2t(), mk_b2t(), mk_cb(), bar};
+            auto bytes = build_batch(1, cmds, ress, {}, {}, payload);
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            lim.emit_ib1_preamble = false;
+            nm::pm4::SegmentedBatch out;
+            assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), 1, lim, out) == NM_EMIT_OK);
+            assert(count_pkt7(out.words, static_cast<uint8_t>(CP_MEMCPY)) == 4u);
+            if (!coalesce_disabled) {
+                const bool fast_sync_on = []() {
+                    const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+                    return !(e && e[0] != '\0' && e[0] != '0');
+                }();
+                // 1 CACHE_INVALIDATE7 from init_bar + 1 from coalesced CP_MEMCPY burst post_sync
+                // (with FastSync ON, trailing BLIT->FRAG barrier coalesces to 0 dwords; with FastSync OFF, +1).
+                const uint32_t inv_cnt = count_uche_inv(out.words);
+                assert(inv_cnt == (fast_sync_on ? 2u : 3u));
+            }
+        }
+        // 2. CP_MEM_WRITE (FillBuf <512B) + Compute Fast-Path-A barrier MUST still invalidate UCHE.
+        {
+            std::vector<NmResourceDescriptor> ress(1);
+            ress[0] = make_res(1, NM_RES_BUFFER, 0x20040000ULL, 4096, 1);
+            NmCommandRecord fill{};
+            fill.opcode = NM_CMD_BLIT_FILL_BUFFER;
+            fill.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            fill.resource_start = 0; fill.resource_count = 1;
+            fill.inline_args[0] = ress[0].gpu_addr.va;
+            fill.inline_args[1] = 64ULL;
+            fill.inline_args[2] = 0x12345678ULL;
+            NmCommandRecord bar{};
+            bar.opcode = NM_CMD_BARRIER;
+            bar.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
+                        NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+            bar.inline_args[0] = NM_STAGE_COMPUTE;
+            bar.inline_args[1] = NM_STAGE_COMPUTE;
+            bar.inline_args[2] = 4ULL; // buffer hint
+            auto bytes = build_batch(1, {fill, bar}, ress, {}, {}, {});
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            lim.emit_ib1_preamble = false;
+            nm::pm4::SegmentedBatch out;
+            assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), 1, lim, out) == NM_EMIT_OK);
+            assert(count_uche_inv(out.words) == 1u);
+        }
+        std::printf("PASS: Track A cross-BLIT CP_MEMCPY coalescing and CP_MEM_WRITE UCHE safety\n");
+    }
+    // Track B (cd88bp): A740 1..4-tile 3D/HDR/MRT/0-draw SYSMEM routing (`a740_3d_sysmem_1x`),
+    // desktop 2D single-RT BGRA8 GMEM preservation, opt-out override, and read-only depth
+    // LOAD+DONT_CARE cross-pass LRZ slot persistence.
+    {
+        using namespace nm::pm4;
+        const uint64_t as_gen = 990u;
+        const uint32_t W = 512u, H = 384u;
+        NmA740Ubwc4Layout c_ubwc{};
+        assert(nm_a740_compute_ubwc4_layout(W, H, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &c_ubwc) == NM_EMIT_OK);
+        NmA740Ubwc4Layout hdr_ubwc{};
+        assert(nm_a740_compute_ubwc4_layout(W, H, NM_FMT_RG11B10_FLOAT, 1u, 1u, 1u, &hdr_ubwc) == NM_EMIT_OK);
+        NmA740Tiled63Layout d_t63{};
+        assert(nm_a740_compute_tiled63_layout(W, H, NM_FMT_DEPTH32_FLOAT_STENCIL8, 1u, 1u, &d_t63) == NM_EMIT_OK);
+
+        auto make_tracker = []() {
+            NmPm4LrzTracker lrz{};
+            lrz.slot_bytes = 512u * 1024u;
+            for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
+                lrz.slots[si].lrz_buf_va =
+                    0x00000001D0000000ULL + static_cast<uint64_t>(si) * 512ULL * 1024ULL;
+            }
+            return lrz;
+        };
+
+        auto emit_rp = [&](const NmRenderPassBeginPayload &rp, uint32_t draw_cnt, bool bind_pso,
+                           bool emit_vp, bool z_test, bool z_write, NmPm4LrzTracker *lrz,
+                           int ov, NmPm4PassEmitStats &out_st) -> std::vector<uint32_t> {
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(1, NM_RES_SHADER_BINARY, 0x00000001D1000000ULL, 4096u, as_gen),
+                make_res(2, NM_RES_SHADER_BINARY, 0x00000001D1010000ULL, 4096u, as_gen),
+                make_res(3, NM_RES_TEXTURE_2D, 0x00000001D2000000ULL, c_ubwc.total_bo_bytes, as_gen,
+                         NM_FMT_BGRA8_UNORM, W, H, c_ubwc.pixel_pitch, NM_LAYOUT_UBWC_4),
+                make_res(4, NM_RES_TEXTURE_2D, 0x00000001D3000000ULL, d_t63.total_bo_bytes, as_gen,
+                         NM_FMT_DEPTH32_FLOAT_STENCIL8, W, H, d_t63.pixel_pitch, NM_LAYOUT_TILED_6_3),
+            };
+            std::vector<uint8_t> pay;
+            auto push_pod = [&](const auto &v) -> std::pair<uint32_t, uint32_t> {
+                while ((pay.size() & 7u) != 0u) pay.push_back(0u);
+                const uint32_t off = static_cast<uint32_t>(pay.size());
+                pay.resize(off + sizeof(v));
+                std::memcpy(pay.data() + off, &v, sizeof(v));
+                return {off, static_cast<uint32_t>(sizeof(v))};
+            };
+            auto [rp_off, rp_sz] = push_pod(rp);
+            NmRenderPipelinePayload pso{};
+            pso.vs_va = ress[0].gpu_addr.va;
+            pso.fs_va = ress[1].gpu_addr.va;
+            pso.vs_instrlen = 1u;
+            pso.fs_instrlen = 1u;
+            pso.vs_constlen_vec4s = 4u;
+            pso.fs_constlen_vec4s = 4u;
+            pso.vs_full_regs = 4u;
+            pso.fs_full_regs = 4u;
+            pso.vpc_stride = 4u;
+            pso.pos_loc = 0u;
+            pso.psize_loc = 255u;
+            pso.vs_out_count = 1u;
+            pso.vfd_vertex_regid = 0xFCu;
+            pso.vfd_instance_regid = 0xFCu;
+            pso.ps_ij_persp_pixel_regid = 0xFCu;
+            pso.ps_output_regid = 0u;
+            pso.color_write_mask = (rp.color_count > 0u) ? 0xFu : 0u;
+            pso.sample_count = 1u;
+            pso.mrt0_format = (rp.color_count > 0u) ? rp.colors[0].pixel_format : static_cast<uint16_t>(NM_FMT_NONE);
+            auto [pso_off, pso_sz] = push_pod(pso);
+            NmViewportScissorPayload vp{};
+            vp.width = static_cast<float>(W);
+            vp.height = static_cast<float>(H);
+            vp.zfar = 1.0f;
+            vp.scissor_w = W;
+            vp.scissor_h = H;
+            vp.viewport_count = 1u;
+            auto [vp_off, vp_sz] = push_pod(vp);
+            NmDepthStencilPayload ds{};
+            ds.depth_test_enable = z_test ? 1u : 0u;
+            ds.depth_write_enable = z_write ? 1u : 0u;
+            ds.depth_compare_func = NM_COMPARE_LESS;
+            ds.stencil_read_write_mask = 0xFFFFFFFFu;
+            auto [ds_off, ds_sz] = push_pod(ds);
+
+            std::vector<NmCommandRecord> cmds;
+            NmCommandRecord bp{};
+            bp.opcode = NM_CMD_BEGIN_PASS;
+            bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bp.pass_id = 1u;
+            bp.resource_start = 2u;
+            bp.resource_count = 2u;
+            bp.payload_offset = rp_off;
+            bp.payload_bytes = rp_sz;
+            bp.inline_args[0] = 1u;
+            bp.inline_args[1] = 1u;
+            cmds.push_back(bp);
+            if (bind_pso) {
+                NmCommandRecord b{};
+                b.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+                b.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                b.pass_id = 1u;
+                b.resource_start = 0u;
+                b.resource_count = 2u;
+                b.payload_offset = pso_off;
+                b.payload_bytes = pso_sz;
+                cmds.push_back(b);
+            }
+            if (emit_vp) {
+                NmCommandRecord v{};
+                v.opcode = NM_CMD_SET_VIEWPORT_SCISSOR;
+                v.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                v.pass_id = 1u;
+                v.payload_offset = vp_off;
+                v.payload_bytes = vp_sz;
+                cmds.push_back(v);
+            }
+            if (z_test || z_write) {
+                NmCommandRecord dsc{};
+                dsc.opcode = NM_CMD_SET_DEPTH_STENCIL_STATE;
+                dsc.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                dsc.pass_id = 1u;
+                dsc.payload_offset = ds_off;
+                dsc.payload_bytes = ds_sz;
+                cmds.push_back(dsc);
+            }
+            for (uint32_t d = 0u; d < draw_cnt; ++d) {
+                NmCommandRecord dr{};
+                dr.opcode = NM_CMD_DRAW_PRIMITIVES;
+                dr.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                dr.pass_id = 1u;
+                dr.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+                dr.inline_args[1] = (3ULL << 32u);
+                dr.inline_args[2] = 1ULL;
+                cmds.push_back(dr);
+            }
+            NmCommandRecord ep{};
+            ep.opcode = NM_CMD_END_PASS;
+            ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ep.pass_id = 1u;
+            ep.inline_args[0] = 1u;
+            cmds.push_back(ep);
+
+            auto blob = build_batch(as_gen, cmds, ress, {}, {}, pay);
+            NmPm4EmitConfig cfg{};
+            cfg.max_dwords_per_ib = 65536u;
+            cfg.max_bo_refs_per_ib = 256u;
+            cfg.max_relocs_per_ib = 1024u;
+            cfg.max_segments = 128u;
+            cfg.chip_id = NM_ADRENO740_CHIP_ID;
+            cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+            cfg.lrz_scratch_va = 0x00000001D0000000ULL;
+            cfg.lrz_scratch_bytes = NM_PM4_LRZ_MAX_SLOTS * 512u * 1024u;
+            cfg.lrz_tracker = lrz;
+            nm_pm4_a740_set_a740_3d_sysmem_1x_override(ov);
+            nm_pm4_a740_reset_pass_emit_stats();
+            NmPm4SegmentedResult res{};
+            assert(nm_pm4_a740_emit_batch(blob.data(), blob.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+            nm_pm4_a740_get_pass_emit_stats(&out_st);
+            std::vector<uint32_t> words(res.words, res.words + res.word_count);
+            nm_pm4_a740_result_free(&res);
+            nm_pm4_a740_set_a740_3d_sysmem_1x_override(-1);
+            return words;
+        };
+
+        auto has_lrz_enable = [](const std::vector<uint32_t> &words) -> bool {
+            const auto writes = extract_reg_writes(words.data(), static_cast<uint32_t>(words.size()));
+            for (const auto &[reg, val] : writes) {
+                if (reg == REG_A6XX_RB_LRZ_CNTL && (val & 1u) != 0u) return true;
+            }
+            return false;
+        };
+
+        const bool env_disabled = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_A740_3D_SYSMEM_1X");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool prefer_sysmem1x_env_off = []() {
+            const char *e = std::getenv("NATIVE_METAL_PREFER_SYSMEM_1X");
+            return e && e[0] == '0' && e[1] == '\0';
+        }();
+
+        // 1. 1-tile 512x384 depth pre-pass (CLEAR+STORE, with viewport/scissor) -> SYSMEM + SYS+LRZ!
+        auto lrz = make_tracker();
+        NmRenderPassBeginPayload rp_zpre{};
+        rp_zpre.render_mode = NM_RENDER_MODE_GMEM;
+        rp_zpre.render_width = W;
+        rp_zpre.render_height = H;
+        rp_zpre.sample_count = 1u;
+        rp_zpre.color_count = 0u;
+        rp_zpre.has_depth_stencil = 1u;
+        rp_zpre.depth_stencil.va = 0x00000001D3000000ULL;
+        rp_zpre.depth_stencil.size_bytes = d_t63.total_bo_bytes;
+        rp_zpre.depth_stencil.width = W;
+        rp_zpre.depth_stencil.height = H;
+        rp_zpre.depth_stencil.stride_bytes = d_t63.pixel_pitch;
+        rp_zpre.depth_stencil.array_pitch_bytes = d_t63.layer_size;
+        rp_zpre.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT_STENCIL8;
+        rp_zpre.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+        rp_zpre.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        rp_zpre.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+        rp_zpre.depth_stencil.clear_value[0] = 0x3F800000u;
+
+        // Verify env-var default matches NATIVE_METAL_PREFER_SYSMEM_1X (default on for runtime LRZ)
+        // and NATIVE_METAL_DISABLE_A740_3D_SYSMEM_1X when PREFER_SYSMEM_1X=0!
+        {
+            auto lrz_env = make_tracker();
+            NmPm4PassEmitStats st_env{};
+            (void)emit_rp(rp_zpre, 2u, true, true, true, true, &lrz_env, -1, st_env);
+            if (prefer_sysmem1x_env_off && env_disabled) {
+                assert(st_env.gmem_emitted == 1u && st_env.sysmem_emitted == 0u);
+            } else {
+                assert(st_env.sysmem_emitted == 1u && st_env.gmem_emitted == 0u);
+                assert(lrz_env.slots[0].valid == 1u);
+            }
+        }
+
+        // Verify explicit opt-out of both PREFER_SYSMEM_1X and a740_3d_sysmem_1x restores 1-tile GMEM!
+        {
+            auto lrz_off = make_tracker();
+            NmPm4PassEmitStats st_off{};
+            nm_pm4_a740_set_a740_prefer_sysmem_1x_override(0);
+            (void)emit_rp(rp_zpre, 2u, true, true, true, true, &lrz_off, 0, st_off);
+            nm_pm4_a740_set_a740_prefer_sysmem_1x_override(-1);
+            assert(st_off.gmem_emitted == 1u && st_off.sysmem_emitted == 0u);
+        }
+
+        // Now exercise full cross-pass SYS+LRZ chain with override=1:
+        // Pass 1: depth pre-pass (CLEAR+STORE, z_write=1) -> populates slot 0.
+        NmPm4PassEmitStats st{};
+        auto w1 = emit_rp(rp_zpre, 2u, true, true, true, true, &lrz, 1, st);
+        assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u);
+        assert(has_lrz_enable(w1));
+        assert(lrz.slots[0].valid == 1u && lrz.slots[0].prev_dir == 1u);
+
+        // Pass 2: 512x384 HDR lighting (RG11B10F UBWC + depth LOAD+DONT_CARE, z_write=0) ->
+        // routes to SYSMEM, hits cross-pass SYS+LRZ, and PRESERVES slot 0 (read-only depth)!
+        NmRenderPassBeginPayload rp_ro = rp_zpre;
+        rp_ro.color_count = 1u;
+        rp_ro.colors[0].va = 0x00000001D2000000ULL;
+        rp_ro.colors[0].size_bytes = hdr_ubwc.total_bo_bytes;
+        rp_ro.colors[0].width = W;
+        rp_ro.colors[0].height = H;
+        rp_ro.colors[0].stride_bytes = hdr_ubwc.pixel_pitch;
+        rp_ro.colors[0].pixel_format = NM_FMT_RG11B10_FLOAT;
+        rp_ro.colors[0].layout = NM_LAYOUT_UBWC_4;
+        rp_ro.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+        rp_ro.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp_ro.depth_stencil.load_action = NM_LOAD_ACTION_LOAD;
+        rp_ro.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+        auto w2 = emit_rp(rp_ro, 4u, true, true, true, false, &lrz, 1, st);
+        assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u);
+        assert(has_lrz_enable(w2));
+        assert(lrz.slots[0].valid == 1u);
+
+        // Pass 3: follow-up LOAD+STORE pass STILL inherits valid cross-pass SYS+LRZ!
+        NmRenderPassBeginPayload rp_follow = rp_ro;
+        rp_follow.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+        auto w3 = emit_rp(rp_follow, 2u, true, true, true, false, &lrz, 1, st);
+        assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u);
+        assert(has_lrz_enable(w3));
+        assert(lrz.slots[0].valid == 1u);
+
+        // Pass 4: LOAD+DONT_CARE pass WITH z_write=1 MUST invalidate slot 0 (soundness)!
+        (void)emit_rp(rp_ro, 2u, true, true, true, true, &lrz, 1, st);
+        assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u);
+        assert(lrz.slots[0].valid == 0u);
+
+        // 2. 1-tile 512x384 0-draw MRT=3 LINEAR clear-only (f53/LINS, no PSO) -> SYSMEM (0 GMEM)!
+        {
+            NmRenderPassBeginPayload rp_clr{};
+            rp_clr.render_mode = NM_RENDER_MODE_GMEM;
+            rp_clr.render_width = W;
+            rp_clr.render_height = H;
+            rp_clr.sample_count = 1u;
+            rp_clr.color_count = 3u;
+            for (uint32_t k = 0u; k < 3u; ++k) {
+                rp_clr.colors[k].va = 0x00000001D4000000ULL + static_cast<uint64_t>(k) * 0x200000ULL;
+                rp_clr.colors[k].size_bytes = static_cast<uint64_t>(W) * H * 4ULL;
+                rp_clr.colors[k].width = W;
+                rp_clr.colors[k].height = H;
+                rp_clr.colors[k].stride_bytes = W * 4u;
+                rp_clr.colors[k].pixel_format = NM_FMT_RGBA8_UNORM;
+                rp_clr.colors[k].layout = NM_LAYOUT_LINEAR;
+                rp_clr.colors[k].load_action = NM_LOAD_ACTION_CLEAR;
+                rp_clr.colors[k].store_action = NM_STORE_ACTION_STORE;
+            }
+            (void)emit_rp(rp_clr, 0u, false, false, false, false, &lrz, 1, st);
+            assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u);
+        }
+
+        // 3. 1-tile single-RT BGRA8 UBWC: routes to SYSMEM under default PREFER_SYSMEM_1X (RXieT 2dcc8497),
+        //    and reverts cleanly to GMEM when NATIVE_METAL_PREFER_SYSMEM_1X=0 (kill-switch)!
+        {
+            NmRenderPassBeginPayload rp_2d{};
+            rp_2d.render_mode = NM_RENDER_MODE_GMEM;
+            rp_2d.render_width = W;
+            rp_2d.render_height = H;
+            rp_2d.sample_count = 1u;
+            rp_2d.color_count = 1u;
+            rp_2d.colors[0].va = 0x00000001D2000000ULL;
+            rp_2d.colors[0].size_bytes = c_ubwc.total_bo_bytes;
+            rp_2d.colors[0].width = W;
+            rp_2d.colors[0].height = H;
+            rp_2d.colors[0].stride_bytes = c_ubwc.pixel_pitch;
+            rp_2d.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+            rp_2d.colors[0].layout = NM_LAYOUT_UBWC_4;
+            rp_2d.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+            rp_2d.colors[0].store_action = NM_STORE_ACTION_STORE;
+            (void)emit_rp(rp_2d, 2u, true, true, false, false, &lrz, 1, st);
+            if (prefer_sysmem1x_env_off) {
+                assert(st.gmem_emitted == 1u && st.sysmem_emitted == 0u);
+            } else {
+                assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u);
+            }
+            nm_pm4_a740_set_a740_prefer_sysmem_1x_override(0);
+            (void)emit_rp(rp_2d, 2u, true, true, false, false, &lrz, 1, st);
+            nm_pm4_a740_set_a740_prefer_sysmem_1x_override(-1);
+            assert(st.gmem_emitted == 1u && st.sysmem_emitted == 0u);
+        }
+
+        // 4. cd88bq: 12-slot LRZ survives 6 interleaved shadow maps AND D32F (`f252`) depth view
+        //    over D32F_S8 (`f260`) at the same VA hits cross-pass SYS+LRZ!
+        {
+            auto lrz12 = make_tracker();
+            NmPm4PassEmitStats st12{};
+            // Main 512x384 D32F_S8 depth pre-pass -> slot 0.
+            auto wm0 = emit_rp(rp_zpre, 2u, true, true, true, true, &lrz12, 1, st12);
+            assert(st12.sysmem_emitted == 1u && has_lrz_enable(wm0));
+            assert(lrz12.slots[0].valid == 1u && lrz12.slots[0].depth_va == rp_zpre.depth_stencil.va);
+
+            // 6 distinct shadow maps (would evict slot 0 when MAX_SLOTS == 4!).
+            for (uint32_t sm = 0u; sm < 6u; ++sm) {
+                NmRenderPassBeginPayload rp_sm = rp_zpre;
+                rp_sm.depth_stencil.va = 0x00000001E0000000ULL + static_cast<uint64_t>(sm) * 0x400000ULL;
+                rp_sm.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+                (void)emit_rp(rp_sm, 2u, true, true, true, true, &lrz12, 1, st12);
+                assert(st12.sysmem_emitted == 1u);
+            }
+            // Slot 0 (main 512x384 depth buffer) MUST still be valid!
+            assert(lrz12.slots[0].valid == 1u && lrz12.slots[0].depth_va == rp_zpre.depth_stencil.va);
+
+            // Follow-up 512x384 lighting pass binding a D32F (`f252`) view of the same D32F_S8 VA
+            // with LOAD+DONT_CARE and z_write=0 MUST hit slot 0 (`SYS+LRZ`) and keep slot 0 valid!
+            NmRenderPassBeginPayload rp_d32_view = rp_ro;
+            rp_d32_view.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+            const bool alias_disabled = []() {
+                const char *e = std::getenv("NATIVE_METAL_DISABLE_LRZ_FMT_ALIAS");
+                return e && e[0] != '\0' && e[0] != '0';
+            }();
+            auto wv = emit_rp(rp_d32_view, 4u, true, true, true, false, &lrz12, 1, st12);
+            assert(st12.sysmem_emitted == 1u);
+            if (!alias_disabled) {
+                assert(has_lrz_enable(wv));
+                assert(lrz12.slots[0].valid == 1u);
+            } else {
+                assert(!has_lrz_enable(wv));
+            }
+        }
+
+        std::printf("PASS: Track B a740_3d_sysmem_1x, desktop 2D GMEM preservation, 12-slot LRZ, D32F/D32S8 alias, and read-only depth LRZ\n");
+    }
+
+    // Track D (cd88br): A7XX unaligned B2T hardware A2D (A6XX_TEX_IMG_BUFFER + start_offset_texels +
+    // LINEAR 16B/4B widening), SYSMEM clear clipping to render_width x render_height, and
+    // FastSync shader-to-shader (VS/FS/CS) L2 UCHE coherency.
+    {
+        const bool b2t_unaligned_disabled = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_B2T_UNALIGNED_A2D");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool clear_clip_disabled = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_SYSMEM_CLEAR_CLIP");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool shader_uche_disabled = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_SHADER_UCHE_FAST_SYNC");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool fast_sync_disabled = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+
+        auto count_pkt7_br = [](const std::vector<uint32_t> &words, uint8_t op) -> uint32_t {
+            uint32_t n = 0u;
+            for (size_t i = 0; i < words.size();) {
+                const uint32_t h = words[i];
+                const uint32_t ty = h >> 28u;
+                const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+                if (ty == 7u && (((h >> 16u) & 0x7Fu) == op)) ++n;
+                i += 1u + cnt;
+            }
+            return n;
+        };
+        auto count_ev7_br = [](const std::vector<uint32_t> &words, enum vgt_event_type ev) -> uint32_t {
+            uint32_t n = 0u;
+            for (size_t i = 0; i < words.size();) {
+                const uint32_t h = words[i];
+                const uint32_t ty = h >> 28u;
+                const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+                if (ty == 7u && (((h >> 16u) & 0x7Fu) == CP_EVENT_WRITE7) && cnt >= 1u && (i + 1u) < words.size()) {
+                    if ((words[i + 1u] & 0xFFu) == static_cast<uint32_t>(ev)) ++n;
+                }
+                i += 1u + cnt;
+            }
+            return n;
+        };
+
+        auto last_reg_br = [](const std::vector<uint32_t> &words, uint32_t target_reg, uint32_t *val_out) -> bool {
+            bool found = false;
+            for (const auto &[reg, val] : extract_reg_writes(words.data(), static_cast<uint32_t>(words.size()))) {
+                if (reg == target_reg) {
+                    if (val_out) *val_out = val;
+                    found = true;
+                }
+            }
+            return found;
+        };
+        const uint32_t reg_tpl_blt = TPL1_A2D_BLT_CNTL(A7XX, .type = A6XX_TEX_2D).reg;
+        const uint32_t reg_src_info = TPL1_A2D_SRC_TEXTURE_INFO(A7XX, .unk20 = true).reg;
+        const uint32_t reg_src_size = TPL1_A2D_SRC_TEXTURE_SIZE(A7XX, .width = 1, .height = 1).reg;
+        const uint32_t reg_src_pitch = TPL1_A2D_SRC_TEXTURE_PITCH(A7XX, .pitch = 64).reg;
+        const uint32_t reg_dst_br = GRAS_A2D_DEST_BR(A7XX, .x = 0, .y = 0).reg;
+        const uint32_t reg_sc_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = 0, .y = 0).reg;
+
+        // 1a. 1920x1088 R8Unorm LINEAR B2T with 16B-aligned buf_va (+16) -> 16B widened FMT6_32_32_32_32_UINT A2D!
+        {
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(1, NM_RES_BUFFER, 0x00000001E1000000ULL, 4u * 1024u * 1024u, 1),
+                make_res(2, NM_RES_TEXTURE_2D, 0x00000001E2000000ULL, 4u * 1024u * 1024u, 1,
+                         NM_FMT_R8_UNORM, 1920u, 1088u, 1920u, NM_LAYOUT_LINEAR),
+            };
+            NmBufferTextureCopyPayload cp{};
+            cp.buf_va = ress[0].gpu_addr.va + 16ULL;
+            cp.tex_va = ress[1].gpu_addr.va;
+            cp.tex_size_bytes = 1920u * 1088u;
+            cp.buf_bytes_per_row = 1920u;
+            cp.tex_bytes_per_row = 1920u;
+            cp.tex_width = 1920u;
+            cp.tex_height = 1088u;
+            cp.copy_width = 1920u;
+            cp.copy_height = 1088u;
+            cp.pixel_format = NM_FMT_R8_UNORM;
+            cp.tex_layout = NM_LAYOUT_LINEAR;
+            std::vector<uint8_t> pl(sizeof(cp));
+            std::memcpy(pl.data(), &cp, sizeof(cp));
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE;
+            c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            c.resource_start = 0u;
+            c.resource_count = 2u;
+            c.payload_bytes = sizeof(cp);
+            auto b = build_batch(1, {c}, ress, {}, {}, pl);
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            lim.emit_ib1_preamble = false;
+            nm::pm4::SegmentedBatch out;
+            assert(nm::pm4::emit_command_batch(b.data(), b.size(), 1, lim, out) == NM_EMIT_OK);
+            if (!b2t_unaligned_disabled) {
+                assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_MEMCPY)) == 0u);
+                assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_BLIT)) == 1u);
+                uint32_t tpl_blt = 0u, src_info = 0u, src_size = 0u, src_pitch = 0u, dst_br = 0u;
+                assert(last_reg_br(out.words, reg_tpl_blt, &tpl_blt));
+                assert(last_reg_br(out.words, reg_src_info, &src_info));
+                assert(last_reg_br(out.words, reg_src_size, &src_size));
+                assert(last_reg_br(out.words, reg_src_pitch, &src_pitch));
+                assert(last_reg_br(out.words, reg_dst_br, &dst_br));
+                assert(tpl_blt == static_cast<uint32_t>(TPL1_A2D_BLT_CNTL(
+                    A7XX, .raw_copy = false, .type = A6XX_TEX_IMG_BUFFER, .start_offset_texels = 1u).value));
+                assert((src_info & 0xFFu) == FMT6_32_32_32_32_UINT);
+                assert(src_size == static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_SIZE(A7XX, .width = 120u, .height = 1088u).value));
+                assert(src_pitch == static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_PITCH(A7XX, .pitch = 1920u).value));
+                assert(dst_br == static_cast<uint32_t>(GRAS_A2D_DEST_BR(A7XX, .x = 119u, .y = 1087u).value));
+            } else {
+                assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_MEMCPY)) >= 1u);
+                assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_BLIT)) == 0u);
+            }
+        }
+
+        // 1b. 960x544 R8Unorm LINEAR B2T with 4B-aligned buf_va (+4) -> 4B widened FMT6_32_UINT A2D!
+        {
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(1, NM_RES_BUFFER, 0x00000001E3000000ULL, 1024u * 1024u, 1),
+                make_res(2, NM_RES_TEXTURE_2D, 0x00000001E4000000ULL, 1024u * 1024u, 1,
+                         NM_FMT_R8_UNORM, 960u, 544u, 960u, NM_LAYOUT_LINEAR),
+            };
+            NmBufferTextureCopyPayload cp{};
+            cp.buf_va = ress[0].gpu_addr.va + 4ULL;
+            cp.tex_va = ress[1].gpu_addr.va;
+            cp.tex_size_bytes = 960u * 544u;
+            cp.buf_bytes_per_row = 960u;
+            cp.tex_bytes_per_row = 960u;
+            cp.tex_width = 960u;
+            cp.tex_height = 544u;
+            cp.copy_width = 960u;
+            cp.copy_height = 544u;
+            cp.pixel_format = NM_FMT_R8_UNORM;
+            cp.tex_layout = NM_LAYOUT_LINEAR;
+            std::vector<uint8_t> pl(sizeof(cp));
+            std::memcpy(pl.data(), &cp, sizeof(cp));
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE;
+            c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            c.resource_start = 0u;
+            c.resource_count = 2u;
+            c.payload_bytes = sizeof(cp);
+            auto b = build_batch(1, {c}, ress, {}, {}, pl);
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            lim.emit_ib1_preamble = false;
+            nm::pm4::SegmentedBatch out;
+            assert(nm::pm4::emit_command_batch(b.data(), b.size(), 1, lim, out) == NM_EMIT_OK);
+            if (!b2t_unaligned_disabled) {
+                assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_MEMCPY)) == 0u);
+                assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_BLIT)) == 1u);
+                uint32_t tpl_blt = 0u, src_info = 0u, src_size = 0u, dst_br = 0u;
+                assert(last_reg_br(out.words, reg_tpl_blt, &tpl_blt));
+                assert(last_reg_br(out.words, reg_src_info, &src_info));
+                assert(last_reg_br(out.words, reg_src_size, &src_size));
+                assert(last_reg_br(out.words, reg_dst_br, &dst_br));
+                assert(tpl_blt == static_cast<uint32_t>(TPL1_A2D_BLT_CNTL(
+                    A7XX, .raw_copy = false, .type = A6XX_TEX_IMG_BUFFER, .start_offset_texels = 1u).value));
+                assert((src_info & 0xFFu) == FMT6_32_UINT);
+                assert(src_size == static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_SIZE(A7XX, .width = 240u, .height = 544u).value));
+                assert(dst_br == static_cast<uint32_t>(GRAS_A2D_DEST_BR(A7XX, .x = 239u, .y = 543u).value));
+            }
+        }
+
+        // 1c. Native-format unaligned 1B-aligned R8Unorm B2T (buf_va + 1, bpr = 1921) + TILED_6_3 unaligned B2T!
+        if (!b2t_unaligned_disabled) {
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(1, NM_RES_BUFFER, 0x00000001E5000000ULL, 4u * 1024u * 1024u, 1),
+                make_res(2, NM_RES_TEXTURE_2D, 0x00000001E6000000ULL, 4u * 1024u * 1024u, 1,
+                         NM_FMT_R8_UNORM, 1920u, 1088u, 1920u, NM_LAYOUT_LINEAR),
+            };
+            NmBufferTextureCopyPayload cp{};
+            cp.buf_va = ress[0].gpu_addr.va + 1ULL;
+            cp.tex_va = ress[1].gpu_addr.va;
+            cp.tex_size_bytes = 1920u * 1088u;
+            cp.buf_bytes_per_row = 1921u;
+            cp.tex_bytes_per_row = 1920u;
+            cp.tex_width = 1920u;
+            cp.tex_height = 1088u;
+            cp.copy_width = 1920u;
+            cp.copy_height = 1088u;
+            cp.pixel_format = NM_FMT_R8_UNORM;
+            cp.tex_layout = NM_LAYOUT_LINEAR;
+            std::vector<uint8_t> pl(sizeof(cp));
+            std::memcpy(pl.data(), &cp, sizeof(cp));
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE;
+            c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            c.resource_start = 0u;
+            c.resource_count = 2u;
+            c.payload_bytes = sizeof(cp);
+            auto b = build_batch(1, {c}, ress, {}, {}, pl);
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            lim.emit_ib1_preamble = false;
+            nm::pm4::SegmentedBatch out;
+            assert(nm::pm4::emit_command_batch(b.data(), b.size(), 1, lim, out) == NM_EMIT_OK);
+            assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_BLIT)) == 1u);
+            uint32_t tpl_blt = 0u, src_info = 0u, src_pitch = 0u;
+            assert(last_reg_br(out.words, reg_tpl_blt, &tpl_blt));
+            assert(last_reg_br(out.words, reg_src_info, &src_info));
+            assert(last_reg_br(out.words, reg_src_pitch, &src_pitch));
+            assert(tpl_blt == static_cast<uint32_t>(TPL1_A2D_BLT_CNTL(
+                A7XX, .raw_copy = false, .type = A6XX_TEX_IMG_BUFFER, .start_offset_texels = 1u).value));
+            assert((src_info & 0xFFu) == FMT6_8_UNORM);
+            assert(src_pitch == static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_PITCH(A7XX, .pitch = 1921u).value));
+
+            // TILED_6_3 RGBA8 with buf_va + 12 and bpr = 260
+            NmA740Tiled63Layout t63{};
+            assert(nm_a740_compute_tiled63_layout(64u, 64u, NM_FMT_RGBA8_UNORM, 1u, 1u, &t63) == NM_EMIT_OK);
+            std::vector<NmResourceDescriptor> ress2 = {
+                make_res(1, NM_RES_BUFFER, 0x00000001E7000000ULL, 1024u * 1024u, 1),
+                make_res(2, NM_RES_TEXTURE_2D, 0x00000001E8000000ULL, t63.total_bo_bytes, 1,
+                         NM_FMT_RGBA8_UNORM, 64u, 64u, t63.pixel_pitch, NM_LAYOUT_TILED_6_3),
+            };
+            NmBufferTextureCopyPayload cpt{};
+            cpt.buf_va = ress2[0].gpu_addr.va + 12ULL;
+            cpt.tex_va = ress2[1].gpu_addr.va;
+            cpt.tex_size_bytes = t63.total_bo_bytes;
+            cpt.buf_bytes_per_row = 260u;
+            cpt.tex_bytes_per_row = t63.pixel_pitch;
+            cpt.tex_width = 64u;
+            cpt.tex_height = 64u;
+            cpt.copy_width = 64u;
+            cpt.copy_height = 64u;
+            cpt.pixel_format = NM_FMT_RGBA8_UNORM;
+            cpt.tex_layout = NM_LAYOUT_TILED_6_3;
+            std::memcpy(pl.data(), &cpt, sizeof(cpt));
+            auto bt = build_batch(1, {c}, ress2, {}, {}, pl);
+            nm::pm4::SegmentedBatch out_t;
+            assert(nm::pm4::emit_command_batch(bt.data(), bt.size(), 1, lim, out_t) == NM_EMIT_OK);
+            assert(count_pkt7_br(out_t.words, static_cast<uint8_t>(CP_BLIT)) == 1u);
+            assert(last_reg_br(out_t.words, reg_tpl_blt, &tpl_blt));
+            assert(last_reg_br(out_t.words, reg_src_pitch, &src_pitch));
+            assert(tpl_blt == static_cast<uint32_t>(TPL1_A2D_BLT_CNTL(
+                A7XX, .raw_copy = false, .type = A6XX_TEX_IMG_BUFFER, .start_offset_texels = 3u).value));
+            assert(src_pitch == static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_PITCH(A7XX, .pitch = 260u).value));
+        }
+
+        // 2. SYSMEM A2D Clear clipping: 2048x2048 D16 + RGBA8 pass with render_width=1672, render_height=1810
+        {
+            NmA740Tiled63Layout d16{};
+            assert(nm_a740_compute_tiled63_layout(2048u, 2048u, NM_FMT_DEPTH16_UNORM, 1u, 1u, &d16) == NM_EMIT_OK);
+            NmRenderPassBeginPayload rp{};
+            rp.render_mode = NM_RENDER_MODE_SYSMEM;
+            rp.render_width = 1672u;
+            rp.render_height = 1810u;
+            rp.sample_count = 1u;
+            rp.color_count = 1u;
+            rp.colors[0].va = 0x00000001EA000000ULL;
+            rp.colors[0].size_bytes = 2048ULL * 2048ULL * 4ULL;
+            rp.colors[0].width = 2048u;
+            rp.colors[0].height = 2048u;
+            rp.colors[0].stride_bytes = 2048u * 4u;
+            rp.colors[0].pixel_format = NM_FMT_RGBA8_UNORM;
+            rp.colors[0].layout = NM_LAYOUT_LINEAR;
+            rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+            rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+            rp.has_depth_stencil = 1u;
+            rp.depth_stencil.va = 0x00000001EC000000ULL;
+            rp.depth_stencil.size_bytes = d16.total_bo_bytes;
+            rp.depth_stencil.width = 2048u;
+            rp.depth_stencil.height = 2048u;
+            rp.depth_stencil.stride_bytes = d16.pixel_pitch;
+            rp.depth_stencil.pixel_format = NM_FMT_DEPTH16_UNORM;
+            rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+            rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+            rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+            rp.depth_stencil.clear_value[0] = 0x3F800000u;
+
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(1, NM_RES_TEXTURE_2D, rp.colors[0].va, rp.colors[0].size_bytes, 1,
+                         NM_FMT_RGBA8_UNORM, 2048u, 2048u, rp.colors[0].stride_bytes, NM_LAYOUT_LINEAR),
+                make_res(2, NM_RES_TEXTURE_2D, rp.depth_stencil.va, rp.depth_stencil.size_bytes, 1,
+                         NM_FMT_DEPTH16_UNORM, 2048u, 2048u, rp.depth_stencil.stride_bytes, NM_LAYOUT_TILED_6_3),
+            };
+            std::vector<uint8_t> pl(sizeof(rp));
+            std::memcpy(pl.data(), &rp, sizeof(rp));
+            NmCommandRecord bp{}, ep{};
+            bp.opcode = NM_CMD_BEGIN_PASS;
+            bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bp.pass_id = 1u;
+            bp.resource_start = 0u;
+            bp.resource_count = 2u;
+            bp.payload_bytes = sizeof(rp);
+            bp.inline_args[0] = 1u;
+            bp.inline_args[1] = 1u;
+            ep.opcode = NM_CMD_END_PASS;
+            ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ep.pass_id = 1u;
+            ep.inline_args[0] = 1u;
+            auto b = build_batch(1, {bp, ep}, ress, {}, {}, pl);
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            lim.emit_ib1_preamble = false;
+            nm::pm4::SegmentedBatch out;
+            assert(nm::pm4::emit_command_batch(b.data(), b.size(), 1, lim, out) == NM_EMIT_OK);
+            const uint32_t exp_w = clear_clip_disabled ? 2048u : 1672u;
+            const uint32_t exp_h = clear_clip_disabled ? 2048u : 1810u;
+            const uint32_t exp_br = static_cast<uint32_t>(GRAS_A2D_DEST_BR(A7XX, .x = exp_w - 1u, .y = exp_h - 1u).value);
+            const uint32_t exp_sc = static_cast<uint32_t>(GRAS_A2D_SCISSOR_BR(A7XX, .x = exp_w - 1u, .y = exp_h - 1u).value);
+            const uint32_t pass_sc = static_cast<uint32_t>(GRAS_A2D_SCISSOR_BR(A7XX, .x = 1671u, .y = 1809u).value);
+            uint32_t br_hits = 0u, sc_hits = 0u;
+            for (const auto &[reg, val] : extract_reg_writes(out.words.data(), static_cast<uint32_t>(out.words.size()))) {
+                if (reg == reg_dst_br) { assert(val == exp_br); ++br_hits; }
+                if (reg == reg_sc_br) {
+                    if (sc_hits < 2u) assert(val == exp_sc);
+                    else assert(val == pass_sc);
+                    ++sc_hits;
+                }
+            }
+            assert(br_hits == 2u && sc_hits == 3u);
+        }
+
+        // 3. FastSync shader-to-shader (FRAGMENT -> COMPUTE) UCHE coherency without L2 wipe when CCU clean!
+        {
+            const uint32_t cs_args[4] = {0u, 1u, 1u, 1u};
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            lim.emit_ib1_preamble = false;
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(128, 0, 0, 0) == NM_EMIT_OK);
+            // Clean initial segment dirty state (adds 1 CACHE_INVALIDATE7 + 1 CACHE_FLUSH7).
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            assert(w.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_FRAGMENT | NM_STAGE_COMPUTE,
+                                          NM_STAGE_COMPUTE, 1u) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out;
+            assert(w.finish(out) == NM_EMIT_OK);
+            if (!fast_sync_disabled && !shader_uche_disabled) {
+                assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) == 1u);
+                assert(count_ev7_br(out.words, CACHE_INVALIDATE7) == 1u);
+                assert(count_ev7_br(out.words, CACHE_FLUSH7) == 1u);
+            } else if (!fast_sync_disabled) {
+                assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) == 0u);
+                assert(count_ev7_br(out.words, CACHE_INVALIDATE7) == 2u);
+            }
+
+            // Safety invariant: when CCU color IS dirty, untracked explicit barrier (bit 7 = 128u)
+            // MUST flush CCU + invalidate UCHE; hazard-tracked SP->SP ((hints & 128u) == 0) preserves
+            // NM_DIRTY_CCU_COLOR for the unrelated RT while taking Fast Path A!
+            nm::pm4::IbWriter w2(lim);
+            assert(w2.ensure_budget(128, 0, 0, 0) == NM_EMIT_OK);
+            assert(w2.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            assert(w2.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
+            w2.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR);
+            assert(w2.emit_a740_barrier_ex(true, true, true,
+                                           NM_STAGE_FRAGMENT, NM_STAGE_COMPUTE, 1u | 128u) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out2;
+            assert(w2.finish(out2) == NM_EMIT_OK);
+            assert(count_ev7_br(out2.words, CACHE_INVALIDATE7) == 2u);
+        }
+
+        std::printf("PASS: Track D cd88br unaligned/widened B2T A2D, SYSMEM clear clip, and shader-to-shader UCHE FastSync\n");
+    }
+    // Track E (cd88bs): A740 pure-UCHE UBWC4 shader coherency, A750 UBWC isolation,
+    // dirty-CCU safety invariant, and Mesa-exact INDIRECT_READ CACHE_CLEAN-only path.
+    {
+        auto env_off = [](const char *name) -> bool {
+            const char *e = std::getenv(name);
+            return e && e[0] != '\0' && e[0] != '0';
+        };
+        const bool fast_sync_disabled = env_off("NATIVE_METAL_DISABLE_FAST_SYNC");
+        const bool ubwc_uche_disabled = env_off("NATIVE_METAL_DISABLE_UBWC_UCHE_COHERENT");
+        const bool ind_clean_disabled = env_off("NATIVE_METAL_DISABLE_INDIRECT_CLEAN_ONLY");
+        auto count_pkt7_bs = [](const std::vector<uint32_t> &words, uint8_t target_op) -> uint32_t {
+            uint32_t n = 0u;
+            for (size_t i = 0; i < words.size(); ) {
+                const uint32_t h = words[i];
+                const uint32_t ty = (h >> 28) & 0xFu;
+                if (ty == 7u) {
+                    const uint8_t op = static_cast<uint8_t>((h >> 16) & 0x7Fu);
+                    const uint32_t cnt = h & 0x7FFFu;
+                    if (op == target_op) ++n;
+                    i += 1u + cnt;
+                } else if (ty == 4u) {
+                    i += 1u + (h & 0x7Fu);
+                } else {
+                    ++i;
+                }
+            }
+            return n;
+        };
+        auto count_ev7_bs = [](const std::vector<uint32_t> &words, enum vgt_event_type target_ev) -> uint32_t {
+            uint32_t n = 0u;
+            for (size_t i = 0; i < words.size(); ) {
+                const uint32_t h = words[i];
+                const uint32_t ty = (h >> 28) & 0xFu;
+                if (ty == 7u) {
+                    const uint8_t op = static_cast<uint8_t>((h >> 16) & 0x7Fu);
+                    const uint32_t cnt = h & 0x7FFFu;
+                    if (op == static_cast<uint8_t>(CP_EVENT_WRITE7) && cnt >= 1u && i + 1u < words.size()) {
+                        if ((words[i + 1u] & 0x3Fu) == static_cast<uint32_t>(target_ev)) ++n;
+                    }
+                    i += 1u + cnt;
+                } else if (ty == 4u) {
+                    i += 1u + (h & 0x7Fu);
+                } else {
+                    ++i;
+                }
+            }
+            return n;
+        };
+        const uint32_t cs_args[4] = {0u, 1u, 1u, 1u};
+
+        // 1. A740 UBWC4 COMPUTE -> COMPUTE (res_hints = 1u | 2u) after pure SP UCHE/image write:
+        //    takes Fast Path A (WFI + CP_CCHE_INVALIDATE, 0 extra CACHE_FLUSH7 / CACHE_INVALIDATE7).
+        {
+            nm::pm4::IbLimits lim{};
+            lim.emit_ib1_preamble = false;
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(128, 0, 0, 0) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            assert(w.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_IMAGE_WRITE);
+            if (!fast_sync_disabled) {
+                assert(w.is_pure_uche_or_image_dirty());
+            }
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_COMPUTE, NM_STAGE_COMPUTE, 1u | 2u) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out;
+            assert(w.finish(out) == NM_EMIT_OK);
+            if (!fast_sync_disabled && !ubwc_uche_disabled) {
+                assert(count_pkt7_bs(out.words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) == 1u);
+                assert(count_ev7_bs(out.words, CACHE_INVALIDATE7) == 1u);
+                assert(count_ev7_bs(out.words, CACHE_FLUSH7) == 1u);
+            } else if (!fast_sync_disabled) {
+                assert(count_pkt7_bs(out.words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) == 0u);
+                assert(count_ev7_bs(out.words, CACHE_INVALIDATE7) == 2u);
+            }
+        }
+
+        // 2. Safety invariant:
+        //    2a. Untracked explicit barrier (bit 7 = 128u) with dirty CCU Color MUST clean CCU + invalidate UCHE
+        //        AND clear NM_DIRTY_CCU_COLOR (no deadlock!).
+        //    2b. Hazard-tracked SP->SP barrier (bit 7 = 0) with unrelated dirty CCU Color takes Fast Path A
+        //        while preserving NM_DIRTY_CCU_COLOR so a subsequent COLOR_OUTPUT -> FRAGMENT barrier cleans it!
+        {
+            const bool hazard_sp_disabled = env_off("NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC");
+            nm::pm4::IbLimits lim{};
+            lim.emit_ib1_preamble = false;
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(128, 0, 0, 0) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            assert(w.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR | nm::pm4::IbWriter::NM_DIRTY_IMAGE_WRITE);
+            assert(!w.is_pure_uche_or_image_dirty());
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_COMPUTE, NM_STAGE_COMPUTE, 1u | 2u | 128u) == NM_EMIT_OK);
+            if (!fast_sync_disabled) {
+                assert((w.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR) == 0u);
+            }
+            nm::pm4::SegmentedBatch out;
+            assert(w.finish(out) == NM_EMIT_OK);
+            assert(count_ev7_bs(out.words, CACHE_INVALIDATE7) == 2u);
+            if (!fast_sync_disabled) {
+                assert(count_ev7_bs(out.words, CCU_CLEAN_COLOR) == 2u);
+            }
+
+            // 2b: hazard-tracked SP->SP with unrelated dirty CCU Color
+            nm::pm4::IbWriter wh(lim);
+            assert(wh.ensure_budget(128, 0, 0, 0) == NM_EMIT_OK);
+            assert(wh.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            assert(wh.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
+            wh.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR | nm::pm4::IbWriter::NM_DIRTY_IMAGE_WRITE);
+            assert(wh.emit_a740_barrier_ex(true, true, true,
+                                           NM_STAGE_COMPUTE, NM_STAGE_COMPUTE, 1u | 2u) == NM_EMIT_OK);
+            if (!fast_sync_disabled && !ubwc_uche_disabled && !hazard_sp_disabled) {
+                // Fast Path A taken AND NM_DIRTY_CCU_COLOR preserved for unrelated RT!
+                assert((wh.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR) != 0u);
+                // Now unrelated RT is read by FRAGMENT (src=COLOR_OUTPUT) -> MUST clean CCU Color!
+                assert(wh.emit_a740_barrier_ex(true, true, true,
+                                               NM_STAGE_COLOR_OUTPUT, NM_STAGE_FRAGMENT, 1u | 2u) == NM_EMIT_OK);
+                assert((wh.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR) == 0u);
+            }
+            nm::pm4::SegmentedBatch outh;
+            assert(wh.finish(outh) == NM_EMIT_OK);
+            if (!fast_sync_disabled && !ubwc_uche_disabled && !hazard_sp_disabled) {
+                assert(count_pkt7_bs(outh.words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) == 1u);
+                assert(count_ev7_bs(outh.words, CACHE_INVALIDATE7) == 2u); // 1 init + 1 COLOR_OUTPUT->FRAGMENT
+                assert(count_ev7_bs(outh.words, CCU_CLEAN_COLOR) == 2u);   // 1 init + 1 COLOR_OUTPUT->FRAGMENT
+            }
+        }
+
+        // 3. A750 isolation: A750 MUST NOT take UBWC4 Fast Path A (preserves ubwc_coherency_quirk).
+        {
+            nm::pm4::IbLimits lim{};
+            lim.emit_ib1_preamble = false;
+            lim.chip_id = NM_ADRENO750_CHIP_ID;
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(128, 0, 0, 0) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            assert(w.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_IMAGE_WRITE);
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_COMPUTE, NM_STAGE_COMPUTE, 1u | 2u) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out;
+            assert(w.finish(out) == NM_EMIT_OK);
+            assert(count_pkt7_bs(out.words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) == 0u);
+            assert(count_ev7_bs(out.words, CACHE_INVALIDATE7) == 2u);
+        }
+
+        // 4. Mesa-exact INDIRECT_READ (res_hints |= 64u, dst = NM_STAGE_TOP_OF_PIPE):
+        //    emits CACHE_CLEAN (0x31) + WFI with ZERO extra CACHE_INVALIDATE7 / CP_CCHE_INVALIDATE,
+        //    and preserves NM_DIRTY_CP_MEM_WRITE so later shaders still invalidate UCHE.
+        {
+            nm::pm4::IbLimits lim{};
+            lim.emit_ib1_preamble = false;
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(128, 0, 0, 0) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            assert(w.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CP_MEM_WRITE);
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_COMPUTE, NM_STAGE_TOP_OF_PIPE, 4u | 64u) == NM_EMIT_OK);
+            if (!fast_sync_disabled && !ind_clean_disabled) {
+                // UCHE dirty bit cleared by CACHE_CLEAN, but CP_MEM_WRITE MUST stay set!
+                assert((w.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_UCHE_WRITE) == 0u);
+                assert((w.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_CP_MEM_WRITE) != 0u);
+            }
+            nm::pm4::SegmentedBatch out;
+            assert(w.finish(out) == NM_EMIT_OK);
+            if (!fast_sync_disabled && !ind_clean_disabled) {
+                assert(count_ev7_bs(out.words, CACHE_CLEAN) == 1u);
+                assert(count_ev7_bs(out.words, CACHE_FLUSH7) == 1u); // only from initial barrier
+                assert(count_ev7_bs(out.words, CACHE_INVALIDATE7) == 1u); // ZERO from INDIRECT_READ!
+                assert(count_pkt7_bs(out.words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) == 0u);
+            }
+        }
+
+        std::printf("PASS: Track E cd88bs A740 UBWC4 UCHE coherency, A750 isolation, and INDIRECT_READ CACHE_CLEAN-only\n");
+    }
+
+    // Track G (cd88bu): A740 fast submit-end sync, fast static-init prologue, stage-scoped
+    // MTLFence & in-pass render memoryBarrier, and empty-batch P0-1 profiler guard.
+    {
+        auto count_ev7_bu = [](const std::vector<uint32_t> &w, enum vgt_event_type target) -> uint32_t {
+            uint32_t hits = 0u;
+            size_t i = 0u;
+            while (i < w.size()) {
+                const uint32_t hdr = w[i];
+                const uint32_t ty = hdr >> 28u;
+                if (ty == 4u) {
+                    i += 1u + (hdr & 0x7Fu);
+                } else if (ty == 7u) {
+                    const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                    const uint32_t cnt = hdr & 0x7FFFu;
+                    if (op == CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < w.size() &&
+                        (w[i + 1u] & 0xFFu) == static_cast<uint32_t>(target)) {
+                        ++hits;
+                    }
+                    i += 1u + cnt;
+                } else {
+                    ++i;
+                }
+            }
+            return hits;
+        };
+        auto count_pkt7_bu = [](const std::vector<uint32_t> &w, uint8_t target_op) -> uint32_t {
+            uint32_t hits = 0u;
+            size_t i = 0u;
+            while (i < w.size()) {
+                const uint32_t hdr = w[i];
+                const uint32_t ty = hdr >> 28u;
+                if (ty == 4u) {
+                    i += 1u + (hdr & 0x7Fu);
+                } else if (ty == 7u) {
+                    const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                    const uint32_t cnt = hdr & 0x7FFFu;
+                    if (op == target_op) ++hits;
+                    i += 1u + cnt;
+                } else {
+                    ++i;
+                }
+            }
+            return hits;
+        };
+        const bool fast_sync_off = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool fast_end_off = fast_sync_off || []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SUBMIT_END");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool fast_init_off = fast_sync_off || []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_STATIC_INIT");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool scoped_fence_off = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool ubwc_uche_off = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_UBWC_UCHE_COHERENT");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+
+        const uint32_t cs_args[4] = {0u, 1u, 1u, 1u};
+        const uint32_t r2m_args[3] = {0x980u, 0x1000u, 0u};
+
+        // 1. A740 pure-compute final segment: fast static-init (0 CCU_INV/CACHE_INV7, 1 WFI) +
+        //    fast submit-end (0 CACHE_FLUSH7, 0 CACHE_INVALIDATE7, 0 CCU_INVALIDATE_*).
+        {
+            nm::pm4::IbLimits lim{};
+            lim.emit_ib1_preamble = true;
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(64, 0, 0, NM_IB_SEG_CONTAINS_COMPUTE) == NM_EMIT_OK);
+            assert(w.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out;
+            assert(w.finish(out) == NM_EMIT_OK);
+            if (!fast_init_off && !fast_end_off) {
+                assert(count_ev7_bu(out.words, LRZ_CACHE_INVALIDATE) == 1u);
+                assert(count_ev7_bu(out.words, CCU_INVALIDATE_COLOR) == 0u);
+                assert(count_ev7_bu(out.words, CCU_INVALIDATE_DEPTH) == 0u);
+                assert(count_ev7_bu(out.words, CACHE_FLUSH7) == 0u);
+                assert(count_ev7_bu(out.words, CACHE_INVALIDATE7) == 0u);
+                assert(count_pkt7_bu(out.words, static_cast<uint8_t>(CP_WAIT_FOR_IDLE)) == 1u);
+            }
+        }
+
+        // 2. A740 dirty-CCU final segment: MUST still emit CCU_CLEAN_COLOR + CCU_CLEAN_DEPTH +
+        //    WMW + WFI before kernel epilogue's CCU_INVALIDATE_*, with ZERO CACHE_FLUSH7/CACHE_INVALIDATE7.
+        {
+            nm::pm4::IbLimits lim{};
+            lim.emit_ib1_preamble = true;
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(64, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR | nm::pm4::IbWriter::NM_DIRTY_CCU_DEPTH);
+            nm::pm4::SegmentedBatch out;
+            assert(w.finish(out) == NM_EMIT_OK);
+            assert(count_ev7_bu(out.words, CCU_CLEAN_COLOR) == 1u);
+            assert(count_ev7_bu(out.words, CCU_CLEAN_DEPTH) == 1u);
+            assert(count_pkt7_bu(out.words, static_cast<uint8_t>(CP_WAIT_MEM_WRITES)) >= 1u);
+            assert(count_pkt7_bu(out.words, static_cast<uint8_t>(CP_WAIT_FOR_IDLE)) >= 2u);
+            if (!fast_init_off && !fast_end_off) {
+                assert(count_ev7_bu(out.words, CACHE_FLUSH7) == 0u);
+                assert(count_ev7_bu(out.words, CACHE_INVALIDATE7) == 0u);
+                assert(count_ev7_bu(out.words, CCU_INVALIDATE_COLOR) == 0u);
+                assert(count_ev7_bu(out.words, CCU_INVALIDATE_DEPTH) == 0u);
+            }
+        }
+
+        // 3. A740 CP_REG_TO_MEM & LRZ_FLUSH_INVALIDATE final segment safety: drains WMW / WFI!
+        {
+            nm::pm4::IbLimits lim{};
+            lim.emit_ib1_preamble = true;
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(64, 0, 0, NM_IB_SEG_CONTAINS_COMPUTE) == NM_EMIT_OK);
+            assert(w.emit_pkt7(CP_REG_TO_MEM, r2m_args, 3) == NM_EMIT_OK);
+            const uint32_t lrz_fl = static_cast<uint32_t>(CP_EVENT_WRITE7_0(
+                .event = LRZ_FLUSH_INVALIDATE, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM).value);
+            assert(w.emit_pkt7(CP_EVENT_WRITE7, &lrz_fl, 1) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out;
+            assert(w.finish(out) == NM_EMIT_OK);
+            assert(count_pkt7_bu(out.words, static_cast<uint8_t>(CP_WAIT_MEM_WRITES)) >= 1u);
+            assert(count_pkt7_bu(out.words, static_cast<uint8_t>(CP_WAIT_FOR_IDLE)) >= 2u);
+        }
+
+        // 4. A750 isolation: A750 seg 0 MUST keep full prologue invalidates & CACHE_CLEAN close tail.
+        {
+            nm::pm4::IbLimits lim{};
+            lim.emit_ib1_preamble = true;
+            lim.chip_id = NM_ADRENO750_CHIP_ID;
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(64, 0, 0, NM_IB_SEG_CONTAINS_COMPUTE) == NM_EMIT_OK);
+            assert(w.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out;
+            assert(w.finish(out) == NM_EMIT_OK);
+            assert(count_ev7_bu(out.words, CCU_INVALIDATE_COLOR) >= 2u);
+            assert(count_ev7_bu(out.words, CACHE_INVALIDATE7) >= 2u);
+            assert(count_ev7_bu(out.words, CACHE_CLEAN) >= 1u);
+        }
+
+        // 5. Stage-scoped Compute MTLFence (NM_CMD_SIGNAL_FENCE / NM_CMD_WAIT_FENCE with
+        //    inline_args[0]==0, inline_args[1]==COMPUTE|(COMPUTE<<32), inline_args[2]==1|2|128):
+        //    hits Fast Path A (CP_CCHE_INVALIDATE, 0 CACHE_FLUSH7 / 0 CACHE_INVALIDATE7) on clean CCU!
+        {
+            const uint64_t as_gen = 995;
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(9951, NM_RES_SHADER_BINARY, 0x0000000199500000ULL, 4096, as_gen),
+            };
+            NmCommandRecord bind{};
+            bind.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+            bind.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            bind.resource_start = 0;
+            bind.resource_count = 1;
+            bind.inline_args[0] = ress[0].gpu_addr.va;
+            bind.inline_args[1] = 2;
+            bind.inline_args[2] = 4;
+            bind.inline_args[3] = 0;
+            bind.inline_args[4] = 1;
+            NmCommandRecord disp{};
+            disp.opcode = NM_CMD_DISPATCH_COMPUTE;
+            disp.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            disp.inline_args[0] = 1ULL | (1ULL << 32);
+            disp.inline_args[1] = 1ULL;
+            disp.inline_args[2] = 8ULL | (8ULL << 32);
+            disp.inline_args[3] = 1ULL;
+            NmCommandRecord sig{};
+            sig.opcode = NM_CMD_SIGNAL_FENCE;
+            sig.inline_args[0] = 0ULL;
+            sig.inline_args[1] = static_cast<uint64_t>(NM_STAGE_COMPUTE) |
+                                 (static_cast<uint64_t>(NM_STAGE_COMPUTE) << 32u);
+            sig.inline_args[2] = 1ULL | 2ULL | 128ULL;
+            NmCommandRecord wait{};
+            wait.opcode = NM_CMD_WAIT_FENCE;
+            wait.inline_args[0] = 0ULL;
+            wait.inline_args[1] = static_cast<uint64_t>(NM_STAGE_COMPUTE) |
+                                  (static_cast<uint64_t>(NM_STAGE_COMPUTE) << 32u);
+            wait.inline_args[2] = 1ULL | 2ULL | 128ULL;
+            auto b = build_batch(as_gen, {bind, disp, sig, wait, disp}, ress,
+                                 {NmRelocEntry{0, 0, 0, ress[0].gpu_addr.va, 4, 0}}, {}, {});
+            NmPm4EmitConfig cfg{4096, 64, 64, 16, NM_ADRENO740_CHIP_ID, 0u};
+            NmPm4SegmentedResult res{};
+            assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+            std::vector<uint32_t> words(res.words, res.words + res.word_count);
+            if (!fast_sync_off && !fast_init_off && !fast_end_off && !scoped_fence_off && !ubwc_uche_off) {
+                assert(count_pkt7_bu(words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) >= 1u);
+                assert(count_ev7_bu(words, CACHE_FLUSH7) == 0u);
+                assert(count_ev7_bu(words, CACHE_INVALIDATE7) == 0u);
+            }
+            nm_pm4_a740_result_free(&res);
+        }
+
+        // 6. Empty-batch P0-1 profiler guard: 0-command batch MUST still produce segment_count == 0
+        //    even while profiler is armed (never forces open a fake segment).
+        {
+            const uint64_t as_gen = 996;
+            auto empty_b = build_batch(as_gen, {}, {}, {}, {}, {});
+            NmPm4EmitConfig cfg{4096, 64, 64, 16, NM_ADRENO740_CHIP_ID, 0u};
+            NmPm4SegmentedResult res{};
+            nm_pm4_a740_profile_arm(0x0000000199600000ULL, 64u);
+            assert(nm_pm4_a740_emit_batch(empty_b.data(), empty_b.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+            assert(res.segment_count == 0u);
+            assert(res.word_count == 0u);
+            uint32_t slots = 0u, bs = 0u, be = 0u;
+            (void)nm_pm4_a740_profile_take(nullptr, 0u, &slots, &bs, &be);
+            assert(slots == 0u);
+            nm_pm4_a740_result_free(&res);
+        }
+
+        std::printf("PASS: Track G cd88bu A740 fast submit-end, fast static-init, scoped MTLFence, and empty-batch prof guard\n");
+    }
+
+    // Track H (cd88bv): A740 UCHE writeback-only barrier emits CACHE_CLEAN (0x31) instead of
+    // CACHE_FLUSH7 (0x32, write back + invalidate 2 MiB L2 UCHE) when no CP memory write is dirty.
+    {
+        auto env_on = [](const char *name) -> bool {
+            const char *e = std::getenv(name);
+            return e && e[0] != '\0' && e[0] != '0';
+        };
+        const bool clean_only_on = !env_on("NATIVE_METAL_DISABLE_FAST_SYNC") &&
+                                   !env_on("NATIVE_METAL_DISABLE_A740_CACHE_CLEAN_ONLY");
+        auto count_ev_h = [](const std::vector<uint32_t> &w, size_t from,
+                             enum vgt_event_type target) -> uint32_t {
+            uint32_t hits = 0u;
+            size_t i = from;
+            while (i < w.size()) {
+                const uint32_t hdr = w[i];
+                const uint32_t ty = hdr >> 28u;
+                if (ty == 4u) {
+                    i += 1u + (hdr & 0x7Fu);
+                } else if (ty == 7u) {
+                    const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                    const uint32_t cnt = hdr & 0x7FFFu;
+                    if (op == CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < w.size() &&
+                        (w[i + 1u] & 0xFFu) == static_cast<uint32_t>(target)) {
+                        ++hits;
+                    }
+                    i += 1u + cnt;
+                } else {
+                    ++i;
+                }
+            }
+            return hits;
+        };
+        auto fresh_clean = [&](nm::pm4::IbWriter &w) {
+            assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            if (!env_on("NATIVE_METAL_DISABLE_FAST_SYNC")) {
+                assert(w.dirty_domains() == 0u);
+            }
+            // A dispatch clears barrier_uche_flushed_ and marks UCHE_WRITE dirty (as reset_to_clean_then_cs).
+            const uint32_t cs_pl[4] = {0u, 1u, 1u, 1u};
+            assert(w.emit_pkt7(CP_EXEC_CS, cs_pl, 4u) == NM_EMIT_OK);
+            assert((w.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_UCHE_WRITE) != 0u);
+        };
+        // Event counts from `from` to end of the finished batch.
+        struct Ev { uint32_t clean, flush7, inv7; };
+        auto finish_counts = [&](nm::pm4::IbWriter &w, size_t from) -> Ev {
+            nm::pm4::SegmentedBatch b{};
+            assert(w.finish(b) == NM_EMIT_OK);
+            return Ev{count_ev_h(b.words, from, CACHE_CLEAN), count_ev_h(b.words, from, CACHE_FLUSH7),
+                      count_ev_h(b.words, from, CACHE_INVALIDATE7)};
+        };
+
+        for (const uint32_t chip_id : {NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+            const bool a750 = (chip_id == NM_ADRENO750_CHIP_ID);
+            nm::pm4::IbLimits lim{};
+            lim.emit_ib1_preamble = false;
+            lim.chip_id = chip_id;
+
+            // H1. COMPUTE -> COLOR_OUTPUT, UCHE dirty, CP_MEM_WRITE clean: writeback only.
+            //     H2 (A740): a following read-side barrier still invalidates.
+            {
+                nm::pm4::IbWriter w(lim);
+                fresh_clean(w);
+                w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_UCHE_WRITE);
+                const size_t start_w = w.word_count();
+                assert(w.emit_a740_barrier_ex(true, true, true, NM_STAGE_COMPUTE,
+                                              NM_STAGE_COLOR_OUTPUT, 0u) == NM_EMIT_OK);
+                const size_t mid_w = w.word_count();
+                const uint32_t cs_pl2[4] = {0u, 1u, 1u, 1u};
+                assert(w.emit_pkt7(CP_EXEC_CS, cs_pl2, 4u) == NM_EMIT_OK);
+                w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR);
+                const size_t bar2_w = w.word_count();
+                assert(w.emit_a740_barrier_ex(true, true, true, NM_STAGE_COLOR_OUTPUT,
+                                              NM_STAGE_FRAGMENT, 1u) == NM_EMIT_OK);
+                const size_t end_w = w.word_count();
+                nm::pm4::SegmentedBatch b{};
+                assert(w.finish(b) == NM_EMIT_OK);
+                std::vector<uint32_t> first(b.words.begin() + static_cast<std::ptrdiff_t>(start_w),
+                                            b.words.begin() + static_cast<std::ptrdiff_t>(mid_w));
+                std::vector<uint32_t> second(b.words.begin() + static_cast<std::ptrdiff_t>(bar2_w),
+                                             b.words.begin() + static_cast<std::ptrdiff_t>(end_w));
+                const bool want_clean = a750 || clean_only_on;
+                assert(count_ev_h(first, 0u, CACHE_CLEAN) == (want_clean ? 1u : 0u));
+                assert(count_ev_h(first, 0u, CACHE_FLUSH7) == (want_clean ? 0u : 1u));
+                if (!env_on("NATIVE_METAL_DISABLE_FAST_SYNC")) {
+                    assert(count_ev_h(first, 0u, CACHE_INVALIDATE7) == (a750 ? 1u : 0u));
+                }
+                if (!a750 && clean_only_on) {
+                    // cd88bv_clean_only_then_read_still_invalidates
+                    assert(count_ev_h(second, 0u, CACHE_INVALIDATE7) == 1u);
+                }
+            }
+
+            // H2b. A740: no packet between the two barriers; the second barrier window must still
+            //      carry exactly one CACHE_INVALIDATE7 (windows counted separately).
+            if (!a750 && clean_only_on) {
+                nm::pm4::IbWriter w(lim);
+                fresh_clean(w);
+                w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_UCHE_WRITE);
+                const size_t w0 = w.word_count();
+                assert(w.emit_a740_barrier_ex(true, true, true, NM_STAGE_COMPUTE,
+                                              NM_STAGE_COLOR_OUTPUT, 0u) == NM_EMIT_OK);
+                const size_t w1 = w.word_count();
+                w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR);
+                assert(w.emit_a740_barrier_ex(true, true, true, NM_STAGE_COLOR_OUTPUT,
+                                              NM_STAGE_FRAGMENT, 1u) == NM_EMIT_OK);
+                const size_t w2 = w.word_count();
+                nm::pm4::SegmentedBatch b{};
+                assert(w.finish(b) == NM_EMIT_OK);
+                std::vector<uint32_t> win1(b.words.begin() + static_cast<std::ptrdiff_t>(w0),
+                                           b.words.begin() + static_cast<std::ptrdiff_t>(w1));
+                std::vector<uint32_t> win2(b.words.begin() + static_cast<std::ptrdiff_t>(w1),
+                                           b.words.begin() + static_cast<std::ptrdiff_t>(w2));
+                assert(count_ev_h(win1, 0u, CACHE_CLEAN) == 1u);
+                assert(count_ev_h(win1, 0u, CACHE_FLUSH7) == 0u);
+                assert(count_ev_h(win2, 0u, CACHE_INVALIDATE7) == 1u);
+            }
+
+            // H3. CP_MEM_WRITE dirty keeps CACHE_FLUSH7 on A740 (UCHE may hold stale lines) and
+            //     the dirty bit is cleared afterwards.
+            if (!a750) {
+                nm::pm4::IbWriter w(lim);
+                fresh_clean(w);
+                w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_UCHE_WRITE |
+                             nm::pm4::IbWriter::NM_DIRTY_CP_MEM_WRITE);
+                const size_t start_w = w.word_count();
+                assert(w.emit_a740_barrier_ex(true, true, true, NM_STAGE_COMPUTE,
+                                              NM_STAGE_COLOR_OUTPUT, 0u) == NM_EMIT_OK);
+                if (!env_on("NATIVE_METAL_DISABLE_FAST_SYNC")) {
+                    assert((w.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_CP_MEM_WRITE) == 0u);
+                }
+                const Ev e = finish_counts(w, start_w);
+                assert(e.flush7 == 1u && e.clean == 0u);
+            }
+
+            // H4. Zero-stage flush-only barrier (UCHE dirty, CP clean).
+            {
+                nm::pm4::IbWriter w(lim);
+                fresh_clean(w);
+                w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_UCHE_WRITE);
+                const size_t start_w = w.word_count();
+                assert(w.emit_a740_barrier(true, false, true) == NM_EMIT_OK);
+                const Ev e = finish_counts(w, start_w);
+                const bool want_clean = a750 || clean_only_on;
+                assert(e.clean == (want_clean ? 1u : 0u));
+                assert(e.flush7 == (want_clean ? 0u : 1u));
+                if (!a750 && !env_on("NATIVE_METAL_DISABLE_FAST_SYNC")) {
+                    assert(e.inv7 == 0u);
+                }
+            }
+        }
+        std::printf("PASS: Track H cd88bv A740 CACHE_CLEAN-only UCHE writeback, CP_MEM_WRITE keeps CACHE_FLUSH7\n");
+
+        // H5/H6 (cd88bv): MTLEvent signal publishes with a writeback-only barrier; the waiter
+        // (CP_WAIT_REG_MEM + full barrier) still invalidates.
+        {
+            const uint64_t as_gen = 997;
+            const uint64_t event_va = 0x0000000199710000ULL;
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(9971, NM_RES_SHADER_BINARY, 0x0000000199700000ULL, 4096, as_gen),
+                make_res(9972, NM_RES_BUFFER, event_va, 4096, as_gen),
+            };
+            NmCommandRecord bind{};
+            bind.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+            bind.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            bind.resource_start = 0;
+            bind.resource_count = 1;
+            bind.inline_args[0] = ress[0].gpu_addr.va;
+            bind.inline_args[1] = 2;
+            bind.inline_args[2] = 4;
+            bind.inline_args[3] = 0;
+            bind.inline_args[4] = 1;
+            NmCommandRecord disp{};
+            disp.opcode = NM_CMD_DISPATCH_COMPUTE;
+            disp.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            disp.inline_args[0] = 1ULL | (1ULL << 32);
+            disp.inline_args[1] = 1ULL;
+            disp.inline_args[2] = 8ULL | (8ULL << 32);
+            disp.inline_args[3] = 1ULL;
+            NmCommandRecord sig{};
+            sig.opcode = NM_CMD_SIGNAL_FENCE;
+            sig.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            sig.resource_start = 1;
+            sig.resource_count = 1;
+            sig.inline_args[0] = event_va;
+            sig.inline_args[1] = 1ULL;
+            NmCommandRecord wait{};
+            wait.opcode = NM_CMD_WAIT_FENCE;
+            wait.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            wait.resource_start = 1;
+            wait.resource_count = 1;
+            wait.inline_args[0] = event_va;
+            wait.inline_args[1] = 1ULL;
+            wait.inline_args[2] = 1ULL;
+
+            struct Pkt { uint32_t op; uint32_t ev; size_t off; };
+            auto parse_pkts = [](const uint32_t *w, size_t n) {
+                std::vector<Pkt> out;
+                size_t i = 0u;
+                while (i < n) {
+                    const uint32_t hdr = w[i];
+                    const uint32_t ty = hdr >> 28u;
+                    if (ty == 4u) {
+                        i += 1u + (hdr & 0x7Fu);
+                    } else if (ty == 7u) {
+                        const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                        const uint32_t cnt = hdr & 0x7FFFu;
+                        const uint32_t ev = (op == CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < n)
+                                                ? (w[i + 1u] & 0xFFu) : 0xFFFFFFFFu;
+                        out.push_back(Pkt{op, ev, i});
+                        i += 1u + cnt;
+                    } else {
+                        ++i;
+                    }
+                }
+                return out;
+            };
+            auto cnt_in = [](const std::vector<Pkt> &p, size_t lo, size_t hi, uint32_t op,
+                             uint32_t ev) -> uint32_t {
+                uint32_t n = 0u;
+                for (size_t k = lo; k < hi; ++k) {
+                    if (p[k].op == op && (ev == 0xFFFFFFFFu || p[k].ev == ev)) ++n;
+                }
+                return n;
+            };
+            const bool fast_sync_off_h = env_on("NATIVE_METAL_DISABLE_FAST_SYNC");
+            const bool scoped_event_off = env_on("NATIVE_METAL_DISABLE_SCOPED_EVENT_SIGNAL");
+            NmPm4EmitConfig cfg{4096, 64, 64, 16, NM_ADRENO740_CHIP_ID, 0u};
+
+            // H5. cd88bv_event_signal_flush_only (A740); H5b: A750 keeps the full barrier in every mode.
+            for (const uint32_t h5_chip : {NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+                const bool h5_a750 = (h5_chip == NM_ADRENO750_CHIP_ID);
+                NmPm4EmitConfig cfg_h5{4096, 64, 64, 16, h5_chip, 0u};
+                auto b = build_batch(as_gen, {bind, disp, sig, disp}, ress,
+                                     {NmRelocEntry{0, 0, 0, ress[0].gpu_addr.va, 4, 0}}, {}, {});
+                NmPm4SegmentedResult res{};
+                assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &cfg_h5, &res) == NM_EMIT_OK);
+                const auto pk = parse_pkts(res.words, res.word_count);
+                size_t mw = pk.size();
+                for (size_t k = 0u; k < pk.size(); ++k) {
+                    if (pk[k].op == CP_MEM_WRITE && pk[k].off + 2u < res.word_count &&
+                        res.words[pk[k].off + 1u] == static_cast<uint32_t>(event_va & 0xFFFFFFFFu) &&
+                        res.words[pk[k].off + 2u] == static_cast<uint32_t>(event_va >> 32u)) {
+                        mw = k;
+                        break;
+                    }
+                }
+                assert(mw < pk.size());
+                size_t cs = pk.size();
+                for (size_t k = mw; k-- > 0u;) {
+                    if (pk[k].op == CP_EXEC_CS) { cs = k; break; }
+                }
+                assert(cs < mw);
+                assert(mw + 1u < pk.size() && pk[mw + 1u].op == CP_WAIT_MEM_WRITES);
+                if (h5_a750) {
+                    assert(cnt_in(pk, cs, mw, CP_EVENT_WRITE7, CCU_INVALIDATE_COLOR) >= 1u);
+                }
+                if (!h5_a750 && !fast_sync_off_h && !scoped_event_off) {
+                    assert(cnt_in(pk, cs, mw, CP_EVENT_WRITE7, CACHE_INVALIDATE7) == 0u);
+                    assert(cnt_in(pk, cs, mw, CP_EVENT_WRITE7, CCU_INVALIDATE_COLOR) == 0u);
+                    assert(cnt_in(pk, cs, mw, CP_EVENT_WRITE7, CCU_INVALIDATE_DEPTH) == 0u);
+                    assert(cnt_in(pk, cs, mw, CP_WAIT_FOR_IDLE, 0xFFFFFFFFu) >= 1u);
+                } else {
+                    assert(cnt_in(pk, cs, mw, CP_EVENT_WRITE7, CACHE_INVALIDATE7) == 1u);
+                }
+                nm_pm4_a740_result_free(&res);
+            }
+
+            // H6. cd88bv_event_wait_still_invalidates
+            {
+                auto b = build_batch(as_gen, {bind, disp, wait, disp}, ress,
+                                     {NmRelocEntry{0, 0, 0, ress[0].gpu_addr.va, 4, 0}}, {}, {});
+                NmPm4SegmentedResult res{};
+                assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+                const auto pk = parse_pkts(res.words, res.word_count);
+                size_t rm = pk.size();
+                for (size_t k = 0u; k < pk.size(); ++k) {
+                    if (pk[k].op == CP_WAIT_REG_MEM) { rm = k; break; }
+                }
+                assert(rm < pk.size());
+                assert(cnt_in(pk, rm, pk.size(), CP_EVENT_WRITE7, CACHE_INVALIDATE7) >= 1u);
+                nm_pm4_a740_result_free(&res);
+            }
+
+            // H6b. signal then wait back-to-back (same submit): the wait side still invalidates
+            //      before the next dispatch.
+            {
+                auto b = build_batch(as_gen, {bind, disp, sig, wait, disp}, ress,
+                                     {NmRelocEntry{0, 0, 0, ress[0].gpu_addr.va, 4, 0}}, {}, {});
+                NmPm4SegmentedResult res{};
+                assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+                const auto pk = parse_pkts(res.words, res.word_count);
+                size_t rm = pk.size();
+                for (size_t k = 0u; k < pk.size(); ++k) {
+                    if (pk[k].op == CP_WAIT_REG_MEM) { rm = k; break; }
+                }
+                assert(rm < pk.size());
+                size_t next_cs = pk.size();
+                for (size_t k = rm; k < pk.size(); ++k) {
+                    if (pk[k].op == CP_EXEC_CS) { next_cs = k; break; }
+                }
+                assert(next_cs < pk.size());
+                assert(cnt_in(pk, rm, next_cs, CP_EVENT_WRITE7, CACHE_INVALIDATE7) >= 1u);
+                nm_pm4_a740_result_free(&res);
+            }
+
+            // H7. cd88bv_barrier_origin_counts: with NATIVE_METAL_LOG_FAST_SYNC=1 every zero-stage
+            // barrier and every UCHE invalidate/flush event is attributed to its emit site.
+            if (env_on("NATIVE_METAL_LOG_FAST_SYNC")) {
+                using nm::pm4::NmBarrierOrigin;
+                constexpr size_t kN = static_cast<size_t>(NmBarrierOrigin::Count);
+                struct Snap { uint64_t zero[kN]; uint64_t inv7[kN]; };
+                auto snap = []() {
+                    Snap sn{};
+                    nm::pm4::fast_sync_origin_counts(sn.zero, sn.inv7);
+                    return sn;
+                };
+                auto idx = [](NmBarrierOrigin o) { return static_cast<size_t>(o); };
+                {
+                    nm::pm4::IbWriter w;
+                    assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+                    assert(w.barrier_origin() == NmBarrierOrigin::Other);
+                    // Dirty UCHE so the barrier cannot coalesce to zero packets.
+                    const uint32_t cs_pl[4] = {0u, 1u, 1u, 1u};
+                    assert(w.emit_pkt7(CP_EXEC_CS, cs_pl, 4u) == NM_EMIT_OK);
+                    const Snap a = snap();
+                    {
+                        nm::pm4::BarrierOriginScope scope(w, NmBarrierOrigin::A2dBlit);
+                        assert(w.barrier_origin() == NmBarrierOrigin::A2dBlit);
+                        assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+                    }
+                    assert(w.barrier_origin() == NmBarrierOrigin::Other);
+                    const Snap b = snap();
+                    assert(w.emit_pkt7(CP_EXEC_CS, cs_pl, 4u) == NM_EMIT_OK);
+                    assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+                    const Snap c = snap();
+                    assert(b.zero[idx(NmBarrierOrigin::A2dBlit)] - a.zero[idx(NmBarrierOrigin::A2dBlit)] == 1u);
+                    assert(b.inv7[idx(NmBarrierOrigin::A2dBlit)] - a.inv7[idx(NmBarrierOrigin::A2dBlit)] >= 1u);
+                    if (!fast_sync_off_h) {
+                        assert(b.inv7[idx(NmBarrierOrigin::A2dBlit)] - a.inv7[idx(NmBarrierOrigin::A2dBlit)] == 1u);
+                    }
+                    assert(c.zero[idx(NmBarrierOrigin::Other)] - b.zero[idx(NmBarrierOrigin::Other)] == 1u);
+                    assert(c.zero[idx(NmBarrierOrigin::A2dBlit)] == b.zero[idx(NmBarrierOrigin::A2dBlit)]);
+                    // Nested scopes restore the outer origin.
+                    {
+                        nm::pm4::BarrierOriginScope outer(w, NmBarrierOrigin::GmemPass);
+                        {
+                            nm::pm4::BarrierOriginScope inner(w, NmBarrierOrigin::MipGen);
+                            assert(w.barrier_origin() == NmBarrierOrigin::MipGen);
+                        }
+                        assert(w.barrier_origin() == NmBarrierOrigin::GmemPass);
+                    }
+                    assert(w.barrier_origin() == NmBarrierOrigin::Other);
+                }
+                {
+                    // Dispatch first: NM_DIRTY_CP_MEM_WRITE must be clean at the signal, otherwise CACHE_FLUSH7 is kept by design.
+                    auto b = build_batch(as_gen, {bind, disp, sig, disp}, ress,
+                                         {NmRelocEntry{0, 0, 0, ress[0].gpu_addr.va, 4, 0}}, {}, {});
+                    const Snap a = snap();
+                    NmPm4SegmentedResult res{};
+                    assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+                    const Snap z = snap();
+                    nm_pm4_a740_result_free(&res);
+                    assert(z.zero[idx(NmBarrierOrigin::EventSignal)] - a.zero[idx(NmBarrierOrigin::EventSignal)] >= 1u);
+                    if (clean_only_on && !scoped_event_off) {
+                        assert(z.inv7[idx(NmBarrierOrigin::EventSignal)] == a.inv7[idx(NmBarrierOrigin::EventSignal)]);
+                    }
+                }
+            }
+        }
+        std::printf("PASS: Track H cd88bv MTLEvent signal writeback-only, wait still invalidates\n");
+    }
+    // Regression test (#503): >256 MiB / 573 MB SSBO descriptor must clamp 27-bit texel count so
+    // A6XX_TEX_MEMOBJ_1.HEIGHT (13-bit, max 8191) never overflows or wraps to a small count.
+    {
+        uint32_t desc[16]{};
+        const uint64_t big_sz = 573726720ULL;
+        assert(nm_a740_pack_buffer_descriptor(0x180000000ULL, big_sz, desc) == NM_EMIT_OK);
+        const uint32_t w15 = desc[1] & 0x7FFFu;
+        const uint32_t h13 = (desc[1] >> 15u) & 0x1FFFu;
+        const uint32_t unpacked_elems = w15 | (h13 << 15u);
+        assert(unpacked_elems == 0x07FFFFFFu);
+        assert((desc[1] >> 28u) == 0u);
+        const uint64_t unpacked_sz =
+            (static_cast<uint64_t>(desc[7]) | (static_cast<uint64_t>(desc[8]) << 26u)) >> 6u;
+        assert(unpacked_sz == big_sz);
+        std::printf("PASS: nm_a740_pack_buffer_descriptor 573MB clamp (no HEIGHT bitfield wrap)\n");
+    }
+
+    // Regression test: In-pass SYSMEM NM_CMD_BARRIER (fb_fetch_only=1) routes to slim
+    // emit_a740_fb_fetch_barrier (no CCU_INVALIDATE_COLOR, 1 WFI, dirty-gated coalescing).
+    {
+        const uint64_t as_gen = 99;
+        const bool fast_sync = nm::pm4::IbWriter::fast_sync_enabled();
+        for (const uint32_t chip_id : {NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(9100, NM_RES_TEXTURE_2D, 0x0000000190000000ULL, 256ULL * 4ULL * 256ULL, as_gen,
+                         NM_FMT_BGRA8_UNORM, 256, 256, 1024, NM_LAYOUT_LINEAR),
+                make_res(9101, NM_RES_SHADER_BINARY, 0x0000000190200000ULL, 4096, as_gen),
+                make_res(9102, NM_RES_SHADER_BINARY, 0x0000000190210000ULL, 4096, as_gen),
+            };
+            NmRenderPassBeginPayload rp{};
+            rp.render_width = 256;
+            rp.render_height = 256;
+            rp.color_count = 1;
+            rp.sample_count = 1;
+            rp.render_mode = NM_RENDER_MODE_SYSMEM;
+            rp.colors[0].va = ress[0].gpu_addr.va;
+            rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
+            rp.colors[0].width = 256;
+            rp.colors[0].height = 256;
+            rp.colors[0].stride_bytes = 1024;
+            rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+            rp.colors[0].layout = NM_LAYOUT_LINEAR;
+            rp.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+            rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+
+            NmRenderPipelinePayload pso{};
+            pso.vs_va = ress[1].gpu_addr.va;
+            pso.fs_va = ress[2].gpu_addr.va;
+            pso.vs_constlen_vec4s = 4;
+            pso.fs_constlen_vec4s = 4;
+            pso.vs_instrlen = 2;
+            pso.fs_instrlen = 2;
+            pso.vs_full_regs = 2;
+            pso.fs_full_regs = 2;
+            pso.vpc_stride = 4;
+            pso.pos_loc = 0;
+            pso.psize_loc = 255;
+            pso.vs_out_count = 1;
+            pso.ps_ij_persp_pixel_regid = 0xFC;
+            pso.sample_count = 1;
+            pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+            pso.color_write_mask = 0xFu;
+
+            std::vector<uint8_t> pl(sizeof(rp));
+            std::memcpy(pl.data(), &rp, sizeof(rp));
+            while (pl.size() % 8u != 0u) pl.push_back(0u);
+            const uint32_t pso_off = static_cast<uint32_t>(pl.size());
+            pl.resize(pso_off + sizeof(pso));
+            std::memcpy(pl.data() + pso_off, &pso, sizeof(pso));
+
+            NmCommandRecord bp{};
+            bp.opcode = NM_CMD_BEGIN_PASS;
+            bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bp.pass_id = 1;
+            bp.resource_start = 0;
+            bp.resource_count = 1;
+            bp.payload_bytes = static_cast<uint32_t>(sizeof(rp));
+            bp.inline_args[0] = 1;
+            bp.inline_args[1] = 1;
+
+            NmCommandRecord bind_pso{};
+            bind_pso.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            bind_pso.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bind_pso.pass_id = 1;
+            bind_pso.resource_start = 1;
+            bind_pso.resource_count = 2;
+            bind_pso.payload_offset = pso_off;
+            bind_pso.payload_bytes = static_cast<uint32_t>(sizeof(pso));
+
+            NmCommandRecord draw{};
+            draw.opcode = NM_CMD_DRAW_PRIMITIVES;
+            draw.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            draw.pass_id = 1;
+            draw.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+            draw.inline_args[1] = 3ULL << 32u;
+            draw.inline_args[2] = 1ULL;
+
+            NmCommandRecord fbf_bar{};
+            fbf_bar.opcode = NM_CMD_BARRIER;
+            fbf_bar.flags = NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+            fbf_bar.pass_id = 1;
+            fbf_bar.inline_args[0] = 1ULL; // fb_fetch_only
+            fbf_bar.inline_args[1] = 0ULL;
+
+            NmCommandRecord ep{};
+            ep.opcode = NM_CMD_END_PASS;
+            ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ep.pass_id = 1;
+            ep.inline_args[0] = 1;
+
+            auto batch = build_batch(as_gen, {bp, bind_pso, draw, fbf_bar, fbf_bar, draw, ep}, ress, {}, {}, pl);
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = chip_id;
+            nm::pm4::SegmentedBatch sb{};
+            assert(nm::pm4::emit_command_batch(batch.data(), batch.size(), as_gen, lim, sb) == NM_EMIT_OK);
+
+            // Inspect packets strictly between Draw #0 and Draw #1.
+            uint32_t draw_seen = 0u;
+            uint32_t ccu_clean_c = 0u, ccu_inv_c = 0u, res_clean = 0u, uche_clean = 0u, uche_inv = 0u, wfis = 0u;
+            for (uint32_t i = 0; i < sb.words.size();) {
+                const uint32_t hdr = sb.words[i];
+                const uint32_t type = hdr >> 28u;
+                const uint32_t cnt = (type == 4u) ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
+                if (type == 7u) {
+                    const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                    if (op == CP_DRAW_INDX_OFFSET) {
+                        draw_seen++;
+                    } else if (draw_seen == 1u) {
+                        if (op == CP_WAIT_FOR_IDLE) wfis++;
+                        else if (op == CP_EVENT_WRITE7 && cnt >= 1u) {
+                            const uint32_t ev = sb.words[i + 1u] & 0xFFu;
+                            if (ev == CCU_CLEAN_COLOR) ccu_clean_c++;
+                            else if (ev == CCU_INVALIDATE_COLOR) ccu_inv_c++;
+                            else if (ev == CCU_RESOLVE_CLEAN) res_clean++;
+                            else if (ev == CACHE_CLEAN || ev == CACHE_FLUSH7) uche_clean++;
+                            else if (ev == CACHE_INVALIDATE7) uche_inv++;
+                        }
+                    }
+                }
+                i += 1u + cnt;
+            }
+            assert(draw_seen == 2u);
+            if (fast_sync) {
+                assert(ccu_clean_c == 1u && "Back-to-back FB-fetch barrier must coalesce to 1 CCU_CLEAN_COLOR");
+                assert(ccu_inv_c == 0u && "In-pass SYSMEM FB-fetch barrier must NOT wipe 3 MiB Color CCU");
+                assert(res_clean == 0u && "Blit cache not dirty -> no CCU_RESOLVE_CLEAN");
+                assert(uche_clean == 0u && "UCHE not dirty -> no CACHE_CLEAN");
+                assert(uche_inv == 1u);
+                assert(wfis == 1u && "Slim unified FB-fetch barrier must use 1 WFI");
+            }
+        }
+        std::printf("PASS: In-pass SYSMEM NM_CMD_BARRIER dispatches to slim 1-WFI emit_a740_fb_fetch_barrier\n");
+    }
+
+    // Unit test: sysmem_mrt_dirty_mask_ skips redundant zeroed MRT writes and resets across
+    // segment, GMEM preamble, IB2, raw-words, and scratch boundaries.
+    {
+        auto count_reg_writes = [](const std::vector<uint32_t> &words, uint32_t start_word, uint32_t target_reg) -> uint32_t {
+            uint32_t count = 0u;
+            for (uint32_t i = start_word; i < words.size();) {
+                const uint32_t hdr = words[i];
+                const uint32_t type = hdr >> 28u;
+                if (type == 4u) {
+                    const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+                    const uint32_t cnt = hdr & 0x7Fu;
+                    if (target_reg >= reg && target_reg < reg + cnt) count++;
+                    i += 1u + cnt;
+                } else if (type == 7u) {
+                    const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                    const uint32_t cnt = hdr & 0x7FFFu;
+                    if (op == CP_CONTEXT_REG_BUNCH) {
+                        for (uint32_t k = 0u; k + 1u < cnt; k += 2u) {
+                            if (words[i + 1u + k] == target_reg) count++;
+                        }
+                    }
+                    i += 1u + cnt;
+                } else {
+                    assert(false);
+                }
+            }
+            return count;
+        };
+
+        auto make_sysmem_rp = [](uint32_t color_count, bool with_ds, uint32_t layers = 1u) {
+            NmRenderPassBeginPayload rp{};
+            rp.render_width = 128;
+            rp.render_height = 128;
+            rp.color_count = color_count;
+            rp.sample_count = 1;
+            rp.render_mode = NM_RENDER_MODE_SYSMEM;
+            rp.reserved = layers;
+            for (uint32_t c = 0; c < color_count; ++c) {
+                rp.colors[c].va = 0x00000001A0000000ULL + static_cast<uint64_t>(c) * 0x100000ULL;
+                rp.colors[c].size_bytes = 128ULL * 4ULL * 128ULL;
+                rp.colors[c].width = 128;
+                rp.colors[c].height = 128;
+                rp.colors[c].stride_bytes = 512;
+                rp.colors[c].pixel_format = NM_FMT_BGRA8_UNORM;
+                rp.colors[c].layout = NM_LAYOUT_LINEAR;
+                rp.colors[c].load_action = NM_LOAD_ACTION_LOAD;
+                rp.colors[c].store_action = NM_STORE_ACTION_STORE;
+            }
+            if (with_ds) {
+                NmA740Tiled63Layout ds_t{};
+                assert(nm_a740_compute_tiled63_layout(128, 128, NM_FMT_DEPTH32_FLOAT, 1, 1, &ds_t) == NM_EMIT_OK);
+                rp.has_depth_stencil = 1;
+                rp.depth_stencil.va = 0x00000001A1000000ULL;
+                rp.depth_stencil.size_bytes = ds_t.total_bo_bytes;
+                rp.depth_stencil.width = 128;
+                rp.depth_stencil.height = 128;
+                rp.depth_stencil.stride_bytes = ds_t.pixel_pitch;
+                rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+                rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+                rp.depth_stencil.load_action = NM_LOAD_ACTION_LOAD;
+                rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+            }
+            return rp;
+        };
+
+        const uint32_t reg_mrt0 = RB_MRT_BUF_INFO(A7XX, 0, .dword = 0u).reg;
+        const uint32_t reg_mrt1 = RB_MRT_BUF_INFO(A7XX, 1, .dword = 0u).reg;
+        const uint32_t reg_mrt2 = RB_MRT_BUF_INFO(A7XX, 2, .dword = 0u).reg;
+
+        nm::pm4::IbLimits lim{};
+        lim.emit_ib1_preamble = false;
+        nm::pm4::IbWriter w(lim);
+        assert(w.ensure_budget(4096u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        assert(w.sysmem_mrt_dirty_mask() == 0xFFu);
+
+        const bool mrt_skip_off = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_MRT_SKIP");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        // Pass 1 (1-MRT + DS, full begin): writes MRT0 and zeroes MRT1..7 -> mask becomes 0x01 (or stays 0xFF when disabled).
+        const uint32_t p1_start = w.word_count();
+        assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(w, make_sysmem_rp(1u, true), nullptr, 0u, false) == NM_EMIT_OK);
+        assert(w.sysmem_mrt_dirty_mask() == (mrt_skip_off ? 0xFFu : 0x01u));
+
+        // Pass 2 (1-MRT + DS, full begin): writes MRT0 and skips already-zeroed MRT1..7!
+        const uint32_t p2_start = w.word_count();
+        assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(w, make_sysmem_rp(1u, true), nullptr, 0u, false) == NM_EMIT_OK);
+        assert(w.sysmem_mrt_dirty_mask() == (mrt_skip_off ? 0xFFu : 0x01u));
+
+        // Pass 3 (2-MRT + DS): writes MRT0 + MRT1 -> mask becomes 0x03.
+        assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(w, make_sysmem_rp(2u, true), nullptr, 0u, false) == NM_EMIT_OK);
+        assert(w.sysmem_mrt_dirty_mask() == (mrt_skip_off ? 0xFFu : 0x03u));
+
+        // Pass 4 (1-MRT + DS): writes MRT0, zeroes ONLY MRT1 (dirty), skips MRT2..7!
+        const uint32_t p4_start = w.word_count();
+        assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(w, make_sysmem_rp(1u, true), nullptr, 0u, false) == NM_EMIT_OK);
+        assert(w.sysmem_mrt_dirty_mask() == (mrt_skip_off ? 0xFFu : 0x01u));
+
+        // Mandatory safety resets:
+        // a) emit_raw_words resets mask to 0xFF
+        const uint32_t nop_word = pm4_pkt7_hdr(static_cast<uint8_t>(CP_NOP), 0u);
+        assert(w.emit_raw_words(&nop_word, 1u) == NM_EMIT_OK);
+        assert(w.sysmem_mrt_dirty_mask() == 0xFFu);
+        w.set_sysmem_mrt_dirty_mask(0x01u);
+
+        // b) emit_ib2_call resets mask to 0xFF
+        uint32_t ib2_off = 0u;
+        assert(w.append_ib2_block(&nop_word, 1u, &ib2_off) == NM_EMIT_OK);
+        assert(w.emit_ib2_call(ib2_off, 1u) == NM_EMIT_OK);
+        assert(w.sysmem_mrt_dirty_mask() == 0xFFu);
+        w.set_sysmem_mrt_dirty_mask(0x01u);
+
+        // c) emit_gmem_pass_preamble resets mask to 0xFF
+        const auto gmem_rp = make_sysmem_rp(1u, false);
+        NmA740GmemTilePlan gplan{};
+        assert(nm_a740_plan_gmem_tiles_mrt(&gmem_rp, nullptr, 0u, &gplan) == NM_EMIT_OK);
+        assert(nm::pm4::emit_gmem_pass_preamble(w, gmem_rp, gplan) == NM_EMIT_OK);
+        assert(w.sysmem_mrt_dirty_mask() == 0xFFu);
+
+        nm::pm4::SegmentedBatch sb{};
+        assert(w.finish(sb) == NM_EMIT_OK);
+
+        // Verify Pass 1 wrote MRT0/1/2, Pass 2 wrote MRT0 and skipped MRT1/2, Pass 4 zeroed MRT1 and skipped MRT2.
+        std::vector<uint32_t> p1_words(sb.words.begin() + p1_start, sb.words.begin() + p2_start);
+        assert(count_reg_writes(p1_words, 0u, reg_mrt0) == 1u);
+        assert(count_reg_writes(p1_words, 0u, reg_mrt1) == 1u);
+        assert(count_reg_writes(p1_words, 0u, reg_mrt2) == 1u);
+        const uint32_t p3_start_approx = p4_start;
+        // Slice Pass 2 strictly: re-check directly using a clean sub-slice.
+        {
+            nm::pm4::IbWriter w2(lim);
+            assert(w2.ensure_budget(4096u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(w2, make_sysmem_rp(1u, true), nullptr, 0u, false) == NM_EMIT_OK);
+            const uint32_t s2 = w2.word_count();
+            assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(w2, make_sysmem_rp(1u, true), nullptr, 0u, false) == NM_EMIT_OK);
+            const uint32_t e2 = w2.word_count();
+            assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(w2, make_sysmem_rp(2u, true), nullptr, 0u, false) == NM_EMIT_OK);
+            const uint32_t s4 = w2.word_count();
+            assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(w2, make_sysmem_rp(1u, true), nullptr, 0u, false) == NM_EMIT_OK);
+            const uint32_t e4 = w2.word_count();
+            nm::pm4::SegmentedBatch sb2{};
+            assert(w2.finish(sb2) == NM_EMIT_OK);
+            std::vector<uint32_t> sl2(sb2.words.begin() + s2, sb2.words.begin() + e2);
+            std::vector<uint32_t> sl4(sb2.words.begin() + s4, sb2.words.begin() + e4);
+            assert(count_reg_writes(sl2, 0u, reg_mrt0) == 1u);
+            assert(count_reg_writes(sl2, 0u, reg_mrt1) == (mrt_skip_off ? 1u : 0u));
+            assert(count_reg_writes(sl2, 0u, reg_mrt2) == (mrt_skip_off ? 1u : 0u));
+            assert(count_reg_writes(sl4, 0u, reg_mrt0) == 1u);
+            assert(count_reg_writes(sl4, 0u, reg_mrt1) == 1u);
+            assert(count_reg_writes(sl4, 0u, reg_mrt2) == (mrt_skip_off ? 1u : 0u));
+        }
+        (void)p3_start_approx;
+
+        // d) reset_scratch resets mask to 0xFF and invalidates fast chain
+        nm::pm4::IbWriter sw;
+        sw.set_sysmem_mrt_dirty_mask(0x01u);
+        sw.set_sysmem_fast_chain(true, 123u);
+        sw.reset_scratch(NM_ADRENO740_CHIP_ID, 256u);
+        assert(sw.sysmem_mrt_dirty_mask() == 0xFFu);
+        assert(!sw.sysmem_fast_chain());
+
+        // e) open_segment (segment split) resets mask to 0xFF and invalidates fast chain
+        nm::pm4::IbLimits split_lim{};
+        split_lim.emit_ib1_preamble = false;
+        split_lim.max_dwords_per_ib = 64u;
+        nm::pm4::IbWriter split_w(split_lim);
+        assert(split_w.ensure_budget(32u, 0u, 0u, NM_IB_SEG_CONTAINS_COMPUTE) == NM_EMIT_OK);
+        split_w.set_sysmem_mrt_dirty_mask(0x01u);
+        split_w.set_sysmem_fast_chain(true, 456u);
+        for (uint32_t k = 0; k < 20u; ++k) {
+            assert(split_w.emit_pkt7(CP_NOP, nullptr, 0u) == NM_EMIT_OK);
+        }
+        assert(split_w.ensure_budget(50u, 0u, 0u, NM_IB_SEG_CONTAINS_COMPUTE) == NM_EMIT_OK);
+        assert(split_w.segment_count() == 2u);
+        assert(split_w.sysmem_mrt_dirty_mask() == 0xFFu);
+        assert(!split_w.sysmem_fast_chain());
+        std::printf("PASS: sysmem_mrt_dirty_mask_ skips redundant MRT writes and resets on all boundaries\n");
+    }
+
+    // Unit test: sysmem_fast_chain_ triggers on consecutive 1x single-MRT color-only non-layered
+    // SYSMEM passes (with exact UBWC4 VAs & ROF tracking) and invalidates on compute/blit/layered/clear/IB2.
+    {
+        auto count_pkt7 = [](const std::vector<uint32_t> &words, uint32_t start, uint32_t end,
+                             uint32_t target_op, uint32_t target_ev = 0xFFFFu) -> uint32_t {
+            uint32_t count = 0u;
+            for (uint32_t i = start; i < end;) {
+                const uint32_t hdr = words[i];
+                const uint32_t type = hdr >> 28u;
+                const uint32_t cnt = (type == 4u) ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
+                if (type == 7u) {
+                    const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                    if (op == target_op) {
+                        if (target_ev == 0xFFFFu) count++;
+                        else if (cnt >= 1u && (words[i + 1u] & 0xFFu) == target_ev) count++;
+                    }
+                }
+                i += 1u + cnt;
+            }
+            return count;
+        };
+        auto find_reg_in_slice = [](const std::vector<uint32_t> &words, uint32_t start, uint32_t end,
+                                    uint32_t target_reg, uint32_t *out_val) -> uint32_t {
+            uint32_t count = 0u;
+            for (uint32_t i = start; i < end;) {
+                const uint32_t hdr = words[i];
+                const uint32_t type = hdr >> 28u;
+                if (type == 4u) {
+                    const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+                    const uint32_t cnt = hdr & 0x7Fu;
+                    if (target_reg >= reg && target_reg < reg + cnt) {
+                        if (out_val) *out_val = words[i + 1u + (target_reg - reg)];
+                        count++;
+                    }
+                    i += 1u + cnt;
+                } else if (type == 7u) {
+                    const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                    const uint32_t cnt = hdr & 0x7FFFu;
+                    if (op == CP_CONTEXT_REG_BUNCH) {
+                        for (uint32_t k = 0u; k + 1u < cnt; k += 2u) {
+                            if (words[i + 1u + k] == target_reg) {
+                                if (out_val) *out_val = words[i + 1u + k + 1u];
+                                count++;
+                            }
+                        }
+                    }
+                    i += 1u + cnt;
+                } else {
+                    assert(false);
+                }
+            }
+            return count;
+        };
+
+        NmA740Ubwc4Layout ubwc{};
+        assert(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_BGRA8_UNORM, 1, 1, 1, &ubwc) == NM_EMIT_OK);
+
+        auto make_1mrt_rp = [&](uint64_t va, bool use_ubwc, uint32_t load_action, uint32_t layers) {
+            NmRenderPassBeginPayload rp{};
+            rp.render_width = 256;
+            rp.render_height = 256;
+            rp.color_count = 1;
+            rp.sample_count = 1;
+            rp.render_mode = NM_RENDER_MODE_SYSMEM;
+            rp.reserved = layers;
+            rp.colors[0].va = va;
+            rp.colors[0].width = 256;
+            rp.colors[0].height = 256;
+            rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+            rp.colors[0].load_action = load_action;
+            rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+            if (use_ubwc) {
+                rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+                rp.colors[0].stride_bytes = ubwc.pixel_pitch;
+                rp.colors[0].size_bytes = ubwc.total_bo_bytes;
+            } else {
+                rp.colors[0].layout = NM_LAYOUT_LINEAR;
+                rp.colors[0].stride_bytes = 1024;
+                rp.colors[0].size_bytes = 256ULL * 1024ULL;
+            }
+            return rp;
+        };
+
+        const uint32_t gras_sc_reg = GRAS_SC_CNTL(A7XX, .dword = 0u).reg;
+        const uint32_t mrt0_base_lo_reg = pack_A6XX_RB_MRT_BASE(0, {.qword = 0u}).reg;
+        const uint32_t cflag0_lo_reg = pack_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(0, {.qword = 0u}).reg;
+        const uint32_t expected_gras_no_flush = static_cast<uint32_t>(GRAS_SC_CNTL(
+            A7XX, .single_prim_mode = NO_FLUSH, .raster_mode = TYPE_TILED,
+            .raster_direction = LR_TB, .sequenced_thread_distribution = DIST_SCREEN_COORD,
+            .ccusinglecachelinesize = 2).value);
+        const uint32_t expected_gras_rof_a740 = static_cast<uint32_t>(GRAS_SC_CNTL(
+            A7XX, .single_prim_mode = FLUSH_PER_OVERLAP, .raster_mode = TYPE_TILED,
+            .raster_direction = LR_TB, .sequenced_thread_distribution = DIST_SCREEN_COORD,
+            .ccusinglecachelinesize = 2).value);
+        const uint32_t expected_gras_rof_a750 = static_cast<uint32_t>(GRAS_SC_CNTL(
+            A7XX, .single_prim_mode = FLUSH_PER_OVERLAP_AND_OVERWRITE, .raster_mode = TYPE_TILED,
+            .raster_direction = LR_TB, .sequenced_thread_distribution = DIST_SCREEN_COORD,
+            .ccusinglecachelinesize = 2).value);
+
+        const bool fc_off = []() {
+            const char *e1 = std::getenv("NATIVE_METAL_DISABLE_SYSMEM_FAST_CHAIN");
+            const char *e2 = std::getenv("NATIVE_METAL_DISABLE_MRT_SKIP");
+            return (e1 && e1[0] != '\0' && e1[0] != '0') || (e2 && e2[0] != '\0' && e2[0] != '0');
+        }();
+        for (const uint32_t chip_id : {NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+            nm::pm4::IbLimits lim{};
+            lim.emit_ib1_preamble = false;
+            lim.chip_id = chip_id;
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(8192u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+
+            // Pass 1 (full SYSMEM begin): arms fast chain (unless disabled by kill-switch).
+            const uint32_t p1_s = w.word_count();
+            assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(
+                       w, make_1mrt_rp(0x00000001B0000000ULL, false, NM_LOAD_ACTION_LOAD, 1u),
+                       nullptr, 0u, false) == NM_EMIT_OK);
+            const uint32_t p1_e = w.word_count();
+            assert(w.sysmem_fast_chain() == !fc_off);
+            const uint32_t p1_end_s = w.word_count();
+            assert(nm::pm4::emit_sysmem_render_pass_end(w) == NM_EMIT_OK);
+            const uint32_t p1_end_e = w.word_count();
+
+            // Pass 2 (consecutive 1x 1-MRT UBWC4, ROF=false): fast-chains with exact UBWC4 VAs!
+            const uint64_t ubwc_va = 0x00000001B1000000ULL;
+            const uint32_t p2_s = w.word_count();
+            assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(
+                       w, make_1mrt_rp(ubwc_va, true, NM_LOAD_ACTION_LOAD, 1u),
+                       nullptr, 0u, false) == NM_EMIT_OK);
+            const uint32_t p2_e = w.word_count();
+            assert(w.sysmem_fast_chain() == !fc_off);
+
+            // Pass 3 (ROF=true): fast-chains AND emits GRAS_SC_CNTL = FLUSH_PER_OVERLAP_AND_OVERWRITE!
+            const uint32_t p3_s = w.word_count();
+            assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(
+                       w, make_1mrt_rp(0x00000001B2000000ULL, false, NM_LOAD_ACTION_LOAD, 1u),
+                       nullptr, 0u, true) == NM_EMIT_OK);
+            const uint32_t p3_e = w.word_count();
+            assert(w.sysmem_fast_chain() == !fc_off);
+
+            // Pass 4 (ROF=false): fast-chains AND restores GRAS_SC_CNTL = NO_FLUSH!
+            const uint32_t p4_s = w.word_count();
+            assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(
+                       w, make_1mrt_rp(0x00000001B3000000ULL, false, NM_LOAD_ACTION_LOAD, 1u),
+                       nullptr, 0u, false) == NM_EMIT_OK);
+            const uint32_t p4_e = w.word_count();
+            assert(w.sysmem_fast_chain() == !fc_off);
+
+            // Guard (c): Clear pass (A2D on A740, generic clear on A750) MUST NOT fast-chain!
+            const uint32_t pclr_s = w.word_count();
+            assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(
+                       w, make_1mrt_rp(ubwc_va, true, NM_LOAD_ACTION_CLEAR, 1u),
+                       nullptr, 0u, false) == NM_EMIT_OK);
+            const uint32_t pclr_e = w.word_count();
+            assert(w.sysmem_fast_chain() == !fc_off);
+
+            // Guard (b): Layered pass (reserved = 2) MUST NOT fast-chain and MUST leave fast-chain disarmed!
+            const uint32_t play_s = w.word_count();
+            assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(
+                       w, make_1mrt_rp(0x00000001B4000000ULL, false, NM_LOAD_ACTION_LOAD, 2u),
+                       nullptr, 0u, false) == NM_EMIT_OK);
+            const uint32_t play_e = w.word_count();
+            assert(!w.sysmem_fast_chain());
+
+            // Re-arm and verify Guard (f) packet invalidations: compute, blit, non-direct marker, IB2.
+            assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(
+                       w, make_1mrt_rp(0x00000001B5000000ULL, false, NM_LOAD_ACTION_LOAD, 1u),
+                       nullptr, 0u, false) == NM_EMIT_OK);
+            assert(w.sysmem_fast_chain() == !fc_off);
+            const uint32_t cs_pl[4] = {0u, 1u, 1u, 1u};
+            assert(w.emit_pkt7(CP_EXEC_CS, cs_pl, 4u) == NM_EMIT_OK);
+            assert(!w.sysmem_fast_chain());
+
+            w.set_sysmem_fast_chain(true, expected_gras_no_flush);
+            const uint32_t blit_w = 0u;
+            assert(w.emit_pkt7(CP_BLIT, &blit_w, 1u) == NM_EMIT_OK);
+            assert(!w.sysmem_fast_chain());
+
+            w.set_sysmem_fast_chain(true, expected_gras_no_flush);
+            const uint32_t mk_blit = A6XX_CP_SET_MARKER_0_MODE(RM6_BLIT2DSCALE);
+            assert(w.emit_pkt7(CP_SET_MARKER, &mk_blit, 1u) == NM_EMIT_OK);
+            assert(!w.sysmem_fast_chain());
+
+            w.set_sysmem_fast_chain(true, expected_gras_no_flush);
+            const uint32_t mk_direct = A6XX_CP_SET_MARKER_0_MODE(RM6_DIRECT_RENDER);
+            assert(w.emit_pkt7(CP_SET_MARKER, &mk_direct, 1u) == NM_EMIT_OK);
+            assert(w.sysmem_fast_chain());
+
+            const uint32_t nop_w = pm4_pkt7_hdr(static_cast<uint8_t>(CP_NOP), 0u);
+            uint32_t ib2_off = 0u;
+            assert(w.append_ib2_block(&nop_w, 1u, &ib2_off) == NM_EMIT_OK);
+            assert(w.emit_ib2_call(ib2_off, 1u) == NM_EMIT_OK);
+            assert(!w.sysmem_fast_chain());
+
+            nm::pm4::SegmentedBatch sb{};
+            assert(w.finish(sb) == NM_EMIT_OK);
+
+            // Pass 1 full begin emitted RM6_DIRECT_RENDER + LRZ_Q_CACHE_INVALIDATE; its end skipped CP_SKIP_IB2_ENABLE_GLOBAL.
+            assert(count_pkt7(sb.words, p1_s, p1_e, CP_SET_MARKER) == 1u);
+            assert(count_pkt7(sb.words, p1_s, p1_e, CP_EVENT_WRITE7, LRZ_Q_CACHE_INVALIDATE) == 1u);
+            assert(count_pkt7(sb.words, p1_end_s, p1_end_e, CP_SKIP_IB2_ENABLE_GLOBAL) == (fc_off ? 1u : 0u));
+
+            // Pass 2 fast-chained (or full when disabled): exact UBWC VAs in both modes!
+            if (!fc_off) {
+                assert((p1_e - p1_s) > (p2_e - p2_s) + 60u);
+                assert(count_pkt7(sb.words, p2_s, p2_e, CP_SET_MARKER) == 0u);
+                assert(count_pkt7(sb.words, p2_s, p2_e, CP_EVENT_WRITE7, LRZ_Q_CACHE_INVALIDATE) == 0u);
+                assert(find_reg_in_slice(sb.words, p2_s, p2_e, gras_sc_reg, nullptr) == 0u);
+            } else {
+                assert(count_pkt7(sb.words, p2_s, p2_e, CP_SET_MARKER) == 1u);
+            }
+            uint32_t mrt0_lo = 0u, mrt0_hi = 0u, flag0_lo = 0u, flag0_hi = 0u;
+            assert(find_reg_in_slice(sb.words, p2_s, p2_e, mrt0_base_lo_reg, &mrt0_lo) == 1u);
+            assert(find_reg_in_slice(sb.words, p2_s, p2_e, mrt0_base_lo_reg + 1u, &mrt0_hi) == 1u);
+            assert(find_reg_in_slice(sb.words, p2_s, p2_e, cflag0_lo_reg, &flag0_lo) == 1u);
+            assert(find_reg_in_slice(sb.words, p2_s, p2_e, cflag0_lo_reg + 1u, &flag0_hi) == 1u);
+            const uint64_t got_pixel_va = static_cast<uint64_t>(mrt0_lo) | (static_cast<uint64_t>(mrt0_hi) << 32u);
+            const uint64_t got_flag_va = static_cast<uint64_t>(flag0_lo) | (static_cast<uint64_t>(flag0_hi) << 32u);
+            assert(got_pixel_va == ubwc_va + ubwc.pixel_offset);
+            assert(got_flag_va == ubwc_va);
+
+            // Pass 3 & 4: ROF toggle updates GRAS_SC_CNTL accurately while staying fast-chained.
+            uint32_t g3 = 0u, g4 = 0u;
+            assert(count_pkt7(sb.words, p3_s, p3_e, CP_SET_MARKER) == (fc_off ? 1u : 0u));
+            assert(find_reg_in_slice(sb.words, p3_s, p3_e, gras_sc_reg, &g3) == 1u);
+            assert(g3 == (chip_id == NM_ADRENO750_CHIP_ID ? expected_gras_rof_a750 : expected_gras_rof_a740));
+            assert(count_pkt7(sb.words, p4_s, p4_e, CP_SET_MARKER) == (fc_off ? 1u : 0u));
+            assert(find_reg_in_slice(sb.words, p4_s, p4_e, gras_sc_reg, &g4) == 1u);
+            assert(g4 == expected_gras_no_flush);
+
+            // Clear pass emitted full begin (and clear packets: CP_BLIT on A740, CCU_RESOLVE on A750).
+            assert(count_pkt7(sb.words, pclr_s, pclr_e, CP_SET_MARKER) >= 1u);
+            if (chip_id == NM_ADRENO750_CHIP_ID) {
+                assert(count_pkt7(sb.words, pclr_s, pclr_e, CP_EVENT_WRITE7, CCU_RESOLVE) >= 1u);
+            } else {
+                assert(count_pkt7(sb.words, pclr_s, pclr_e, CP_BLIT) >= 1u);
+            }
+
+            // Layered pass emitted full begin.
+            assert(count_pkt7(sb.words, play_s, play_e, CP_SET_MARKER) == 1u);
+        }
+
+        // End-to-end Guard (e) test: emitter.cpp:2464 UBWC FB-fetch GRAS_SC_CNTL toggle
+        // updates sysmem_fast_gras_sc_, so a fast-chained Pass 2 restores GRAS_SC_CNTL = NO_FLUSH.
+        {
+            const uint64_t as_gen = 99;
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(9200, NM_RES_TEXTURE_2D, 0x00000001C0000000ULL, ubwc.total_bo_bytes, as_gen,
+                         NM_FMT_BGRA8_UNORM, 256, 256, ubwc.pixel_pitch, NM_LAYOUT_UBWC_4),
+                make_res(9201, NM_RES_TEXTURE_2D, 0x00000001C1000000ULL, 256ULL * 1024ULL, as_gen,
+                         NM_FMT_BGRA8_UNORM, 256, 256, 1024, NM_LAYOUT_LINEAR),
+                make_res(9202, NM_RES_SHADER_BINARY, 0x00000001C2000000ULL, 4096, as_gen),
+                make_res(9203, NM_RES_SHADER_BINARY, 0x00000001C2010000ULL, 4096, as_gen),
+            };
+            auto rp1 = make_1mrt_rp(ress[0].gpu_addr.va, true, NM_LOAD_ACTION_LOAD, 1u);
+            auto rp2 = make_1mrt_rp(ress[1].gpu_addr.va, false, NM_LOAD_ACTION_LOAD, 1u);
+            NmRenderPipelinePayload pso_fb{};
+            pso_fb.vs_va = ress[2].gpu_addr.va;
+            pso_fb.fs_va = ress[3].gpu_addr.va;
+            pso_fb.vs_constlen_vec4s = 4;
+            pso_fb.fs_constlen_vec4s = 4;
+            pso_fb.vs_instrlen = 2;
+            pso_fb.fs_instrlen = 2;
+            pso_fb.vs_full_regs = 2;
+            pso_fb.fs_full_regs = 2;
+            pso_fb.vpc_stride = 4;
+            pso_fb.pos_loc = 0;
+            pso_fb.psize_loc = 255;
+            pso_fb.vs_out_count = 1;
+            pso_fb.ps_ij_persp_pixel_regid = 0xFC;
+            pso_fb.sample_count = 1;
+            pso_fb.mrt0_format = NM_FMT_BGRA8_UNORM;
+            pso_fb.color_write_mask = 0xFu;
+            pso_fb.fs_flags = (1u << 8u); // FB-fetch color(0) on UBWC -> emitter.cpp:2464 toggles FLUSH!
+
+            NmRenderPipelinePayload pso_plain = pso_fb;
+            pso_plain.fs_flags = 0u;
+
+            std::vector<uint8_t> pay;
+            auto append_pod = [&](const auto &v) {
+                while (pay.size() % 8u != 0u) pay.push_back(0u);
+                const uint32_t off = static_cast<uint32_t>(pay.size());
+                pay.resize(off + sizeof(v));
+                std::memcpy(pay.data() + off, &v, sizeof(v));
+                return off;
+            };
+            const uint32_t rp1_off = append_pod(rp1);
+            const uint32_t rp2_off = append_pod(rp2);
+            const uint32_t pso_fb_off = append_pod(pso_fb);
+            const uint32_t pso_plain_off = append_pod(pso_plain);
+
+            std::vector<NmCommandRecord> cmds;
+            auto push_pass = [&](uint32_t pid, uint32_t res_idx, uint32_t rp_off, uint32_t pso_off) {
+                NmCommandRecord bp{};
+                bp.opcode = NM_CMD_BEGIN_PASS;
+                bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                bp.pass_id = pid;
+                bp.resource_start = res_idx;
+                bp.resource_count = 1;
+                bp.payload_offset = rp_off;
+                bp.payload_bytes = static_cast<uint32_t>(sizeof(NmRenderPassBeginPayload));
+                bp.inline_args[0] = pid;
+                bp.inline_args[1] = 1;
+                cmds.push_back(bp);
+
+                NmCommandRecord bind{};
+                bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+                bind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                bind.pass_id = pid;
+                bind.resource_start = 2;
+                bind.resource_count = 2;
+                bind.payload_offset = pso_off;
+                bind.payload_bytes = static_cast<uint32_t>(sizeof(NmRenderPipelinePayload));
+                cmds.push_back(bind);
+
+                NmCommandRecord drw{};
+                drw.opcode = NM_CMD_DRAW_PRIMITIVES;
+                drw.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                drw.pass_id = pid;
+                drw.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+                drw.inline_args[1] = 3ULL << 32u;
+                drw.inline_args[2] = 1ULL;
+                cmds.push_back(drw);
+
+                NmCommandRecord ep{};
+                ep.opcode = NM_CMD_END_PASS;
+                ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+                ep.pass_id = pid;
+                ep.inline_args[0] = pid;
+                cmds.push_back(ep);
+            };
+            push_pass(1u, 0u, rp1_off, pso_fb_off);
+            push_pass(2u, 1u, rp2_off, pso_plain_off);
+
+            auto batch = build_batch(as_gen, cmds, ress, {}, {}, pay);
+            nm::pm4::IbLimits lim{};
+            lim.emit_ib1_preamble = false;
+            nm::pm4::SegmentedBatch sb{};
+            assert(nm::pm4::emit_command_batch(batch.data(), batch.size(), as_gen, lim, sb) == NM_EMIT_OK);
+
+            // Locate Draw #0 and Draw #1, and verify between Draw #0 and Draw #1:
+            // Pass 2 fast-chains (0 CP_SET_MARKER when enabled) AND restores GRAS_SC_CNTL to NO_FLUSH!
+            uint32_t draw0_end = 0u, draw1_start = 0u;
+            uint32_t draws_found = 0u;
+            for (uint32_t i = 0u; i < sb.words.size();) {
+                const uint32_t hdr = sb.words[i];
+                const uint32_t type = hdr >> 28u;
+                const uint32_t cnt = (type == 4u) ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
+                if (type == 7u && ((hdr >> 16u) & 0x7Fu) == CP_DRAW_INDX_OFFSET) {
+                    if (draws_found == 0u) draw0_end = i + 1u + cnt;
+                    else if (draws_found == 1u) draw1_start = i;
+                    draws_found++;
+                }
+                i += 1u + cnt;
+            }
+            assert(draws_found == 2u && draw0_end < draw1_start);
+            // Before Draw #0, emitter.cpp must have written chip-appropriate ROF single_prim_mode (A740 FLUSH_PER_OVERLAP).
+            uint32_t pre_d0_gras = 0u;
+            assert(find_reg_in_slice(sb.words, 0u, draw0_end, gras_sc_reg, &pre_d0_gras) >= 2u);
+            assert(pre_d0_gras == expected_gras_rof_a740);
+            // Between Draw #0 and Draw #1, Pass 2 must restore GRAS_SC_CNTL = NO_FLUSH even while fast-chaining!
+            uint32_t between_gras = 0u;
+            assert(find_reg_in_slice(sb.words, draw0_end, draw1_start, gras_sc_reg, &between_gras) == 1u);
+            assert(between_gras == expected_gras_no_flush);
+            assert(count_pkt7(sb.words, draw0_end, draw1_start, CP_SET_MARKER) == (fc_off ? 1u : 0u));
+        }
+        std::printf("PASS: sysmem_fast_chain_ fast-chains 1x 1-MRT non-layered SYSMEM passes with all 6 safety guards\n");
+    }
+    // NM-2 & NM-3 regression tests: valid Mesa Turnip null texture descriptor + SP_GFX_BINDLESS_BASE[0..7]
+    // restoration across continuation segment splits.
+    {
+        uint32_t null_desc[16]{};
+        assert(nm_a740_pack_null_texture_descriptor(nullptr) == NM_EMIT_ERR_INVALID_ARGUMENT);
+        assert(nm_a740_pack_null_texture_descriptor(null_desc) == NM_EMIT_OK);
+        assert(null_desc[0] ==
+               (A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_LINEAR) |
+                A6XX_TEX_MEMOBJ_0_SWAP(WZYX) |
+                A6XX_TEX_MEMOBJ_0_FMT(FMT6_8_8_8_8_UNORM) |
+                A6XX_TEX_MEMOBJ_0_MIPLVLS(0) |
+                A6XX_TEX_MEMOBJ_0_SWIZ_X(A6XX_TEX_ZERO) |
+                A6XX_TEX_MEMOBJ_0_SWIZ_Y(A6XX_TEX_ZERO) |
+                A6XX_TEX_MEMOBJ_0_SWIZ_Z(A6XX_TEX_ZERO) |
+                A6XX_TEX_MEMOBJ_0_SWIZ_W(A6XX_TEX_ZERO)));
+        assert(null_desc[1] == 0u);
+        assert(null_desc[2] == A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_BUFFER));
+        for (uint32_t k = 3u; k < 16u; ++k) {
+            assert(null_desc[k] == 0u);
+        }
+
+        nm::pm4::IbLimits lim{};
+        lim.max_dwords_per_ib = 768u;
+        lim.max_bo_refs_per_ib = 32u;
+        lim.max_relocs_per_ib = 64u;
+        lim.max_segments = 4u;
+        lim.chip_id = NM_ADRENO740_CHIP_ID;
+        nm::pm4::IbWriter w(lim);
+        assert(w.ensure_budget(64u, 2u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        const uint64_t t2_tex_va = 0x10004000ULL;
+        const uint64_t t2_smp_va = 0x10008000ULL;
+        const NmResourceToken tok_tex{901u, 1u, NM_RES_DESCRIPTOR_POOL, 0u};
+        const NmResourceToken tok_smp{902u, 1u, NM_RES_DESCRIPTOR_POOL, 0u};
+        assert(w.add_bo_ref(tok_tex) == NM_EMIT_OK);
+        assert(w.add_bo_ref(tok_smp) == NM_EMIT_OK);
+        assert(nm::pm4::emit_graphics_bindless(w, 2u, t2_tex_va, true) == NM_EMIT_OK);
+        assert(nm::pm4::emit_graphics_bindless(w, 3u, t2_smp_va, true) == NM_EMIT_OK);
+        w.set_graphics_bindless(2u, t2_tex_va, tok_tex);
+        w.set_graphics_bindless(3u, t2_smp_va, tok_smp);
+        // Force a legal pass-boundary split into segment 1 (is_continuation = true).
+        assert(w.prepare_segment_for_pass(700u, 2u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        assert(w.segment_count() == 2u);
+        nm::pm4::SegmentedBatch sb{};
+        assert(w.finish(sb) == NM_EMIT_OK);
+        assert(sb.segments.size() == 2u);
+        assert((sb.segments[1].flags & NM_IB_SEG_REQUIRES_STATE_RESTORE) != 0u);
+        const std::vector<uint32_t> seg1(
+            sb.words.begin() + sb.segments[1].word_offset,
+            sb.words.begin() + sb.segments[1].word_offset + sb.segments[1].word_count);
+        const auto exp2 = __SP_GFX_BINDLESS_BASE_DESCRIPTOR<A7XX>(
+            2u, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = t2_tex_va});
+        const auto exp3 = __SP_GFX_BINDLESS_BASE_DESCRIPTOR<A7XX>(
+            3u, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = t2_smp_va});
+        auto findLastReg = [](const std::vector<uint32_t> &words, uint32_t target, uint32_t *out) -> bool {
+            bool found = false;
+            for (size_t i = 0; i < words.size();) {
+                const uint32_t hdr = words[i];
+                const uint32_t type = hdr >> 28u;
+                if (type == 4u) {
+                    const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+                    const uint32_t cnt = hdr & 0x7Fu;
+                    for (uint32_t k = 0; k < cnt && i + 1u + k < words.size(); ++k) {
+                        if (reg + k == target) { *out = words[i + 1u + k]; found = true; }
+                    }
+                    i += 1u + cnt;
+                } else if (type == 7u) {
+                    i += 1u + (hdr & 0x7FFFu);
+                } else {
+                    break;
+                }
+            }
+            return found;
+        };
+        uint32_t lo2 = 0u, hi2 = 0u, lo3 = 0u, hi3 = 0u;
+        assert(findLastReg(seg1, exp2.reg, &lo2) && findLastReg(seg1, exp2.reg + 1u, &hi2));
+        assert(findLastReg(seg1, exp3.reg, &lo3) && findLastReg(seg1, exp3.reg + 1u, &hi3));
+        assert((static_cast<uint64_t>(lo2) | (static_cast<uint64_t>(hi2) << 32u)) == exp2.value);
+        assert((static_cast<uint64_t>(lo3) | (static_cast<uint64_t>(hi3) << 32u)) == exp3.value);
+        std::printf("PASS: NM-1 A740 FLUSH_PER_OVERLAP + NM-2 null texture descriptor + NM-3 SP_GFX_BINDLESS_BASE segment-split restore\n");
     }
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;

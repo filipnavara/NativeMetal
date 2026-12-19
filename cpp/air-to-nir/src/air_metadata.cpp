@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir/bitcode_reader.hpp"
 
 #include <cstring>
@@ -147,6 +147,11 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
         ++i;
         if (key == "air.buffer") {
             arg.kind = AirArgKind::Buffer;
+        } else if (key == "air.constant") {
+            arg.kind = AirArgKind::Buffer;
+            arg.address_space = 2u;
+            arg.access |= 1u;
+            arg.is_by_val_constant = true;
         } else if (key == "air.indirect_buffer") {
             arg.kind = AirArgKind::ArgumentBuffer;
         } else if (key == "air.visible_function_table") {
@@ -164,6 +169,13 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             if (i < node.operands.size()) {
                 arg.array_type_info_md_id = node.operands[i++];
             }
+        } else if (key == "air.imageblock") {
+            arg.kind = AirArgKind::Imageblock;
+        } else if (key == "air.imageblock_data_size") {
+            if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
+                arg.type_size = v <= 32768 ? static_cast<uint32_t>(v) : 0u;
+                ++i;
+            }
         } else if (key == "air.texture") {
             arg.kind = AirArgKind::Texture;
         } else if (key == "air.sampler") {
@@ -176,6 +188,10 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::BaseVertex;
         } else if (key == "air.base_instance") {
             arg.kind = AirArgKind::BaseInstance;
+        } else if (key == "air.amplification_id") {
+            arg.kind = AirArgKind::AmplificationId;
+        } else if (key == "air.amplification_count") {
+            arg.kind = AirArgKind::AmplificationCount;
         } else if (key == "air.position") {
             arg.kind = AirArgKind::Position;
         } else if (key == "air.vertex_input") {
@@ -234,6 +250,14 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::ThreadsPerSimdgroup;
         } else if (key == "air.simdgroups_per_threadgroup") {
             arg.kind = AirArgKind::SimdgroupsPerThreadgroup;
+        } else if (key == "air.thread_index_in_quadgroup") {
+            arg.kind = AirArgKind::ThreadIndexInQuadgroup;
+        } else if (key == "air.quadgroup_index_in_threadgroup") {
+            arg.kind = AirArgKind::QuadgroupIndexInThreadgroup;
+        } else if (key == "air.threads_per_quadgroup") {
+            arg.kind = AirArgKind::ThreadsPerQuadgroup;
+        } else if (key == "air.quadgroups_per_threadgroup") {
+            arg.kind = AirArgKind::QuadgroupsPerThreadgroup;
         } else if (key == "air.threads_per_grid") {
             arg.kind = AirArgKind::GridSize;
         } else if (key == "air.render_target_array_index") {
@@ -343,6 +367,10 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
         } else {
             arg.access |= 1u;
         }
+    }
+    if (arg.kind == AirArgKind::Buffer && arg.address_space == 2u &&
+        arg.is_by_val_constant && arg.buffer_size == 0u && arg.type_size > 0u) {
+        arg.buffer_size = arg.type_size;
     }
     if (arg.kind == AirArgKind::Texture) {
         parse_texture_type_name(arg.type_name, arg);
