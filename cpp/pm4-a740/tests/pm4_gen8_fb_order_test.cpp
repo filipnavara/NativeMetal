@@ -148,7 +148,7 @@ Seen scan(const std::vector<uint32_t> &words) {
     return out;
 }
 
-std::vector<uint32_t> emit(const Case &c) {
+std::vector<uint32_t> emit(const Case &c, bool stamp_inside = false) {
     constexpr uint64_t gen = 7;
     const uint32_t dim = c.gmem ? 64u : 256u;
     NmA740Ubwc4Layout ubwc{};
@@ -221,6 +221,10 @@ std::vector<uint32_t> emit(const Case &c) {
     bp.inline_args[0] = 1;
     bp.inline_args[1] = 1;
     bp.inline_args[2] = c.pass_order ? NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK : 0ull;
+    if (stamp_inside) {  // as the pass timer does once a pass's clears are done
+        auto &at = cmd(NM_CMD_WRITE_TIMESTAMP);
+        at.inline_args[0] = kTimeVa + 8u;
+    }
     for (uint32_t off : {plain_off, fb_off, plain_off, fb_off, fb_off}) {
         if (off == fb_off) {
             auto &bar = cmd(NM_CMD_BARRIER);
@@ -252,6 +256,7 @@ std::vector<uint32_t> emit(const Case &c) {
     nm::pm4::SegmentedBatch sb{};
     const auto st = nm::pm4::emit_command_batch(batch.data(), batch.size(), gen, lim, sb);
     if (st != NM_EMIT_OK) std::printf("%s: emit status %d\n", c.name, static_cast<int>(st));
+    if (stamp_inside && st != NM_EMIT_OK) return {};
     assert(st == NM_EMIT_OK);
     return sb.words;
 }
@@ -366,6 +371,20 @@ int main() {
         std::printf("%s %s:", pass ? "PASS" : "FAIL", x.c.name);
         for (uint32_t m : got.modes) std::printf(" %u", m);
         std::printf(", %u waits\n", got.drains);
+        ok = ok && pass;
+    }
+    // A timestamp inside a pass: once, before the first draw, in SYSMEM and in the body of a GMEM pass; the draws do not change.
+    for (const auto &x : t) {
+        const auto words = emit(x.c, true);
+        uint32_t stamps = 0, before = 0, draws = 0;
+        for (size_t i = 0; i < words.size();) {
+            const uint32_t type = words[i] >> 28u, cnt = type == 4u ? (words[i] & 0x7Fu) : (words[i] & 0x7FFFu), op = (words[i] >> 16u) & 0x7Fu;
+            if (type == 7u && op == CP_DRAW_INDX_OFFSET) ++draws;
+            if (type == 7u && op == CP_REG_TO_MEM && words[i + 2u] == static_cast<uint32_t>(kTimeVa + 8u)) { ++stamps; before += draws == 0u; }
+            i += 1u + cnt;
+        }
+        const bool pass = stamps == 1u && before == 1u && scan(words).modes == x.want[rule].modes;
+        std::printf("%s %s: %u stamps inside the pass\n", pass ? "PASS" : "FAIL", x.c.name, stamps);
         ok = ok && pass;
     }
     ok = compute_threadsize() && ok;

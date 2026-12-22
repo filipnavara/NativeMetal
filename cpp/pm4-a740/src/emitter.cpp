@@ -2125,6 +2125,36 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             static_cast<unsigned long long>(ds.total_inst));
     };
 
+    // The GPU's time at this point of the stream, and with cycles_va its core clock's cycles (gen8).
+    auto emit_timestamp = [](IbWriter &w, uint64_t dst_va, uint64_t cycles_va) -> NmEmitStatus {
+        const auto r2m0 = CP_REG_TO_MEM_0(
+            .reg = __CP_ALWAYS_ON_COUNTER<NM_PM4_CHIP>({}).reg,  // 0x8e7 on gen8 (Mesa tu_query_pool.cc)
+            .cnt = 2,
+            ._64b = true,
+        );
+        const uint32_t pkt[3] = {
+            static_cast<uint32_t>(r2m0.value),
+            static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
+            static_cast<uint32_t>((dst_va >> 32) & 0xFFFFFFFFu),
+        };
+        const NmEmitStatus ts = w.emit_pkt7(CP_REG_TO_MEM, pkt, 3);
+        if (ts != NM_EMIT_OK) return ts;
+        if constexpr (IbWriter::kGen8) {
+            // Core clock cycles: the kernel sets CP counter 0 to A8XX_PERF_CP_ALWAYS_COUNT. The counters can be read
+            // from here; their select registers cannot be written (CP_PROTECT), so there is only this one.
+            if (cycles_va != 0) {
+                const auto cyc0 = CP_REG_TO_MEM_0(.reg = REG_A8XX_RBBM_PERFCTR_CP(0), .cnt = 2, ._64b = true);
+                const uint32_t cyc[3] = {
+                    static_cast<uint32_t>(cyc0.value),
+                    static_cast<uint32_t>(cycles_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((cycles_va >> 32) & 0xFFFFFFFFu),
+                };
+                return w.emit_pkt7(CP_REG_TO_MEM, cyc, 3);
+            }
+        }
+        return NM_EMIT_OK;
+    };
+
     // Shared render-pass inner command emitter used for both direct Sysmem emission
     // and single-pass GMEM draw-body recording (replayed across tiles without duplication).
     auto emit_render_pass_inner_cmd = [&](IbWriter &dst_writer, uint32_t idx, bool record_only,
@@ -3607,6 +3637,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
                 // Inside a GMEM tile replay: sync UCHE/WFI without flushing CCU to SYSMEM mid-tile.
                 { const uint64_t b0 = dst_writer.barriers_emitted_; const NmEmitStatus bs = dst_writer.emit_a740_barrier(flush, inv, false); if (dst_writer.barriers_emitted_ != b0) count_emit(NM_PM4_CNT_EXPLICIT_BARRIERS); return bs; }
+            }
+            case NM_CMD_WRITE_TIMESTAMP: {
+                // Only a one-tile GMEM pass gets here (pass_body_unsafe_for_multitile_gmem), so it is written once.
+                const uint64_t dst_va = c.inline_args[0], cycles_va = c.inline_args[1];
+                if (dst_va == 0 || ((dst_va | cycles_va) & 7u) != 0) return NM_EMIT_ERR_INVALID_ALIGNMENT;
+                if (!record_only) {
+                    rs = dst_writer.ensure_budget(10u, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    if (rs != NM_EMIT_OK) return rs;
+                    rs = attach_refs_for(idx);
+                    if (rs != NM_EMIT_OK) return rs;
+                }
+                return emit_timestamp(dst_writer, dst_va, cycles_va);
             }
             default:
                 return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -10719,32 +10761,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;
 
-                const auto r2m0 = CP_REG_TO_MEM_0(
-                    .reg = __CP_ALWAYS_ON_COUNTER<NM_PM4_CHIP>({}).reg,  // 0x8e7 on gen8 (Mesa tu_query_pool.cc)
-                    .cnt = 2,
-                    ._64b = true,
-                );
-                const uint32_t pkt[3] = {
-                    static_cast<uint32_t>(r2m0.value),
-                    static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
-                    static_cast<uint32_t>((dst_va >> 32) & 0xFFFFFFFFu),
-                };
-                st = writer.emit_pkt7(CP_REG_TO_MEM, pkt, 3);
+                st = emit_timestamp(writer, dst_va, cycles_va);
                 if (st != NM_EMIT_OK) return st;
-                if constexpr (IbWriter::kGen8) {
-                    // Core clock cycles: the kernel sets CP counter 0 to A8XX_PERF_CP_ALWAYS_COUNT. The counters can be read
-                    // from here; their select registers cannot be written (CP_PROTECT), so there is only this one.
-                    if (cycles_va != 0) {
-                        const auto cyc0 = CP_REG_TO_MEM_0(.reg = REG_A8XX_RBBM_PERFCTR_CP(0), .cnt = 2, ._64b = true);
-                        const uint32_t cyc[3] = {
-                            static_cast<uint32_t>(cyc0.value),
-                            static_cast<uint32_t>(cycles_va & 0xFFFFFFFFu),
-                            static_cast<uint32_t>((cycles_va >> 32) & 0xFFFFFFFFu),
-                        };
-                        st = writer.emit_pkt7(CP_REG_TO_MEM, cyc, 3);
-                        if (st != NM_EMIT_OK) return st;
-                    }
-                }
                 break;
             }
 
