@@ -13308,6 +13308,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
                                fenceRetired:(BOOL)fenceRetired
                                 deviceState:(NMV2DeviceState *)capturedState;
 - (void)_nmPassMark:(uint8_t)kind info:(uint32_t)info drain:(BOOL)drain;
+- (void)_nmMarkEnd;
 @end
 
 static BOOL nm_v2_cb_data_arena_slice_fast(
@@ -25035,6 +25036,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
         if (emSt && emSt->_dev) nm_v2_emit_stats_maybe_send(emSt->_dev);
     }
     [cb _twinCopyOut];
+    [cb _nmMarkEnd];
     [cb _emitPendingGpuRotPresents];
     [cb _runCommitTimeUboCopies];
     // The queue's priorities as they stand at commit (RenderBox sets them just before), carried by the
@@ -28991,6 +28993,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     _passTsInfo[_passTsCount] = info;
     _passTsCount += 1u;
 }
+// The timestamps that close a command buffer, whichever way it is committed (QuartzCore uses commitAndWaitUntilSubmitted).
+- (void)_nmMarkEnd {
+    if (_passTsCount > 0u && _passTsKind[_passTsCount - 1u] != kNMV2MarkCbEnd) [self _nmPassMark:kNMV2MarkCbEnd info:0u drain:YES];
+    if (_gpuTsState == 1u) [self _nmGpuTsEnd];
+}
 - (void)_nmGpuTsBegin {
     NMV2DeviceState *st = nm_v2_state(_device);
     if (!st || !st->_dev || !_batch) return;
@@ -29278,8 +29285,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     // Encoders still open on other threads finish first; the end-of-buffer timestamps must come after their work.
     [self _waitForActiveEncodersBeforeCommit];
     [self _twinCopyOut];
-    if (_passTsCount > 0u) [self _nmPassMark:kNMV2MarkCbEnd info:0u drain:YES];
-    if (_gpuTsState == 1u) [self _nmGpuTsEnd];
+    if (!_queue) [self _nmMarkEnd];
     if (_queue) {
         static dispatch_once_t inlineCommitOnce;
         static BOOL inlineCommitEnabled = YES;
