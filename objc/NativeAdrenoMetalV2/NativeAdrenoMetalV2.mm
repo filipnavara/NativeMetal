@@ -3852,7 +3852,8 @@ enum : uint8_t {
     kNMV2MarkCbBegin = 1, kNMV2MarkPassBegin, kNMV2MarkPassCleared, kNMV2MarkPassEnd,
     kNMV2MarkComputeBegin, kNMV2MarkComputeEnd, kNMV2MarkBlitBegin, kNMV2MarkBlitEnd, kNMV2MarkCbEnd,
 };
-static constexpr uint32_t kNMV2PassInfoClear = 0x80000000u;  // info: render area in 1000 pixels | this flag
+static constexpr uint32_t kNMV2PassInfoClear = 0x80000000u;   // info: render area in 1000 pixels | these flags
+static constexpr uint32_t kNMV2PassInfoShared = 0x40000000u;  // color(0) is an IOSurface without UBWC (the screen buffer)
 // The emitter's counters (nm_pm4_a740_get_emit_counters: passes, clears, barriers, WFIs, draws, ...) go to the kernel as deltas
 // about once a second (SetMetadata tagged EMIT, 16 words), checked at every commit; CPU-side only, the GPU commands do not change.
 extern "C" void nm_pm4_a740_get_emit_counters(uint64_t out[16]);
@@ -3916,11 +3917,11 @@ static void nm_v2_pass_stats_note(NmV2Device *dev, const volatile uint64_t *t, c
         case kNMV2MarkPassCleared: clearedAt = ts[i]; break;
         case kNMV2MarkPassEnd: {
             if (!passAt) break;
-            const uint32_t d = us(passAt, ts[i]), kpx = passInfo & ~kNMV2PassInfoClear;
+            const uint32_t d = us(passAt, ts[i]), kpx = passInfo & ~(kNMV2PassInfoClear | kNMV2PassInfoShared);
             w[2] += 1u; w[3] += d;
             if ((passInfo & kNMV2PassInfoClear) && clearedAt) { w[4] += 1u; w[5] += us(passAt, clearedAt); }
             if (kpx >= 1000u) { w[6] += 1u; w[7] += d; }
-            if (kpx < 100u) { w[8] += 1u; w[9] += d; }
+            if (kpx >= 1000u && (passInfo & kNMV2PassInfoShared)) { w[8] += 1u; w[9] += d; }
             w[10] += kpx / 10u;
             if (d > w[15]) w[15] = d;
             passAt = 0;
@@ -30914,7 +30915,11 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
 
     uint32_t passInfo = 0u;
     if (nm_v2_pass_timing_enabled()) {
-        passInfo = (uint32_t)(((uint64_t)rp.render_width * rp.render_height) / 1000u) & ~kNMV2PassInfoClear;
+        passInfo = (uint32_t)(((uint64_t)rp.render_width * rp.render_height) / 1000u) & ~(kNMV2PassInfoClear | kNMV2PassInfoShared);
+        if (rp.color_count > 0u && colorTextures[0] && colorTextures[0]->_layout != NM_LAYOUT_UBWC_4 &&
+            (colorTextures[0]->_iosurface || colorTextures[0]->_iosurfaceRoot)) {
+            passInfo |= kNMV2PassInfoShared;
+        }
         for (uint32_t ci = 0; ci < rp.color_count && ci < 8u; ++ci)
             if (rp.colors[ci].load_action == NM_LOAD_ACTION_CLEAR) passInfo |= kNMV2PassInfoClear;
         if (rp.has_depth_stencil && rp.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) passInfo |= kNMV2PassInfoClear;
