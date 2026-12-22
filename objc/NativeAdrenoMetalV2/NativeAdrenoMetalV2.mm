@@ -3865,17 +3865,18 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
 // display showed stale frames (nm30/nm31) -- likely false dependencies between command buffers through that buffer.
 // NATIVE_METAL_PASS_TIMING=1 turns it on for one process, for a measuring run only: the waits it adds make every frame slower.
 // 2 and 3 also sample the core clock's cycles and use the word layout of nm_v2_clock_stats_note: 2 only at the begin and end of a
-// command buffer (one wait at its end), 3 around every encoder.
+// command buffer (one wait at its end), 3 around every encoder. 4 samples like 3 and writes what it found by kind of pass to the unified
+// log five times a second (nm_v2_pass_list_note).
 static uint32_t nm_v2_pass_timing_mode(void) {
     static const uint32_t sMode = []() -> uint32_t {
         const char *e = getenv("NATIVE_METAL_PASS_TIMING");
-        return (e && e[0] >= '1' && e[0] <= '3' && !e[1]) ? (uint32_t)(e[0] - '0') : 0u;
+        return (e && e[0] >= '1' && e[0] <= '4' && !e[1]) ? (uint32_t)(e[0] - '0') : 0u;
     }();
     return sMode;
 }
 static BOOL nm_v2_pass_timing_enabled(void) { return nm_v2_pass_timing_mode() != 0u; }
-static constexpr uint32_t kNMV2PassTsMarks = 64u;    // timestamps per command buffer
-static constexpr uint32_t kNMV2PassTsBlocks = 256u;  // command buffers in flight (8 B x 64 x 256 = 128 KiB)
+static constexpr uint32_t kNMV2PassTsMarks = 128u;   // timestamps per command buffer
+static constexpr uint32_t kNMV2PassTsBlocks = 128u;  // command buffers in flight (8 B x 128 x 128 = 128 KiB)
 enum : uint8_t {
     kNMV2MarkCbBegin = 1, kNMV2MarkPassBegin, kNMV2MarkPassCleared, kNMV2MarkPassEnd,
     kNMV2MarkComputeBegin, kNMV2MarkComputeEnd, kNMV2MarkBlitBegin, kNMV2MarkBlitEnd, kNMV2MarkCbEnd,
@@ -4009,7 +4010,7 @@ static void nm_v2_clock_stats_note(NmV2Device *dev, const volatile uint64_t *t, 
             default: break;
             }
         }
-        if (nm_v2_pass_timing_mode() == 3u) w[11] = w[1] > inside ? w[1] - inside : 0u;
+        if (nm_v2_pass_timing_mode() >= 3u) w[11] = w[1] > inside ? w[1] - inside : 0u;
     } else {
         w[14] = 1u;
     }
@@ -4031,6 +4032,69 @@ static void nm_v2_clock_stats_note(NmV2Device *dev, const volatile uint64_t *t, 
     }
     os_unfair_lock_unlock(&gNMV2PassStatsLock);
     if (due && dev) (void)nm_v2_device_send_stats(dev, 0x50415353u, send, 16u);  // 'PASS'
+}
+
+// NATIVE_METAL_PASS_TIMING=4: one log line "passes <uptime ms> cb <command buffers> <us> lost <n>", then for each kind of pass
+// "|<width>x<height> <pixel format> <flags> d<draws> <count> <us>". Flags of the first color target: U compressed or L linear, S an IOSurface,
+// c cleared, l loaded or n neither, z with depth or stencil. Draws are rounded down to a power of two. Computes and copies have no size.
+struct NMV2PassKind { uint64_t what; uint32_t count, us; };
+static inline uint64_t nm_v2_pass_what(uint32_t w, uint32_t h, uint32_t format, bool compressed, bool surface, uint32_t load, bool depth) {
+    return (uint64_t)(w & 0xffffu) | (uint64_t)(h & 0xffffu) << 16 | (uint64_t)(format & 0xffu) << 32 | (uint64_t)compressed << 40 |
+           (uint64_t)surface << 41 | (uint64_t)(load & 3u) << 42 | (uint64_t)depth << 44;
+}
+static void nm_v2_pass_list_note(const volatile uint64_t *t, const uint8_t *kind, const uint64_t *what, uint32_t n) {
+    static os_unfair_lock sLock = OS_UNFAIR_LOCK_INIT;
+    static NMV2PassKind sKinds[64];
+    static uint32_t sUsed, sBuffers, sUs, sLost;
+    static uint64_t sSentAt;
+    uint64_t ts[kNMV2PassTsMarks];
+    bool good = t && n >= 2u && n < kNMV2PassTsMarks && kind[n - 1] == kNMV2MarkCbEnd;
+    for (uint32_t i = 0; good && i < n; ++i) { ts[i] = t[i]; good = ts[i] != 0ULL && (!i || ts[i] >= ts[i - 1]); }
+    if (good && ts[n - 1] - ts[0] > 19200000ULL) good = false;
+    NMV2PassKind out[64];
+    uint32_t used = 0, buffers = 0, us = 0, lost = 0;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&sLock);
+    if (good) {
+        sBuffers += 1u; sUs += (uint32_t)((ts[n - 1] - ts[0]) * 10ULL / 192ULL);
+        for (uint32_t i = 0, at = 0; i < n; ++i) {
+            if (kind[i] == kNMV2MarkPassBegin || kind[i] == kNMV2MarkComputeBegin || kind[i] == kNMV2MarkBlitBegin) { at = i; continue; }
+            uint64_t key;
+            if (kind[i] == kNMV2MarkPassEnd) {
+                const uint32_t draws = (uint32_t)(what[i] - (what[at] >> 48)) & 0xffffu;
+                key = (what[at] & 0xffffffffffffULL) | (uint64_t)(draws ? 32u - (uint32_t)__builtin_clz(draws) : 0u) << 48;
+            } else if (kind[i] == kNMV2MarkComputeEnd) key = 1ULL << 62;
+            else if (kind[i] == kNMV2MarkBlitEnd) key = 1ULL << 63;
+            else continue;
+            uint32_t k = 0;
+            while (k < sUsed && sKinds[k].what != key) ++k;
+            if (k == sUsed) { if (sUsed == 64u) { sLost += 1u; continue; } sKinds[sUsed++] = {key, 0u, 0u}; }
+            sKinds[k].count += 1u; sKinds[k].us += (uint32_t)((ts[i] - ts[at]) * 10ULL / 192ULL);
+        }
+    } else sLost += 1u;
+    if (now - sSentAt >= 200000000ULL) {
+        sSentAt = now;
+        memcpy(out, sKinds, sizeof out); used = sUsed; buffers = sBuffers; us = sUs; lost = sLost;
+        sUsed = sBuffers = sUs = sLost = 0u;
+    }
+    os_unfair_lock_unlock(&sLock);
+    if (!buffers && !lost) return;
+    char row[900];  // the log cuts a message at 1024 bytes: more kinds go into further lines, whose buffer count is 0
+    int len = snprintf(row, sizeof row, "passes %llu cb %u %u lost %u", (unsigned long long)(now / 1000000ULL), buffers, us, lost);
+    for (uint32_t k = 0; k < used; ++k) {
+        const uint64_t q = out[k].what;
+        char one[80];
+        if (q >> 62) snprintf(one, sizeof one, "|%s %u %u", q >> 63 ? "copy" : "compute", out[k].count, out[k].us);
+        else snprintf(one, sizeof one, "|%ux%u %u %c%s%c%s d%u %u %u", (unsigned)(q & 0xffffu), (unsigned)(q >> 16 & 0xffffu), (unsigned)(q >> 32 & 0xffu),
+                      q >> 40 & 1u ? 'U' : 'L', q >> 41 & 1u ? "S" : "", "ncl?"[q >> 42 & 3u], q >> 44 & 1u ? "z" : "",
+                      q >> 48 ? 1u << ((q >> 48 & 31u) - 1u) : 0u, out[k].count, out[k].us);
+        if (len + (int)strlen(one) >= (int)sizeof row) {
+            os_log(OS_LOG_DEFAULT, "nmv2 %{public}s", row);
+            len = snprintf(row, sizeof row, "passes %llu cb 0 0 lost 0", (unsigned long long)(now / 1000000ULL));
+        }
+        len += snprintf(row + len, sizeof row - (size_t)len, "%s", one);
+    }
+    os_log(OS_LOG_DEFAULT, "nmv2 %{public}s", row);
 }
 
 @class NMV2Buffer;
@@ -13272,6 +13336,8 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     BOOL _passTsOff;
     uint8_t _passTsKind[kNMV2PassTsMarks];
     uint32_t _passTsInfo[kNMV2PassTsMarks];
+    uint64_t _passTsWhat[kNMV2PassTsMarks];  // mode 4: nm_v2_pass_what and the draws so far where a pass begins, the draws where it ends
+    uint64_t _passWhat;
     BOOL _fpTracked;
     std::atomic<uint8_t> _directWaitState; // 0=idle, 1=armed, 2=claimed
     uint64_t _directWaitFence;
@@ -27248,6 +27314,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             nm_v2_resource_prepare_cpu_read(psSt->_dev, res.token_id, res.token_generation, res.token_kind, res.token_flags);
             const volatile uint64_t *p = (const volatile uint64_t *)((const uint8_t *)_passTsBuffer.contents +
                                                                      (size_t)_passTsBlock * kNMV2PassTsMarks * 8u);
+            if (nm_v2_pass_timing_mode() == 4u) nm_v2_pass_list_note(p, _passTsKind, _passTsWhat, _passTsCount);
             if (nm_v2_pass_timing_mode() >= 2u)
                 nm_v2_clock_stats_note(psSt->_dev, p, p + kNMV2PassTsBlocks * kNMV2PassTsMarks, _passTsKind, _passTsInfo, _passTsCount);
             else
@@ -29021,7 +29088,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         if (kind != kNMV2MarkCbBegin) [self _nmPassMark:kNMV2MarkCbBegin info:0u drain:NO];
     }
     const uint32_t mode = nm_v2_pass_timing_mode();
-    if ((mode == 2u && kind != kNMV2MarkCbBegin && kind != kNMV2MarkCbEnd) || (mode == 3u && kind == kNMV2MarkPassCleared)) return;
+    if ((mode == 2u && kind != kNMV2MarkCbBegin && kind != kNMV2MarkCbEnd) || (mode >= 3u && kind == kNMV2MarkPassCleared)) return;
     // The last sample is kept for the command buffer's end.
     if (_passTsCount >= kNMV2PassTsMarks || (_passTsCount == kNMV2PassTsMarks - 1u && kind != kNMV2MarkCbEnd)) return;
     const NmV2ResourceInfo res = _passTsBuffer->_res;
@@ -29034,6 +29101,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     if (rc != NM_V2_OK) return;
     _passTsKind[_passTsCount] = kind;
     _passTsInfo[_passTsCount] = info;
+    _passTsWhat[_passTsCount] = kind == kNMV2MarkPassBegin ? _passWhat | (uint64_t)(_diagDrawCount & 0xffffu) << 48 : (uint64_t)(_diagDrawCount & 0xffffu);
     _passTsCount += 1u;
 }
 // The timestamps that close a command buffer, whichever way it is committed (QuartzCore uses commitAndWaitUntilSubmitted).
@@ -31341,7 +31409,13 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         for (uint32_t ci = 0; ci < rp.color_count && ci < 8u; ++ci)
             if (rp.colors[ci].load_action == NM_LOAD_ACTION_CLEAR) passInfo |= kNMV2PassInfoClear;
         if (rp.has_depth_stencil && rp.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) passInfo |= kNMV2PassInfoClear;
-        [self _nmPassMark:kNMV2MarkPassBegin info:passInfo drain:(nm_v2_pass_timing_mode() == 3u)];
+        if (nm_v2_pass_timing_mode() == 4u) {
+            __unsafe_unretained NMV2Texture *c0 = rp.color_count > 0u ? colorTextures[0] : nil;
+            const uint32_t load = !c0 ? 0u : rp.colors[0].load_action == NM_LOAD_ACTION_CLEAR ? 1u : rp.colors[0].load_action == NM_LOAD_ACTION_LOAD ? 2u : 0u;
+            _passWhat = nm_v2_pass_what(rp.render_width, rp.render_height, c0 ? c0->_nmPixelFormat : 0u, c0 && c0->_layout == NM_LAYOUT_UBWC_4,
+                                        c0 && (c0->_iosurface || c0->_iosurfaceRoot), load, rp.has_depth_stencil);
+        }
+        [self _nmPassMark:kNMV2MarkPassBegin info:passInfo drain:(nm_v2_pass_timing_mode() >= 3u)];
     }
     const int32_t rc = (hasVisDesc || hasSepStencil)
         ? nm_v2_batch_begin_render_pass_mrt_full(
