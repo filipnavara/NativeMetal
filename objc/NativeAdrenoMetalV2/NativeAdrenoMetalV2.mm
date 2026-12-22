@@ -29230,6 +29230,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     std::vector<NMV2CmdPhysAccess> acc;
     nm_v2_append_texture_accesses(acc, twin->_linear, YES);
     if (acc.empty() || ![self _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) return NO;
+    // No command touches the IOSurface. Named in the submission it still reaches the kernel's list of written surfaces, and only that
+    // makes the display hold the flip until this command buffer is done.
+    const NmV2ResourceInfo &shown = twin->_linear->_res;
+    if (nm_v2_batch_use_resource(_batch, shown.token_id, shown.token_generation, shown.token_kind, shown.token_flags,
+                                 1u | nm_v2_lease_only_use_res_flag()) != NM_V2_OK) return NO;
     if (nm_v2_batch_barrier(_batch, 1u, 1u) != NM_V2_OK) return NO;
     _hasGpuCommands = YES;
     const int32_t answer = nm_v2_twin_tell(twin, 0u);

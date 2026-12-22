@@ -17845,6 +17845,60 @@ mod tests {
         nm_v2_device_destroy(dev);
     }
 
+    /// A frame the display shows compressed writes only the compositor's own texture. The display waits through its IOSurface, so the
+    /// submission must name that as written (NMV2CommandBuffer _twinShow): the kernel takes written surfaces from this list alone.
+    #[test]
+    fn a_surface_named_without_commands_reaches_the_kernel_as_written() {
+        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
+        mock.params_flags |= backend_xnu_adreno::abi::params_flags::SUBMIT_MANIFEST
+            | backend_xnu_adreno::abi::params_flags::SUBMIT_MANIFEST_SEED
+            | backend_xnu_adreno::abi::params_flags::STATUS_PAGE;
+        mock.auto_retire_status_page = false;
+        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect mock backend");
+        assert!(backend.manifest_submit_active());
+        assert!(backend.status_page_active());
+        let dev = device_create_with_backend(backend);
+        assert!(!dev.is_null());
+
+        let mut backing = vec![0u8; 8192];
+        let addr = ((backing.as_mut_ptr() as usize + 4095) & !4095) as u64;
+        let (mut screen, mut view, mut own, mut eff) = (NmV2ResourceInfo::default(), NmV2ResourceInfo::default(), NmV2ResourceInfo::default(), 0u32);
+        let kind = ResourceKind::Buffer as u16;
+        let (none, linear) = (PixelFormat::None as u16, ImageLayout::Linear as u16);
+        assert_eq!(
+            nm_v2_resource_alloc_ex(dev, kind, 4096, 4096, none, linear, 0, 0, 0, addr, ACCESS_READ | ACCESS_WRITE, &mut eff, &mut screen),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev, screen.token_id, screen.token_generation, screen.token_kind, screen.token_flags, kind, 0, 4096, none, 0, 0, 0, &mut view
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_resource_alloc(dev, kind, 4096, 4096, none, 0, 0, 0, 0, &mut own), NM_V2_OK);
+        for named in [false, true] {
+            let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+            assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+            assert_eq!(nm_v2_batch_blit_fill_buffer(batch, own.token_id, own.token_generation, own.token_kind, own.token_flags, 0, 256, 7), NM_V2_OK);
+            if named {
+                assert_eq!(
+                    nm_v2_batch_use_resource(batch, view.token_id, view.token_generation, view.token_kind, view.token_flags, 0x801),
+                    NM_V2_OK
+                );
+            }
+            let mut fence = 0u64;
+            assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+            assert_ne!(fence, 0);
+            let g = unsafe { &*dev }.inner.lock().unwrap();
+            let written = g.backend.transport().last_manifest_accesses.iter()
+                .filter(|a| a.2 & backend_xnu_adreno::abi::access_flags::WRITE != 0).count();
+            assert_eq!(written, usize::from(named));
+            drop(g);
+            nm_v2_batch_destroy(batch);
+        }
+        nm_v2_device_destroy(dev);
+    }
+
     #[test]
     fn ffi_method19_import_seeds_and_r21_status_page_and_pressure_trim() {
         let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
