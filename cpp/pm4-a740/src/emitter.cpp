@@ -10710,10 +10710,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
             case NM_CMD_WRITE_TIMESTAMP: {
                 const uint64_t dst_va = cmd.inline_args[0];
-                if (dst_va == 0 || (dst_va & 7u) != 0) {
+                const uint64_t cycles_va = cmd.inline_args[1];
+                if (dst_va == 0 || (dst_va & 7u) != 0 || (cycles_va & 7u) != 0) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
                 }
-                st = writer.ensure_budget(6, n_bos + 1, n_relocs, 0);
+                st = writer.ensure_budget(10, n_bos + 1, n_relocs, 0);
                 if (st != NM_EMIT_OK) return st;
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;
@@ -10730,6 +10731,20 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 };
                 st = writer.emit_pkt7(CP_REG_TO_MEM, pkt, 3);
                 if (st != NM_EMIT_OK) return st;
+                if constexpr (IbWriter::kGen8) {
+                    // Core clock cycles: the kernel sets CP counter 0 to A8XX_PERF_CP_ALWAYS_COUNT. The counters can be read
+                    // from here; their select registers cannot be written (CP_PROTECT), so there is only this one.
+                    if (cycles_va != 0) {
+                        const auto cyc0 = CP_REG_TO_MEM_0(.reg = REG_A8XX_RBBM_PERFCTR_CP(0), .cnt = 2, ._64b = true);
+                        const uint32_t cyc[3] = {
+                            static_cast<uint32_t>(cyc0.value),
+                            static_cast<uint32_t>(cycles_va & 0xFFFFFFFFu),
+                            static_cast<uint32_t>((cycles_va >> 32) & 0xFFFFFFFFu),
+                        };
+                        st = writer.emit_pkt7(CP_REG_TO_MEM, cyc, 3);
+                        if (st != NM_EMIT_OK) return st;
+                    }
+                }
                 break;
             }
 

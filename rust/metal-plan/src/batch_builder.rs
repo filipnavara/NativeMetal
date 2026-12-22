@@ -595,6 +595,8 @@ enum PlannedOp {
     WriteTimestamp {
         dst: NmResourceToken,
         dst_offset: u64,
+        /// The GPU's cycle count goes this many bytes after the time; 0: time only.
+        cycles_delta: u64,
     },
     FenceDep(NmFenceDependency),
     PresentScanout {
@@ -3392,8 +3394,21 @@ impl CommandPlan {
     }
 
     pub fn write_timestamp(&mut self, dst: NmResourceToken, dst_offset: u64) {
+        self.write_timestamp_and_cycles(dst, dst_offset, 0);
+    }
+
+    pub fn write_timestamp_and_cycles(
+        &mut self,
+        dst: NmResourceToken,
+        dst_offset: u64,
+        cycles_delta: u64,
+    ) {
         self.explicit_leases.add(dst, ACCESS_WRITE);
-        self.ops.push(PlannedOp::WriteTimestamp { dst, dst_offset });
+        self.ops.push(PlannedOp::WriteTimestamp {
+            dst,
+            dst_offset,
+            cycles_delta,
+        });
     }
 
     pub fn add_fence_dependency(&mut self, dep: NmFenceDependency) {
@@ -9136,11 +9151,16 @@ impl CommandPlan {
                         inline_args,
                     });
                 }
-                PlannedOp::WriteTimestamp { dst, dst_offset } => {
+                PlannedOp::WriteTimestamp {
+                    dst,
+                    dst_offset,
+                    cycles_delta,
+                } => {
                     let dst_idx = ensure_res(dst, &mut resources, res_index_by_id)?;
                     let desc = resources[dst_idx as usize];
                     let end = dst_offset
-                        .checked_add(8)
+                        .checked_add(cycles_delta)
+                        .and_then(|at| at.checked_add(8))
                         .ok_or(EmitStatus::BoundsOverflow)?;
                     if end > desc.gpu_addr.size_bytes {
                         eprintln!(
@@ -9163,7 +9183,7 @@ impl CommandPlan {
                         resource_count: 1,
                         payload_offset: 0,
                         payload_bytes: 0,
-                        inline_args: [va, 0, 0, 0, 0],
+                        inline_args: [va, if cycles_delta == 0 { 0 } else { va + cycles_delta }, 0, 0, 0],
                     });
                     relocs.push(NmRelocEntry {
                         command_index: cmd_idx,

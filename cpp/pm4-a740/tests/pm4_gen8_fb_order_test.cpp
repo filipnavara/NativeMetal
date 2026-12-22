@@ -102,6 +102,8 @@ std::vector<uint8_t> build_batch(uint64_t as_gen,
 }
 
 
+constexpr uint64_t kTimeVa = 0x1D0000000ull, kCyclesVa = kTimeVa + 0x20000u;
+
 struct Case {
     const char *name;
     bool ubwc;       // color(0) layout
@@ -146,7 +148,7 @@ Seen scan(const std::vector<uint32_t> &words) {
     return out;
 }
 
-Seen run(const Case &c) {
+std::vector<uint32_t> emit(const Case &c) {
     constexpr uint64_t gen = 7;
     const uint32_t dim = c.gmem ? 64u : 256u;
     NmA740Ubwc4Layout ubwc{};
@@ -236,6 +238,13 @@ Seen run(const Case &c) {
         d.inline_args[2] = 1;
     }
     cmd(NM_CMD_END_PASS).inline_args[0] = 1;
+    // As the pass timer does at the end of a pass: wait, then the time and the core clock's cycles.
+    auto &idle = cmd(NM_CMD_BARRIER);
+    idle.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH;
+    auto &stamp = cmd(NM_CMD_WRITE_TIMESTAMP);
+    stamp.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+    stamp.inline_args[0] = kTimeVa;
+    stamp.inline_args[1] = kCyclesVa;
 
     const auto batch = build_batch(gen, cmds, ress, {}, {}, pay);
     nm::pm4::IbLimits lim{};
@@ -244,7 +253,41 @@ Seen run(const Case &c) {
     const auto st = nm::pm4::emit_command_batch(batch.data(), batch.size(), gen, lim, sb);
     if (st != NM_EMIT_OK) std::printf("%s: emit status %d\n", c.name, static_cast<int>(st));
     assert(st == NM_EMIT_OK);
-    return scan(sb.words);
+    return sb.words;
+}
+
+// The stamp after a pass: a wait between the last draw and it, then CP_ALWAYS_ON_COUNTER and CP counter 0, 64 bits each. And the
+// window scissor of a direct pass: the whole target, or its first pixel with NATIVE_METAL_NULL_PIXELS=1.
+bool stamps_and_scissor(const Case &c, const std::vector<uint32_t> &words) {
+    const char *e = std::getenv("NATIVE_METAL_NULL_PIXELS");
+    const bool null_pixels = e && e[0] == '1' && !c.gmem;
+    const uint32_t br = GRAS_SC_WINDOW_SCISSOR_BR(A8XX, .dword = 0u).reg;
+    uint32_t waits = 0, scissor = ~0u;
+    std::vector<std::vector<uint32_t>> stamps;
+    for (size_t i = 0; i < words.size();) {
+        const uint32_t hdr = words[i], type = hdr >> 28u;
+        const uint32_t cnt = type == 4u ? (hdr & 0x7Fu) : (hdr & 0x7FFFu), op = (hdr >> 16u) & 0x7Fu;
+        if (type == 4u) {
+            const uint32_t base = (hdr >> 8u) & 0x3FFFFu;
+            if (br >= base && br < base + cnt) scissor = words[i + 1u + br - base];
+        } else if (op == CP_CONTEXT_REG_BUNCH) {
+            for (uint32_t k = 0; k + 1u < cnt; k += 2u) if (words[i + 1u + k] == br) scissor = words[i + 2u + k];
+        } else if (op == CP_DRAW_INDX_OFFSET) {
+            waits = 0;
+        } else if (op == CP_WAIT_FOR_IDLE) {
+            ++waits;
+        } else if (op == CP_REG_TO_MEM) {
+            stamps.push_back({words[i + 1u], words[i + 2u], words[i + 3u]});
+        }
+        i += 1u + cnt;
+    }
+    auto wants = [](uint32_t reg, uint64_t va) {
+        return std::vector<uint32_t>{reg | (2u << 18u) | (1u << 30u), static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32u)};
+    };
+    const bool stamped = waits > 0u && stamps.size() == 2u && stamps[0] == wants(0x08E7u, kTimeVa) && stamps[1] == wants(0x01B0u, kCyclesVa);
+    const bool clipped = c.gmem || (scissor == 0u) == null_pixels;
+    std::printf("%s %s: %zu stamps after %u waits, window ends at %08x\n", stamped && clipped ? "PASS" : "FAIL", c.name, stamps.size(), waits, scissor);
+    return stamped && clipped;
 }
 
 // A pipeline compiled for 64 fibers: SP_CS_CNTL_0, SP_CS_WGE_CNTL and SP_CS_WIE_CNTL_1 say THREAD128, SP_PS_WAVE_CNTL
@@ -315,7 +358,9 @@ int main() {
     };
     bool ok = true;
     for (const auto &x : t) {
-        const auto got = run(x.c);
+        const auto words = emit(x.c);
+        const auto got = scan(words);
+        ok = stamps_and_scissor(x.c, words) && ok;
         const auto &want = x.want[rule];
         const bool pass = got.modes == want.modes && got.drains == want.drains;
         std::printf("%s %s:", pass ? "PASS" : "FAIL", x.c.name);

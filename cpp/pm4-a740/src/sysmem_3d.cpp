@@ -667,6 +667,16 @@ bool mrt_skip_disabled() {
     return sDisabled;
 }
 
+// NATIVE_METAL_NULL_PIXELS=1, for measuring only, the picture is wrong: the window scissor of every direct pass is its first
+// pixel. All commands, vertices, waits, cache events, clears and copies stay; what is left of the GPU time is not pixel work.
+bool null_pixels() {
+    static const bool on = []() {
+        const char *e = getenv("NATIVE_METAL_NULL_PIXELS");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
 bool sysmem_fast_chain_disabled() {
     static const bool sDisabled = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_SYSMEM_FAST_CHAIN");
@@ -1458,7 +1468,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         }
         const auto win_tl_fc = GRAS_SC_WINDOW_SCISSOR_TL(NM_PM4_CHIP, .x = 0, .y = 0);
         const auto win_br_fc = GRAS_SC_WINDOW_SCISSOR_BR(
-            NM_PM4_CHIP, .x = pl.render_width - 1, .y = pl.render_height - 1);
+            NM_PM4_CHIP, .x = null_pixels() ? 0u : pl.render_width - 1, .y = null_pixels() ? 0u : pl.render_height - 1);
         const auto &att0 = pl.colors[0];
         enum a3xx_color_swap sw0{};
         enum a6xx_2d_ifmt ifmt0{};
@@ -1570,7 +1580,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     );
     const auto win_tl = GRAS_SC_WINDOW_SCISSOR_TL(NM_PM4_CHIP, .x = 0, .y = 0);
     const auto win_br = GRAS_SC_WINDOW_SCISSOR_BR(
-        NM_PM4_CHIP, .x = pl.render_width - 1, .y = pl.render_height - 1);
+        NM_PM4_CHIP, .x = null_pixels() ? 0u : pl.render_width - 1, .y = null_pixels() ? 0u : pl.render_height - 1);
     const auto a2d_tl = GRAS_A2D_SCISSOR_TL(NM_PM4_CHIP, .x = 0, .y = 0);
     const auto a2d_br = GRAS_A2D_SCISSOR_BR(
         NM_PM4_CHIP, .x = pl.render_width - 1, .y = pl.render_height - 1);

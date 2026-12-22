@@ -688,6 +688,10 @@ int32_t nm_v2_batch_signal_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32
 /* Write the GPU CP_ALWAYS_ON_COUNTER (64-bit, 19.2 MHz) to dst + dst_offset (8-byte aligned). */
 int32_t nm_v2_batch_write_timestamp(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,
                                     uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset);
+/* The same, and the core clock cycles counted so far at dst + dst_offset + cycles_delta (Adreno 8xx only). */
+int32_t nm_v2_batch_write_timestamp_and_cycles(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,
+                                               uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset,
+                                               uint64_t cycles_delta);
 int32_t nm_v2_batch_wait_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen,
                                uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset,
                                uint64_t value, uint32_t gpu_poll);

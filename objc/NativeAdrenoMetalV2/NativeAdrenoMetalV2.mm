@@ -3839,13 +3839,16 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
 // Off: with every command buffer writing into the one shared timestamp buffer, frames reached the screen ~50 ms late and the
 // display showed stale frames (nm30/nm31) -- likely false dependencies between command buffers through that buffer.
 // NATIVE_METAL_PASS_TIMING=1 turns it on for one process, for a measuring run only: the waits it adds make every frame slower.
-static BOOL nm_v2_pass_timing_enabled(void) {
-    static const BOOL sOn = []() -> BOOL {
+// 2 and 3 also sample the core clock's cycles and use the word layout of nm_v2_clock_stats_note: 2 only at the begin and end of a
+// command buffer (one wait at its end), 3 around every encoder.
+static uint32_t nm_v2_pass_timing_mode(void) {
+    static const uint32_t sMode = []() -> uint32_t {
         const char *e = getenv("NATIVE_METAL_PASS_TIMING");
-        return (e && e[0] == '1') ? YES : NO;
+        return (e && e[0] >= '1' && e[0] <= '3' && !e[1]) ? (uint32_t)(e[0] - '0') : 0u;
     }();
-    return sOn;
+    return sMode;
 }
+static BOOL nm_v2_pass_timing_enabled(void) { return nm_v2_pass_timing_mode() != 0u; }
 static constexpr uint32_t kNMV2PassTsMarks = 64u;    // timestamps per command buffer
 static constexpr uint32_t kNMV2PassTsBlocks = 256u;  // command buffers in flight (8 B x 64 x 256 = 128 KiB)
 enum : uint8_t {
@@ -3942,6 +3945,62 @@ static void nm_v2_pass_stats_note(NmV2Device *dev, const volatile uint64_t *t, c
     if (now - gNMV2PassStatsSentAt >= 1000000000ULL) {
         due = YES;
         gNMV2PassStatsSentAt = now;
+        memcpy(send, gNMV2PassStats, sizeof send);
+        memset(gNMV2PassStats, 0, sizeof gNMV2PassStats);
+    }
+    os_unfair_lock_unlock(&gNMV2PassStatsLock);
+    if (due && dev) (void)nm_v2_device_send_stats(dev, 0x50415353u, send, 16u);  // 'PASS'
+}
+// NATIVE_METAL_PASS_TIMING=2 and 3, in the same 16 words of the kernel, so `bench` has them under "passes" ([0..15] the render server,
+// [16..31] everyone else): [0] command buffers, [1] us, [2] thousand cycles; [3] passes from 1 MP on, [4] us, [5] kcycles; [6] smaller
+// passes, [7] us, [8] kcycles; [9] compute and blit encoders' us, [10] kcycles; [11] us outside all of these; [12] full waits and
+// [13] draws put into command streams; [14] command buffers left out because a sample was missing or there were too many; [15] the
+// slowest us. MHz = 1000 * kcycles / us. Sent ten times a second, so that a gesture gets its own numbers.
+static void nm_v2_clock_stats_note(NmV2Device *dev, const volatile uint64_t *t, const volatile uint64_t *c, const uint8_t *kind,
+                                   const uint32_t *info, uint32_t n) {
+    static uint64_t sWaits, sDraws;
+    uint64_t ts[kNMV2PassTsMarks], cy[kNMV2PassTsMarks];
+    bool good = t && c && n >= 2u && n < kNMV2PassTsMarks && kind[n - 1] == kNMV2MarkCbEnd;
+    for (uint32_t i = 0; good && i < n; ++i) {
+        ts[i] = t[i]; cy[i] = c[i];
+        good = ts[i] != 0ULL && (!i || (ts[i] >= ts[i - 1] && cy[i] >= cy[i - 1]));
+    }
+    if (good && ts[n - 1] - ts[0] > 19200000ULL) good = false;
+    auto us = [&](uint32_t a, uint32_t b) -> uint32_t { return (uint32_t)((ts[b] - ts[a]) * 10ULL / 192ULL); };
+    auto kc = [&](uint32_t a, uint32_t b) -> uint32_t { return (uint32_t)((cy[b] - cy[a]) / 1000ULL); };
+    uint32_t w[16] = {};
+    if (good) {
+        w[0] = 1u; w[1] = w[15] = us(0u, n - 1u); w[2] = kc(0u, n - 1u);
+        uint32_t at = 0u, inside = 0u;
+        for (uint32_t i = 0; i < n; ++i) {
+            switch (kind[i]) {
+            case kNMV2MarkPassBegin: case kNMV2MarkComputeBegin: case kNMV2MarkBlitBegin: at = i; break;
+            case kNMV2MarkPassEnd: {
+                const uint32_t kpx = info[at] & ~(kNMV2PassInfoClear | kNMV2PassInfoShared), g = kpx >= 1000u ? 3u : 6u;
+                w[g] += 1u; w[g + 1u] += us(at, i); w[g + 2u] += kc(at, i); inside += us(at, i);
+                break;
+            }
+            case kNMV2MarkComputeEnd: case kNMV2MarkBlitEnd: w[9] += us(at, i); w[10] += kc(at, i); inside += us(at, i); break;
+            default: break;
+            }
+        }
+        if (nm_v2_pass_timing_mode() == 3u) w[11] = w[1] > inside ? w[1] - inside : 0u;
+    } else {
+        w[14] = 1u;
+    }
+    uint32_t send[16];
+    BOOL due = NO;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&gNMV2PassStatsLock);
+    for (unsigned i = 0; i < 15; ++i) gNMV2PassStats[i] += w[i];
+    if (w[15] > gNMV2PassStats[15]) gNMV2PassStats[15] = w[15];
+    if (now - gNMV2PassStatsSentAt >= 100000000ULL) {
+        due = YES;
+        gNMV2PassStatsSentAt = now;
+        uint64_t e[16];
+        nm_pm4_a740_get_emit_counters(e);
+        gNMV2PassStats[12] = (uint32_t)(e[8] - sWaits); sWaits = e[8];    // NM_PM4_CNT_WFI
+        gNMV2PassStats[13] = (uint32_t)(e[9] - sDraws); sDraws = e[9];    // NM_PM4_CNT_DRAWS
         memcpy(send, gNMV2PassStats, sizeof send);
         memset(gNMV2PassStats, 0, sizeof gNMV2PassStats);
     }
@@ -27111,7 +27170,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             nm_v2_resource_prepare_cpu_read(psSt->_dev, res.token_id, res.token_generation, res.token_kind, res.token_flags);
             const volatile uint64_t *p = (const volatile uint64_t *)((const uint8_t *)_passTsBuffer.contents +
                                                                      (size_t)_passTsBlock * kNMV2PassTsMarks * 8u);
-            nm_v2_pass_stats_note(psSt->_dev, p, _passTsKind, _passTsInfo, _passTsCount);
+            if (nm_v2_pass_timing_mode() >= 2u)
+                nm_v2_clock_stats_note(psSt->_dev, p, p + kNMV2PassTsBlocks * kNMV2PassTsMarks, _passTsKind, _passTsInfo, _passTsCount);
+            else
+                nm_v2_pass_stats_note(psSt->_dev, p, _passTsKind, _passTsInfo, _passTsCount);
         }
         _passTsCount = 0u;
     }
@@ -28867,7 +28929,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         NMV2Buffer *tb = nil;
         NMV2_LOCK(st) { tb = st->_passTsBuffer; }
         if (!tb) {
-            id<MTLBuffer> nb = [_device newBufferWithLength:(NSUInteger)kNMV2PassTsBlocks * kNMV2PassTsMarks * 8u
+            id<MTLBuffer> nb = [_device newBufferWithLength:(NSUInteger)kNMV2PassTsBlocks * kNMV2PassTsMarks * 16u  // times, then cycles
                                                     options:MTLResourceStorageModeShared];
             if (!nb || ![nb isKindOfClass:[NMV2Buffer class]]) { _passTsOff = YES; return; }
             NMV2_LOCK(st) {
@@ -28880,14 +28942,18 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         _passTsCount = 0u;
         if (kind != kNMV2MarkCbBegin) [self _nmPassMark:kNMV2MarkCbBegin info:0u drain:NO];
     }
+    const uint32_t mode = nm_v2_pass_timing_mode();
+    if ((mode == 2u && kind != kNMV2MarkCbBegin && kind != kNMV2MarkCbEnd) || (mode == 3u && kind == kNMV2MarkPassCleared)) return;
     // The last sample is kept for the command buffer's end.
     if (_passTsCount >= kNMV2PassTsMarks || (_passTsCount == kNMV2PassTsMarks - 1u && kind != kNMV2MarkCbEnd)) return;
     const NmV2ResourceInfo res = _passTsBuffer->_res;
     if (drain && nm_v2_batch_barrier(_batch, 1u, 0u) != NM_V2_OK) return;
-    if (nm_v2_batch_write_timestamp(_batch, res.token_id, res.token_generation, res.token_kind, res.token_flags,
-                                    ((uint64_t)_passTsBlock * kNMV2PassTsMarks + _passTsCount) * 8u) != NM_V2_OK) {
-        return;
-    }
+    const uint64_t slot = ((uint64_t)_passTsBlock * kNMV2PassTsMarks + _passTsCount) * 8u;
+    const int32_t rc = mode >= 2u
+        ? nm_v2_batch_write_timestamp_and_cycles(_batch, res.token_id, res.token_generation, res.token_kind, res.token_flags, slot,
+                                                 (uint64_t)kNMV2PassTsBlocks * kNMV2PassTsMarks * 8u)
+        : nm_v2_batch_write_timestamp(_batch, res.token_id, res.token_generation, res.token_kind, res.token_flags, slot);
+    if (rc != NM_V2_OK) return;
     _passTsKind[_passTsCount] = kind;
     _passTsInfo[_passTsCount] = info;
     _passTsCount += 1u;
@@ -31141,7 +31207,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         for (uint32_t ci = 0; ci < rp.color_count && ci < 8u; ++ci)
             if (rp.colors[ci].load_action == NM_LOAD_ACTION_CLEAR) passInfo |= kNMV2PassInfoClear;
         if (rp.has_depth_stencil && rp.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) passInfo |= kNMV2PassInfoClear;
-        [self _nmPassMark:kNMV2MarkPassBegin info:passInfo drain:NO];
+        [self _nmPassMark:kNMV2MarkPassBegin info:passInfo drain:(nm_v2_pass_timing_mode() == 3u)];
     }
     const int32_t rc = (hasVisDesc || hasSepStencil)
         ? nm_v2_batch_begin_render_pass_mrt_full(
@@ -39521,7 +39587,7 @@ regularIndexed:
         if (rc != NM_V2_OK) {
             [self _recordError:rc message:@"nm_v2_batch_end_render_pass failed"];
         } else {
-            [_cmdBuf _nmPassMark:kNMV2MarkPassEnd info:0u drain:NO];  // the pass end already waits for idle
+            [_cmdBuf _nmPassMark:kNMV2MarkPassEnd info:0u drain:YES];  // a direct pass ends without a wait
         }
     }
     if (_cmdBuf) {
