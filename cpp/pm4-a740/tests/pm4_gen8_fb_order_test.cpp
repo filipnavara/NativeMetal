@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // gen8 (Adreno 810) only, build with -DNM_PM4_CHIP=A8XX: GRAS_SC_CNTL.single_prim_mode at every draw.
 // A draw that reads the framebuffer must run with FLUSH_PER_OVERLAP_AND_OVERWRITE, in SYSMEM and in GMEM, whether the
-// target has UBWC or not; other SYSMEM draws keep NO_FLUSH. With NATIVE_METAL_A810_FB_ORDER=0 in the environment the
-// test expects the A740 rule instead.
+// target has UBWC or not. Once a pass runs that way it stays so, and only its first framebuffer-fetch barrier is emitted:
+// later ones would drain the GPU for overlaps GRAS already orders. Draws before the first such draw keep NO_FLUSH.
+// NATIVE_METAL_A810_FB_BARRIERS=1: every barrier again, and NO_FLUSH for the draws between. NATIVE_METAL_A810_FB_ORDER=0:
+// the A740 rule. The test expects what its environment asks for. It also checks that compute registers say THREAD128.
 
 #undef NDEBUG
 #include <cassert>
@@ -107,11 +109,16 @@ struct Case {
     bool pass_order; // planner's RASTER_ORDER_FEEDBACK
 };
 
-// single_prim_mode in force at each draw. The body of a one-tile GMEM pass is in the IB itself.
-std::vector<uint32_t> modes_at_draws(const std::vector<uint32_t> &words) {
+struct Seen {
+    std::vector<uint32_t> modes;  // single_prim_mode in force at each draw
+    uint32_t drains = 0;          // CP_WAIT_FOR_IDLE between the first and the last draw
+};
+
+// The body of a one-tile GMEM pass is in the IB itself.
+Seen scan(const std::vector<uint32_t> &words) {
     const uint32_t reg = GRAS_SC_CNTL(A8XX, .dword = 0u).reg;
-    std::vector<uint32_t> out;
-    uint32_t mode = 0xFFu;
+    Seen out;
+    uint32_t mode = 0xFFu, waits = 0;
     for (size_t i = 0; i < words.size();) {
         const uint32_t hdr = words[i], type = hdr >> 28u;
         const uint32_t cnt = type == 4u ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
@@ -125,7 +132,11 @@ std::vector<uint32_t> modes_at_draws(const std::vector<uint32_t> &words) {
                     if (words[i + 1u + k] == reg) mode = (words[i + 2u + k] >> 3u) & 3u;
                 }
             } else if (op == CP_DRAW_INDX_OFFSET) {
-                out.push_back(mode);
+                if (!out.modes.empty()) out.drains += waits;
+                waits = 0;
+                out.modes.push_back(mode);
+            } else if (op == CP_WAIT_FOR_IDLE) {
+                ++waits;
             }
         } else {
             break;
@@ -135,7 +146,7 @@ std::vector<uint32_t> modes_at_draws(const std::vector<uint32_t> &words) {
     return out;
 }
 
-std::vector<uint32_t> run(const Case &c) {
+Seen run(const Case &c) {
     constexpr uint64_t gen = 7;
     const uint32_t dim = c.gmem ? 64u : 256u;
     NmA740Ubwc4Layout ubwc{};
@@ -208,7 +219,7 @@ std::vector<uint32_t> run(const Case &c) {
     bp.inline_args[0] = 1;
     bp.inline_args[1] = 1;
     bp.inline_args[2] = c.pass_order ? NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK : 0ull;
-    for (uint32_t off : {plain_off, fb_off, plain_off}) {
+    for (uint32_t off : {plain_off, fb_off, plain_off, fb_off, fb_off}) {
         if (off == fb_off) {
             auto &bar = cmd(NM_CMD_BARRIER);
             bar.flags |= NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
@@ -233,30 +244,85 @@ std::vector<uint32_t> run(const Case &c) {
     const auto st = nm::pm4::emit_command_batch(batch.data(), batch.size(), gen, lim, sb);
     if (st != NM_EMIT_OK) std::printf("%s: emit status %d\n", c.name, static_cast<int>(st));
     assert(st == NM_EMIT_OK);
-    return modes_at_draws(sb.words);
+    return scan(sb.words);
+}
+
+// A pipeline compiled for 64 fibers: SP_CS_CNTL_0, SP_CS_WGE_CNTL and SP_CS_WIE_CNTL_1 say THREAD128, SP_PS_WAVE_CNTL
+// THREAD64 (Mesa on devices without double threadsize). NATIVE_METAL_A810_CS_THREAD64=1: the compiled size.
+bool compute_threadsize() {
+    const char *e = std::getenv("NATIVE_METAL_A810_CS_THREAD64");
+    const uint32_t want = e && e[0] == '1' ? THREAD64 : THREAD128;
+    nm::pm4::IbLimits lim{};
+    lim.emit_ib1_preamble = false;
+    nm::pm4::IbWriter w(lim);
+    assert(w.ensure_budget(256u, 0u, 0u, 0u) == NM_EMIT_OK);
+    nm::pm4::PersistentComputeState cs{};
+    cs.valid = true;
+    cs.shader_va = 0x1C3000000ull;
+    cs.constlen_vec4s = 4;
+    cs.full_regs = 4;
+    cs.thread128 = cs.compiled_thread128 = false;
+    cs.local_id_regid = cs.linear_local_id_regid = 0xFCu;
+    cs.wgid_constid = cs.wgsize_constid = cs.wgoffset_constid = 0xFCu;
+    w.set_compute_state(cs);
+    assert(w.emit_compute_pipeline_state(cs) == NM_EMIT_OK);
+    assert(w.sync_compute_threadsize(false, 9u, 0) == NM_EMIT_OK);  // writes the three registers again
+    nm::pm4::SegmentedBatch sb{};
+    assert(w.finish(sb) == NM_EMIT_OK);
+    const struct { uint32_t reg, mask, val; } regs[] = {
+        {A6XX_SP_CS_CNTL_0(.dword = 0u).reg, static_cast<uint32_t>(A6XX_SP_CS_CNTL_0(.threadsize = THREAD128).value), want},
+        {SP_CS_WGE_CNTL(A8XX, .dword = 0u).reg, static_cast<uint32_t>(SP_CS_WGE_CNTL(A8XX, .threadsize = THREAD128).value), want},
+        {SP_CS_WIE_CNTL_1(A8XX, .dword = 0u).reg, static_cast<uint32_t>(SP_CS_WIE_CNTL_1(A8XX, .threadsize = THREAD128).value), want},
+        {SP_PS_WAVE_CNTL(A8XX, .dword = 0u).reg, static_cast<uint32_t>(SP_PS_WAVE_CNTL(A8XX, .threadsize = THREAD128).value), THREAD64},
+    };
+    uint32_t good[4] = {}, bad = 0;
+    auto check = [&](uint32_t reg, uint32_t val) {
+        for (uint32_t k = 0; k < 4u; ++k) {
+            if (regs[k].reg != reg) continue;
+            if (((val & regs[k].mask) != 0u) == (regs[k].val == THREAD128)) ++good[k]; else ++bad;
+        }
+    };
+    for (size_t i = 0; i < sb.words.size();) {
+        const uint32_t hdr = sb.words[i], type = hdr >> 28u;
+        const uint32_t cnt = type == 4u ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
+        if (type != 4u && type != 7u) break;
+        if (type == 4u) {
+            for (uint32_t k = 0; k < cnt; ++k) check(((hdr >> 8u) & 0x3FFFFu) + k, sb.words[i + 1u + k]);
+        } else if (((hdr >> 16u) & 0x7Fu) == CP_CONTEXT_REG_BUNCH) {
+            for (uint32_t k = 0; k + 1u < cnt; k += 2u) check(sb.words[i + 1u + k], sb.words[i + 2u + k]);
+        }
+        i += 1u + cnt;
+    }
+    const bool pass = bad == 0u && good[0] == 2u && good[1] == 2u && good[2] == 2u && good[3] == 1u;
+    std::printf("%s compute threadsize: %u %u %u %u, %u wrong\n", pass ? "PASS" : "FAIL", good[0], good[1], good[2], good[3], bad);
+    return pass;
 }
 
 }  // namespace
 
 int main() {
-    const char *e = std::getenv("NATIVE_METAL_A810_FB_ORDER");
-    const bool off = e && e[0] == '0';
+    auto env = [](const char *n) { const char *e = std::getenv(n); return e ? e[0] : '\0'; };
+    const int rule = env("NATIVE_METAL_A810_FB_ORDER") == '0' ? 2 : env("NATIVE_METAL_A810_FB_BARRIERS") == '1' ? 1 : 0;
     const uint32_t N = NO_FLUSH, W = FLUSH_PER_OVERLAP_AND_OVERWRITE, O = FLUSH_PER_OVERLAP;
-    struct { Case c; std::vector<uint32_t> on, off; } t[] = {
-        {{"sysmem ubwc", true, false, false}, {N, W, N}, {N, O, N}},
-        {{"sysmem linear", false, false, false}, {N, W, N}, {N, N, N}},
-        {{"sysmem pass order", true, false, true}, {W, W, W}, {W, W, W}},
-        {{"gmem ubwc", true, true, false}, {W, W, W}, {N, N, N}},
-        {{"gmem linear", false, true, false}, {W, W, W}, {N, N, N}},
+    using V = std::vector<uint32_t>;
+    // Per rule: modes, waits between draws. A GMEM barrier is two waits, a SYSMEM one is one.
+    struct { Case c; struct { V modes; uint32_t drains; } want[3]; } t[] = {
+        {{"sysmem ubwc", true, false, false}, {{{N, W, W, W, W}, 1}, {{N, W, N, W, W}, 3}, {{N, O, N, O, O}, 3}}},
+        {{"sysmem linear", false, false, false}, {{{N, W, W, W, W}, 1}, {{N, W, N, W, W}, 3}, {{N, N, N, N, N}, 3}}},
+        {{"sysmem pass order", true, false, true}, {{{W, W, W, W, W}, 0}, {{W, W, W, W, W}, 3}, {{W, W, W, W, W}, 3}}},
+        {{"gmem ubwc", true, true, false}, {{{W, W, W, W, W}, 2}, {{W, W, W, W, W}, 6}, {{N, N, N, N, N}, 6}}},
+        {{"gmem linear", false, true, false}, {{{W, W, W, W, W}, 2}, {{W, W, W, W, W}, 6}, {{N, N, N, N, N}, 6}}},
     };
     bool ok = true;
     for (const auto &x : t) {
         const auto got = run(x.c);
-        const auto &want = off ? x.off : x.on;
-        std::printf("%s %s:", got == want ? "PASS" : "FAIL", x.c.name);
-        for (uint32_t m : got) std::printf(" %u", m);
-        std::printf("\n");
-        ok = ok && got == want;
+        const auto &want = x.want[rule];
+        const bool pass = got.modes == want.modes && got.drains == want.drains;
+        std::printf("%s %s:", pass ? "PASS" : "FAIL", x.c.name);
+        for (uint32_t m : got.modes) std::printf(" %u", m);
+        std::printf(", %u waits\n", got.drains);
+        ok = ok && pass;
     }
+    ok = compute_threadsize() && ok;
     return ok ? 0 : 1;
 }

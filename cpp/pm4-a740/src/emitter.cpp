@@ -328,6 +328,19 @@ bool gen8_fb_order() {
     return on;
 }
 
+// gen8: let GRAS order the framebuffer-fetch draws of a pass instead of draining the GPU before each of them. The first
+// barrier of a pass stays (the draws before it ran unordered); from then on the pass keeps FLUSH_PER_OVERLAP_AND_OVERWRITE,
+// which waits only where primitives overlap, as Mesa does for rasterization-order attachment access (tu_pipeline.cc
+// tu6_emit_prim_mode_sysmem: no barrier between such draws). NATIVE_METAL_A810_FB_BARRIERS=1 emits every barrier again.
+bool gen8_fb_skip_barriers() {
+    if constexpr (!IbWriter::kGen8) return false;
+    static const bool every = []() {
+        const char *e = getenv("NATIVE_METAL_A810_FB_BARRIERS");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return !every && gen8_fb_order();
+}
+
 // NATIVE_METAL_PROFILE_CTRS=1: snapshot A7xx SP/TP/UCHE perf counters next to every pass
 // profiling timestamp (same raw countables as Qualcomm's AGI/gpudataproducer derived metrics,
 // see Mesa fd7_perfcntr.c), so per-pass instruction/texture/memory work can be compared with the
@@ -1511,6 +1524,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         bool pass_has_ubwc_color = false;
         bool pass_raster_order_feedback = false;
         bool single_prim_flush_active = false;
+        // gen8_fb_skip_barriers(): every draw since the last framebuffer-fetch barrier (or the pass start) ran, or will
+        // run, with single_prim_flush_active.
+        bool fb_draws_ordered = true;
+        bool gmem_fb_barrier_done = false;
         bool cur_pipe_reads_fb = false;
         struct ProfDrawStat {
             uint32_t draws = 0u;
@@ -2532,7 +2549,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     // before the draw does not order them.
                     const bool want_flush =
                         pstate.pass_raster_order_feedback ||
-                        (reads_fb && (pstate.pass_has_ubwc_color || gen8_fb_order()));
+                        (reads_fb && (pstate.pass_has_ubwc_color || gen8_fb_order())) ||
+                        (pstate.single_prim_flush_active && gen8_fb_skip_barriers());
+                    if (!want_flush) pstate.fb_draws_ordered = false;
                     if (want_flush != pstate.single_prim_flush_active) {
                         const auto fb_prim_mode = (dst_writer.is_a750() || gen8_fb_order())
                                                       ? FLUSH_PER_OVERLAP_AND_OVERWRITE
@@ -3537,6 +3556,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const bool fb_fetch_only = (c.inline_args[0] == 1ULL && c.inline_args[1] == 0ULL);
                 if (!record_only) {
                     if (fb_fetch_only) {
+                        if (gen8_fb_skip_barriers() && pstate.single_prim_flush_active && pstate.fb_draws_ordered) {
+                            return NM_EMIT_OK;
+                        }
+                        pstate.fb_draws_ordered = true;
                         rs = dst_writer.ensure_budget(80, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
                         if (rs != NM_EMIT_OK) return rs;
                         return dst_writer.emit_a740_fb_fetch_barrier();
@@ -3564,6 +3587,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (fb_fetch_only) {
                     if (pstate.binning_only) {
                         return NM_EMIT_OK;
+                    }
+                    // The GMEM preamble orders the whole pass (gmem_fb_order); the first barrier also makes the tile's
+                    // loaded and cleared pixels readable (defer_fb_tile_begin_sync).
+                    if (gen8_fb_skip_barriers()) {
+                        if (pstate.gmem_fb_barrier_done) return NM_EMIT_OK;
+                        pstate.gmem_fb_barrier_done = true;
                     }
                     return dst_writer.emit_a740_gmem_fb_fetch_barrier();
                 }
