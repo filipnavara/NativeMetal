@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// gen8 (Adreno 810) only, build with -DNM_PM4_CHIP=A8XX: GRAS_SC_CNTL.single_prim_mode at every draw.
+// A draw that reads the framebuffer must run with FLUSH_PER_OVERLAP_AND_OVERWRITE, in SYSMEM and in GMEM, whether the
+// target has UBWC or not; other SYSMEM draws keep NO_FLUSH. With NATIVE_METAL_A810_FB_ORDER=0 in the environment the
+// test expects the A740 rule instead.
+
+#undef NDEBUG
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "native_metal/command_batch.h"
+#include "pm4_a740/ib_writer.hpp"
+#include "pm4_a740/ubwc_a740.h"
+
+static_assert(nm::pm4::IbWriter::kGen8, "build with -DNM_PM4_CHIP=A8XX");
+
+namespace {
+
+NmResourceDescriptor make_res(uint64_t id, uint16_t kind, uint64_t va, uint64_t size,
+                              uint64_t as_gen, uint16_t fmt = NM_FMT_NONE,
+                              uint32_t w = 0, uint32_t h = 0, uint32_t stride = 0,
+                              uint16_t layout = NM_LAYOUT_LINEAR) {
+    NmResourceDescriptor d{};
+    d.token.id = id;
+    d.token.generation = 1;
+    d.token.kind = kind;
+    d.gpu_addr.va = va;
+    d.gpu_addr.address_space_generation = as_gen;
+    d.gpu_addr.size_bytes = size;
+    d.gpu_addr.align_bytes = 4096;
+    d.visibility.coherency_mode = NM_COHERENCY_OWNED_COHERENT;
+    d.visibility.cpu_access_mask = 3;
+    d.visibility.gpu_access_mask = 3;
+    d.layout = layout;
+    d.pixel_format = fmt;
+    d.width = w;
+    d.height = h;
+    d.stride_bytes = stride;
+    return d;
+}
+
+std::vector<uint8_t> build_batch(uint64_t as_gen,
+                                 const std::vector<NmCommandRecord> &cmds,
+                                 const std::vector<NmResourceDescriptor> &ress,
+                                 const std::vector<NmRelocEntry> &rels,
+                                 const std::vector<NmFenceDependency> &fences,
+                                 const std::vector<uint8_t> &payload) {
+    NmCommandBatchHeader hdr{};
+    hdr.magic = NM_COMMAND_BATCH_MAGIC;
+    hdr.abi_major = NM_COMMAND_BATCH_ABI_MAJOR;
+    hdr.abi_minor = NM_COMMAND_BATCH_ABI_MINOR;
+    hdr.header_bytes = sizeof(NmCommandBatchHeader);
+    hdr.feature_bits = 1;
+    hdr.backend_kind = NM_BACKEND_LINUX_MSM;
+    hdr.flags = NM_BATCH_FLAG_RELEASE_NO_SAMPLING;
+    hdr.address_space_generation = as_gen;
+    hdr.batch_id = 100;
+    hdr.command_count = static_cast<uint32_t>(cmds.size());
+    hdr.resource_count = static_cast<uint32_t>(ress.size());
+    hdr.reloc_count = static_cast<uint32_t>(rels.size());
+    hdr.fence_count = static_cast<uint32_t>(fences.size());
+
+    uint32_t off = sizeof(NmCommandBatchHeader);
+    hdr.commands_offset = off;
+    hdr.commands_bytes = hdr.command_count * static_cast<uint32_t>(sizeof(NmCommandRecord));
+    off += hdr.commands_bytes;
+
+    hdr.resources_offset = off;
+    hdr.resources_bytes = hdr.resource_count * static_cast<uint32_t>(sizeof(NmResourceDescriptor));
+    off += hdr.resources_bytes;
+
+    hdr.relocs_offset = off;
+    hdr.relocs_bytes = hdr.reloc_count * static_cast<uint32_t>(sizeof(NmRelocEntry));
+    off += hdr.relocs_bytes;
+
+    hdr.fences_offset = off;
+    hdr.fences_bytes = hdr.fence_count * static_cast<uint32_t>(sizeof(NmFenceDependency));
+    off += hdr.fences_bytes;
+
+    hdr.payload_offset = off;
+    hdr.payload_bytes = static_cast<uint32_t>(payload.size());
+    off += hdr.payload_bytes;
+    hdr.total_bytes = off;
+
+    std::vector<uint8_t> out(off, 0);
+    std::memcpy(out.data(), &hdr, sizeof(hdr));
+    if (!cmds.empty()) std::memcpy(out.data() + hdr.commands_offset, cmds.data(), hdr.commands_bytes);
+    if (!ress.empty()) std::memcpy(out.data() + hdr.resources_offset, ress.data(), hdr.resources_bytes);
+    if (!rels.empty()) std::memcpy(out.data() + hdr.relocs_offset, rels.data(), hdr.relocs_bytes);
+    if (!fences.empty()) std::memcpy(out.data() + hdr.fences_offset, fences.data(), hdr.fences_bytes);
+    if (!payload.empty()) std::memcpy(out.data() + hdr.payload_offset, payload.data(), hdr.payload_bytes);
+
+    uint32_t crc = nm_command_batch_compute_checksum(out.data(), out.size());
+    std::memcpy(out.data() + offsetof(NmCommandBatchHeader, checksum), &crc, sizeof(crc));
+    return out;
+}
+
+
+struct Case {
+    const char *name;
+    bool ubwc;       // color(0) layout
+    bool gmem;       // small pass with a memoryless coverage target, stays in GMEM
+    bool pass_order; // planner's RASTER_ORDER_FEEDBACK
+};
+
+// single_prim_mode in force at each draw. The body of a one-tile GMEM pass is in the IB itself.
+std::vector<uint32_t> modes_at_draws(const std::vector<uint32_t> &words) {
+    const uint32_t reg = GRAS_SC_CNTL(A8XX, .dword = 0u).reg;
+    std::vector<uint32_t> out;
+    uint32_t mode = 0xFFu;
+    for (size_t i = 0; i < words.size();) {
+        const uint32_t hdr = words[i], type = hdr >> 28u;
+        const uint32_t cnt = type == 4u ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
+        if (type == 4u) {
+            const uint32_t base = (hdr >> 8u) & 0x3FFFFu;
+            if (reg >= base && reg < base + cnt) mode = (words[i + 1u + reg - base] >> 3u) & 3u;
+        } else if (type == 7u) {
+            const uint32_t op = (hdr >> 16u) & 0x7Fu;
+            if (op == CP_CONTEXT_REG_BUNCH) {
+                for (uint32_t k = 0; k + 1u < cnt; k += 2u) {
+                    if (words[i + 1u + k] == reg) mode = (words[i + 2u + k] >> 3u) & 3u;
+                }
+            } else if (op == CP_DRAW_INDX_OFFSET) {
+                out.push_back(mode);
+            }
+        } else {
+            break;
+        }
+        i += 1u + cnt;
+    }
+    return out;
+}
+
+std::vector<uint32_t> run(const Case &c) {
+    constexpr uint64_t gen = 7;
+    const uint32_t dim = c.gmem ? 64u : 256u;
+    NmA740Ubwc4Layout ubwc{};
+    assert(nm_a740_compute_ubwc4_layout(dim, dim, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &ubwc) == NM_EMIT_OK);
+    const uint32_t stride = c.ubwc ? ubwc.pixel_pitch : dim * 4u;
+    const uint64_t bytes = c.ubwc ? ubwc.total_bo_bytes : static_cast<uint64_t>(stride) * dim;
+    const uint16_t layout = c.ubwc ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
+    std::vector<NmResourceDescriptor> ress = {
+        make_res(1, NM_RES_TEXTURE_2D, 0x1C0000000ull, bytes, gen, NM_FMT_BGRA8_UNORM, dim, dim, stride, layout),
+        make_res(2, NM_RES_TEXTURE_2D, 0x1C1000000ull, dim * dim * 4ull, gen, NM_FMT_RG16_FLOAT, dim, dim, dim * 4u),
+        make_res(3, NM_RES_SHADER_BINARY, 0x1C2000000ull, 4096, gen),
+        make_res(4, NM_RES_SHADER_BINARY, 0x1C2010000ull, 4096, gen),
+    };
+    NmRenderPassBeginPayload rp{};
+    rp.render_width = rp.render_height = dim;
+    rp.sample_count = 1;
+    rp.reserved = 1;
+    rp.render_mode = c.gmem ? NM_RENDER_MODE_GMEM : NM_RENDER_MODE_SYSMEM;
+    rp.color_count = c.gmem ? 2u : 1u;
+    for (uint32_t i = 0; i < rp.color_count; ++i) {
+        auto &a = rp.colors[i];
+        a.va = ress[i].gpu_addr.va;
+        a.width = a.height = dim;
+        a.pixel_format = ress[i].pixel_format;
+        a.layout = ress[i].layout;
+        a.stride_bytes = ress[i].stride_bytes;
+        a.size_bytes = ress[i].gpu_addr.size_bytes;
+        a.load_action = i == 0u ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_CLEAR;
+        a.store_action = i == 0u ? NM_STORE_ACTION_STORE : NM_STORE_ACTION_DONT_CARE;
+    }
+    NmRenderPipelinePayload fb{};
+    fb.vs_va = ress[2].gpu_addr.va;
+    fb.fs_va = ress[3].gpu_addr.va;
+    fb.vs_constlen_vec4s = fb.fs_constlen_vec4s = 4;
+    fb.vs_instrlen = fb.fs_instrlen = 2;
+    fb.vs_full_regs = fb.fs_full_regs = 2;
+    fb.vpc_stride = 4;
+    fb.psize_loc = 255;
+    fb.vs_out_count = 1;
+    fb.ps_ij_persp_pixel_regid = 0xFC;
+    fb.sample_count = 1;
+    fb.mrt0_format = NM_FMT_BGRA8_UNORM;
+    fb.color_write_mask = 0xFu;
+    fb.fs_flags = 1u << 8u;  // reads color(0)
+    NmRenderPipelinePayload plain = fb;
+    plain.fs_flags = 0u;
+
+    std::vector<uint8_t> pay;
+    auto put = [&](const auto &v) {
+        while (pay.size() % 8u) pay.push_back(0u);
+        const uint32_t off = static_cast<uint32_t>(pay.size());
+        pay.resize(off + sizeof(v));
+        std::memcpy(pay.data() + off, &v, sizeof(v));
+        return off;
+    };
+    const uint32_t rp_off = put(rp), plain_off = put(plain), fb_off = put(fb);
+    std::vector<NmCommandRecord> cmds;
+    auto cmd = [&](uint16_t op) -> NmCommandRecord & {
+        NmCommandRecord r{};
+        r.opcode = op;
+        r.flags = op == NM_CMD_END_PASS ? NM_CMD_FLAG_SAFE_SPLIT_POINT : NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        r.pass_id = 1;
+        cmds.push_back(r);
+        return cmds.back();
+    };
+    auto &bp = cmd(NM_CMD_BEGIN_PASS);
+    bp.resource_count = rp.color_count;
+    bp.payload_offset = rp_off;
+    bp.payload_bytes = sizeof(rp);
+    bp.inline_args[0] = 1;
+    bp.inline_args[1] = 1;
+    bp.inline_args[2] = c.pass_order ? NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK : 0ull;
+    for (uint32_t off : {plain_off, fb_off, plain_off}) {
+        if (off == fb_off) {
+            auto &bar = cmd(NM_CMD_BARRIER);
+            bar.flags |= NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+            bar.inline_args[0] = 1;  // framebuffer fetch only
+        }
+        auto &b = cmd(NM_CMD_BIND_RENDER_PIPELINE);
+        b.resource_start = 2;
+        b.resource_count = 2;
+        b.payload_offset = off;
+        b.payload_bytes = sizeof(fb);
+        auto &d = cmd(NM_CMD_DRAW_PRIMITIVES);
+        d.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+        d.inline_args[1] = 96ull << 32u;
+        d.inline_args[2] = 1;
+    }
+    cmd(NM_CMD_END_PASS).inline_args[0] = 1;
+
+    const auto batch = build_batch(gen, cmds, ress, {}, {}, pay);
+    nm::pm4::IbLimits lim{};
+    lim.emit_ib1_preamble = false;
+    nm::pm4::SegmentedBatch sb{};
+    const auto st = nm::pm4::emit_command_batch(batch.data(), batch.size(), gen, lim, sb);
+    if (st != NM_EMIT_OK) std::printf("%s: emit status %d\n", c.name, static_cast<int>(st));
+    assert(st == NM_EMIT_OK);
+    return modes_at_draws(sb.words);
+}
+
+}  // namespace
+
+int main() {
+    const char *e = std::getenv("NATIVE_METAL_A810_FB_ORDER");
+    const bool off = e && e[0] == '0';
+    const uint32_t N = NO_FLUSH, W = FLUSH_PER_OVERLAP_AND_OVERWRITE, O = FLUSH_PER_OVERLAP;
+    struct { Case c; std::vector<uint32_t> on, off; } t[] = {
+        {{"sysmem ubwc", true, false, false}, {N, W, N}, {N, O, N}},
+        {{"sysmem linear", false, false, false}, {N, W, N}, {N, N, N}},
+        {{"sysmem pass order", true, false, true}, {W, W, W}, {W, W, W}},
+        {{"gmem ubwc", true, true, false}, {W, W, W}, {N, N, N}},
+        {{"gmem linear", false, true, false}, {W, W, W}, {N, N, N}},
+    };
+    bool ok = true;
+    for (const auto &x : t) {
+        const auto got = run(x.c);
+        const auto &want = off ? x.off : x.on;
+        std::printf("%s %s:", got == want ? "PASS" : "FAIL", x.c.name);
+        for (uint32_t m : got) std::printf(" %u", m);
+        std::printf("\n");
+        ok = ok && got == want;
+    }
+    return ok ? 0 : 1;
+}

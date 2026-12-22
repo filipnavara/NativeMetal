@@ -317,6 +317,17 @@ NmEmitStatus emit_fb_probe_ts(IbWriter &writer, uint32_t &slot_out) {
     return NM_EMIT_OK;
 }
 
+// gen8 (Adreno 810): order the overlapping primitives of every draw that reads the framebuffer, in SYSMEM and in GMEM.
+// NATIVE_METAL_A810_FB_ORDER=0 goes back to the A740 rule (FLUSH_PER_OVERLAP, UBWC SYSMEM passes only).
+bool gen8_fb_order() {
+    if constexpr (!IbWriter::kGen8) return false;
+    static const bool on = []() {
+        const char *e = getenv("NATIVE_METAL_A810_FB_ORDER");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
 // NATIVE_METAL_PROFILE_CTRS=1: snapshot A7xx SP/TP/UCHE perf counters next to every pass
 // profiling timestamp (same raw countables as Qualcomm's AGI/gpudataproducer derived metrics,
 // see Mesa fd7_perfcntr.c), so per-pass instruction/texture/memory work can be compared with the
@@ -2516,11 +2527,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     // FLUSH_PER_OVERLAP_AND_OVERWRITE is only needed for explicit raster-order
                     // feedback or UBWC flag-cache coherence during FB-fetch draws (LINEAR targets
                     // have no UBWC flag buffer, and non-FB-fetch quads never self-read).
+                    // gen8 (Adreno 810): every framebuffer-fetch draw, UBWC or not. Overlapping primitives of one
+                    // draw must see each other's writes (RenderBox adds up path coverage that way), and the barrier
+                    // before the draw does not order them.
                     const bool want_flush =
-                        pstate.pass_raster_order_feedback || (reads_fb && pstate.pass_has_ubwc_color);
+                        pstate.pass_raster_order_feedback ||
+                        (reads_fb && (pstate.pass_has_ubwc_color || gen8_fb_order()));
                     if (want_flush != pstate.single_prim_flush_active) {
-                        const auto fb_prim_mode =
-                            dst_writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
+                        const auto fb_prim_mode = (dst_writer.is_a750() || gen8_fb_order())
+                                                      ? FLUSH_PER_OVERLAP_AND_OVERWRITE
+                                                      : FLUSH_PER_OVERLAP;
                         const auto gras_sc = GRAS_SC_CNTL(
                             NM_PM4_CHIP,
                             .single_prim_mode = want_flush ? fb_prim_mode : NO_FLUSH,
@@ -6644,7 +6660,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             // NOT for subpass FB-fetch separated by explicit emit_a740_gmem_fb_fetch_barrier()!
                             // Setting it globally on GMEM FB-fetch passes serializes overlapping triangles
                             // across every tile (+138 ms on WLE 6-MRT G-buffer, +12 ms on transparents).
-                            const bool gmem_fb_order = raster_order_feedback;
+                            // gen8 orders them here as well: the barrier only separates draws, not the overlapping
+                            // primitives of one draw.
+                            const bool gmem_fb_order =
+                                raster_order_feedback || (gmem_fb_fetch_mask != 0u && gen8_fb_order());
                             st = emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active,
                                                          sep_stencil_ptr, cb_pass);
                             if (st != NM_EMIT_OK) return st;
