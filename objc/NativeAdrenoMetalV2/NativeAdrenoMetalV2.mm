@@ -1912,6 +1912,7 @@ typedef NS_ENUM(uint8_t, NMV2IoSurfaceRootState) {
     uint32_t _gpuAccessMask; // 1 = RO (import ro coherent), 3 = RW (import rw)
     uint32_t _lastSyncedSeed; // IOSurfaceGetSeed() snapshot at last CPU-dirty sync for RW idle LRU reuse
     uint32_t _refCount;
+    std::atomic<uint8_t> _screen; // 1: the display shows this surface, 2: the kernel cannot tell; 0: not known yet, ask again
     NMV2IoSurfaceRootState _state;
     BOOL _chargedToIdleBudget;
     BOOL _destroyInFlight;
@@ -13880,6 +13881,23 @@ static inline void nm_v2_sync_buffer_shadow_tex(__unsafe_unretained NMV2Texture 
     }
 }
 
+// The display holds every flip until the GPU has finished what was submitted for it, so its own surfaces need no such wait; on iOS they are
+// plain BGRA, and the kernel says which they are. NATIVE_METAL_SCREEN_SYNC=1: wait for them too, as before.
+static BOOL nm_v2_display_shows(__unsafe_unretained NMV2Texture *base) {
+    static const bool sOff = []() { const char *e = getenv("NATIVE_METAL_SCREEN_SYNC"); return e && e[0] == '1'; }();
+    __unsafe_unretained NMV2IoSurfaceRoot *root = base->_iosurfaceRoot;
+    uint8_t known = root->_screen.load(std::memory_order_relaxed);
+    if (known == 0u && !sOff) {
+        static const uint32_t none[6] = {};
+        NmV2Device *dev = nm_v2_dev_ptr(base->_device, base->_backendBox);
+        if (!dev || root->_res.token_id == 0) return NO;
+        const int32_t r = nm_v2_scan_twin(dev, root->_res.token_id, root->_res.token_generation, root->_res.token_kind,
+                                          root->_res.token_flags, 0, 0, 0, 0, NM_V2_SCAN_ASK, none);
+        known = r == 1 ? 1u : r < 0 ? 2u : 0u;
+        root->_screen.store(known, std::memory_order_relaxed);
+    }
+    return known == 1u;
+}
 // WindowServer / replayd return linear capture IOSurfaces (screencapture, ScreenCaptureKit,
 // CGDisplayCreateImage) over IPC after commit/scheduled without waiting for GPU completion,
 // relying on IOGPUFamily's implicit write-fence sync inside IOSurfaceLock (absent on UniXNU).
@@ -13908,6 +13926,7 @@ static inline BOOL nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Te
     // the GPU ring; one-shot IPC captures (screencapture -x / -R / CGDisplayCreateImage) have
     // IOSurfaceIsInUse == false and retain full synchronous fence wait. Always keep replayd synced.
     if (isWs && IOSurfaceIsInUse(base->_iosurface)) return NO;
+    if (isWs && nm_v2_display_shows(base)) return NO;
     if (__builtin_expect(isWs && gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
         gNmCpuProf.lastCapW.store((uint32_t)IOSurfaceGetWidth(base->_iosurface), std::memory_order_relaxed);
         gNmCpuProf.lastCapH.store((uint32_t)IOSurfaceGetHeight(base->_iosurface), std::memory_order_relaxed);

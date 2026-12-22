@@ -182,6 +182,7 @@ int32_t nm_v2_resource_pair_ubwc_companion(NmV2Device *dev,
 /* Direct scanout of a compressed screen buffer: rust/native-metal-v2-ffi nm_v2_scan_twin. 1 shown compressed, 0 not now, < 0 never. */
 #define NM_V2_SCAN_LINEAR_CURRENT 1u
 #define NM_V2_SCAN_FORGET 2u
+#define NM_V2_SCAN_ASK 8u /* no twin: 1 if the display shows this surface, 0 if not (yet), < 0 if the kernel cannot tell */
 int32_t nm_v2_scan_twin(NmV2Device *dev, uint64_t screen_id, uint32_t screen_gen, uint16_t screen_kind, uint16_t screen_flags,
                         uint64_t twin_id, uint32_t twin_gen, uint16_t twin_kind, uint16_t twin_flags, uint32_t flags,
                         const uint32_t *layout);
