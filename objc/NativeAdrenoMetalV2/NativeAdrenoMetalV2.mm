@@ -3838,7 +3838,14 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
 // which prints them as [gpu passes].
 // Off: with every command buffer writing into the one shared timestamp buffer, frames reached the screen ~50 ms late and the
 // display showed stale frames (nm30/nm31) -- likely false dependencies between command buffers through that buffer.
-static constexpr BOOL kNMV2PassTiming = NO;
+// NATIVE_METAL_PASS_TIMING=1 turns it on for one process, for a measuring run only: the waits it adds make every frame slower.
+static BOOL nm_v2_pass_timing_enabled(void) {
+    static const BOOL sOn = []() -> BOOL {
+        const char *e = getenv("NATIVE_METAL_PASS_TIMING");
+        return (e && e[0] == '1') ? YES : NO;
+    }();
+    return sOn;
+}
 static constexpr uint32_t kNMV2PassTsMarks = 64u;    // timestamps per command buffer
 static constexpr uint32_t kNMV2PassTsBlocks = 256u;  // command buffers in flight (8 B x 64 x 256 = 128 KiB)
 enum : uint8_t {
@@ -3977,7 +3984,7 @@ struct NMV2AirInFlightCompile {
     // NM_GPU_TIMESTAMPS=1: one shared timestamp slot ring per device (allocated on first use).
     NMV2Buffer *_gpuTsBuffer;
     std::atomic<uint32_t> _gpuTsNext;
-    // kNMV2PassTiming: the per-encoder timestamp blocks (allocated on first use).
+    // Pass timing: the per-encoder timestamp blocks (allocated on first use).
     NMV2Buffer *_passTsBuffer;
     std::atomic<uint32_t> _passTsNext;
     NMV2Lock _ioSurfaceTimerUnfairLock;
@@ -13148,7 +13155,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     NMV2Buffer *_gpuTsBuffer;
     uint32_t _gpuTsSlot;
     uint8_t _gpuTsState;
-    // kNMV2PassTiming: this command buffer's timestamp block and what each sample marks.
+    // Pass timing: this command buffer's timestamp block and what each sample marks.
     NMV2Buffer *_passTsBuffer;
     uint32_t _passTsBlock;
     uint32_t _passTsCount;
@@ -28772,7 +28779,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     }
 }
 - (void)_nmPassMark:(uint8_t)kind info:(uint32_t)info drain:(BOOL)drain {
-    if (!kNMV2PassTiming || _passTsOff || !_batch) return;
+    if (!nm_v2_pass_timing_enabled() || _passTsOff || !_batch) return;
     if (!_passTsBuffer) {
         if (kind == kNMV2MarkCbEnd) return;
         NMV2DeviceState *st = nm_v2_state(_device);
@@ -30906,7 +30913,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     }
 
     uint32_t passInfo = 0u;
-    if (kNMV2PassTiming) {
+    if (nm_v2_pass_timing_enabled()) {
         passInfo = (uint32_t)(((uint64_t)rp.render_width * rp.render_height) / 1000u) & ~kNMV2PassInfoClear;
         for (uint32_t ci = 0; ci < rp.color_count && ci < 8u; ++ci)
             if (rp.colors[ci].load_action == NM_LOAD_ACTION_CLEAR) passInfo |= kNMV2PassInfoClear;

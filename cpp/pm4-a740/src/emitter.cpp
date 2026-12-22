@@ -3562,6 +3562,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         pstate.fb_draws_ordered = true;
                         rs = dst_writer.ensure_budget(80, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
                         if (rs != NM_EMIT_OK) return rs;
+                        // measuring build: the fence counter (always 0 in the compositor) counts framebuffer-fetch barriers
+                        count_emit(NM_PM4_CNT_FENCE_BARRIERS);
                         return dst_writer.emit_a740_fb_fetch_barrier();
                     }
                     rs = dst_writer.ensure_budget(80, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
@@ -3594,6 +3596,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         if (pstate.gmem_fb_barrier_done) return NM_EMIT_OK;
                         pstate.gmem_fb_barrier_done = true;
                     }
+                    count_emit(NM_PM4_CNT_FENCE_BARRIERS);
                     return dst_writer.emit_a740_gmem_fb_fetch_barrier();
                 }
                 if (!sDisableScopedFenceSync && c.inline_args[0] != 0ULL && c.inline_args[1] != 0ULL) {
