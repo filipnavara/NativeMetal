@@ -4600,6 +4600,50 @@ pub extern "C" fn nm_v2_resource_pair_ubwc_companion(
     })
 }
 
+/// Direct scanout of a compressed screen buffer (`XnuAdrenoBackend::scan_twin`): `screen_*` is the imported IOSurface,
+/// `twin_*` this process's compressed buffer with its frames. `flags` bit 0: the IOSurface is current too; bit 1: forget
+/// the pair. `layout`: pixel offset, pixel pitch, flag pitch, bytes, width, height. With `screen_id` 0 it only asks for the
+/// feature. Returns 1 when the display shows the compressed buffer (or the message was understood), 0 to keep the IOSurface
+/// current and ask again, -1 (or another error) to keep it current for good.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_scan_twin(
+    dev: *mut NmV2Device,
+    screen_id: u64,
+    screen_gen: u32,
+    screen_kind: u16,
+    screen_flags: u16,
+    twin_id: u64,
+    twin_gen: u32,
+    twin_kind: u16,
+    twin_flags: u16,
+    flags: u32,
+    layout: *const u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || (screen_id != 0 && layout.is_null()) {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let answer = if screen_id == 0 {
+            g.backend.scan_twin(None, None, 0, [0; 6])
+        } else {
+            let screen = g.root_bo_token(token_from_raw(screen_id, screen_gen, screen_kind, screen_flags));
+            let twin = (twin_id != 0).then(|| g.root_bo_token(token_from_raw(twin_id, twin_gen, twin_kind, twin_flags)));
+            let layout = unsafe { *(layout as *const [u32; 6]) };
+            g.backend.scan_twin(Some(screen), twin, flags, layout)
+        };
+        match answer {
+            backend_xnu_adreno::ScanAnswer::Show => 1,
+            backend_xnu_adreno::ScanAnswer::NotNow => 0,
+            backend_xnu_adreno::ScanAnswer::Never => NM_V2_ERR_INVALID_ARG,
+        }
+    })
+}
+
 /// 0-trap reuse gate for `nm04a` bounded `64K..2M` owned BO pool:
 /// Polls the coherent status page to retire completed batches, then sets `*out_reusable = 1`
 /// strictly iff `token` is a live non-view owned BO on the current `address_space_generation`

@@ -163,6 +163,19 @@ pub enum XnuAdrenoError {
     TooManyIbs(usize),
 }
 
+/// The kernel's answer to [`XnuAdrenoBackend::scan_twin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanAnswer {
+    /// The display takes the compressed buffer; for a message that only reports, it was understood.
+    Show,
+    /// Keep the IOSurface current; ask again with the next frame.
+    NotNow,
+    /// Keep the IOSurface current and do not ask again.
+    Never,
+}
+/// `SetMetadata`'s tag for [`XnuAdrenoBackend::scan_twin`]: "SCAN".
+pub const SCAN_TWIN_TAG: u32 = 0x5343_414e;
+
 #[derive(Debug)]
 struct XnuBo {
     token: NmResourceToken,
@@ -2621,6 +2634,54 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             Some(comp_tok),
             [pixel_offset, pixel_pitch, flag_pitch, total_bytes],
         )
+    }
+
+    /// Direct scanout of a compressed screen buffer (asteroids, `SetMetadata` tagged `SCAN`): tells the kernel that the
+    /// frames of the imported IOSurface `surface` are in this process's own compressed buffer `twin`, and whether the
+    /// IOSurface itself is current as well. `Show` means the display will read `twin`, so nothing has to be copied to the
+    /// IOSurface. Without a surface it only asks whether the kernel has the feature.
+    pub fn scan_twin(
+        &mut self,
+        surface: Option<NmResourceToken>,
+        twin: Option<NmResourceToken>,
+        flags: u32,
+        layout: [u32; 6],
+    ) -> ScanAnswer {
+        let mut req = NativeAdrenoAbiMetadata {
+            handle: 0,
+            bytes: 0,
+            reserved: SCAN_TWIN_TAG,
+            text: [0; NATIVE_ADRENO_ABI_METADATA_BYTES],
+        };
+        if let Some(token) = surface {
+            let Some(bo) = self.bos.get(&token.id).filter(|b| b.token == token && b.is_imported) else {
+                return ScanAnswer::Never;
+            };
+            req.handle = bo.handle;
+            let mut twin_handle = 0u64;
+            if let Some(token) = twin {
+                let Some(bo) = self.bos.get(&token.id).filter(|b| b.token == token && !b.is_imported) else {
+                    return ScanAnswer::Never;
+                };
+                if u64::from(layout[3]) > bo.size_bytes {
+                    return ScanAnswer::Never;
+                }
+                twin_handle = bo.handle;
+            }
+            let words = [
+                1, flags, twin_handle as u32, (twin_handle >> 32) as u32,
+                layout[0], layout[1], layout[2], layout[3], layout[4], layout[5],
+            ];
+            for (at, word) in req.text.chunks_exact_mut(4).zip(words) {
+                at.copy_from_slice(&word.to_le_bytes());
+            }
+            req.bytes = (words.len() * 4) as u32;
+        }
+        match self.transport.call_tunnel(method::SET_METADATA, as_bytes(&req), &mut []) {
+            Ok(_) => ScanAnswer::Show,
+            Err(XnuAdrenoError::IoKitError { status, .. }) if status as u32 == 0xe000_02d8 => ScanAnswer::NotNow,
+            Err(_) => ScanAnswer::Never, // an older kernel, or one without the boot argument
+        }
     }
 
     /// Identify an IOSurface before a Metal root exists. The display needs
@@ -5902,6 +5963,63 @@ mod tests {
     use super::*;
     use crate::transport::MockXnuTransport;
     use native_metal_schema::{ImageLayout, PixelFormat, ResourceKind, ADRENO740_CHIP_ID};
+
+    #[test]
+    fn scan_twin_names_both_buffers_and_maps_the_answers() {
+        let mut b = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        let req = ResourceAllocRequest {
+            kind: ResourceKind::Buffer as u16,
+            size_bytes: 1 << 20,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: 1 << 20,
+            height: 1,
+            stride_bytes: 1 << 20,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: None,
+        };
+        let own = b.allocate_or_import(&req).unwrap().token;
+        #[repr(align(4096))]
+        struct Page([u8; 4096]);
+        let mut page = Box::new(Page([0u8; 4096]));
+        let screen = b
+            .allocate_or_import(&ResourceAllocRequest {
+                kind: ResourceKind::ExternalIoSurface as u16,
+                size_bytes: 4096,
+                width: 4096,
+                stride_bytes: 4096,
+                external_handle: Some(page.0.as_mut_ptr() as u64),
+                ..req
+            })
+            .unwrap()
+            .token;
+        let layout = [0x13000, 4352, 128, 1 << 20, 1080, 2392];
+        b.transport_mut().scan_status = None; // a kernel without the message
+        assert_eq!(b.scan_twin(None, None, 0, [0; 6]), ScanAnswer::Never);
+        b.transport_mut().scan_status = Some(0);
+        assert_eq!(b.scan_twin(None, None, 0, [0; 6]), ScanAnswer::Show);
+        assert_eq!(b.scan_twin(Some(screen), Some(own), 0, layout), ScanAnswer::Show);
+        let sent = b.transport().scan_sent.clone();
+        assert_ne!(sent.0, 0);
+        assert_eq!(sent.1[0], 1);
+        assert_ne!(sent.1[2], 0);
+        assert_ne!(u64::from(sent.1[2]), sent.0);
+        assert_eq!(&sent.1[4..10], &layout);
+        b.transport_mut().scan_status = Some(0xe000_02d8u32 as i32);
+        assert_eq!(b.scan_twin(Some(screen), Some(own), 0, layout), ScanAnswer::NotNow);
+        b.transport_mut().scan_status = Some(0xe000_02c7u32 as i32);
+        assert_eq!(b.scan_twin(Some(screen), Some(own), 0, layout), ScanAnswer::Never);
+        // Never sent: the buffers the wrong way round, or a picture larger than its buffer.
+        b.transport_mut().scan_status = Some(0);
+        assert_eq!(b.scan_twin(Some(own), Some(screen), 0, layout), ScanAnswer::Never);
+        assert_eq!(b.scan_twin(Some(screen), Some(own), 0, [0, 0, 0, (1 << 20) + 1, 0, 0]), ScanAnswer::Never);
+    }
 
     #[test]
     fn dpu_anchor_never_maps_and_releases_failed_queries() {

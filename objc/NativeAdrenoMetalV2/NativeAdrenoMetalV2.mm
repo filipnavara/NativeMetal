@@ -11105,9 +11105,11 @@ static void nm_v2_register_spi_protocols(void);
 @property(copy, nullable) NSString *label;
 @end
 
-// NATIVE_METAL_SCANOUT_TWIN=1 (off by default, for measuring): the process draws its screen buffers in a private compressed
-// texture. The IOSurface that the display and every other reader use stays linear; before a command buffer ends, signals an
-// event or presents, the rectangle it changed is copied there. Tells what compressed drawing saves and what the copy costs.
+// NATIVE_METAL_SCANOUT_TWIN=1, or a kernel whose display can read compressed buffers (boot argument ubwc-scanout): the process
+// draws its screen buffers in a private compressed texture. The IOSurface that every other reader uses stays linear; before a
+// command buffer ends, signals an event or presents, the rectangle it changed is copied there. The copy is left out while the
+// kernel answers that the display shows the compressed texture itself (nm_v2_scan_twin, asked for every such command buffer);
+// the IOSurface is stale then, and the first copy after that is a full one. NATIVE_METAL_SCANOUT_TWIN=0: linear as ever.
 @class NMV2Texture;
 @interface NMV2ScanTwin : NSObject {
 @public
@@ -11116,6 +11118,10 @@ static void nm_v2_register_spi_protocols(void);
     uint32_t _surfaceId;
     uint32_t _seed;        // IOSurface seed when the two last matched: a CPU write changes it
     BOOL _valid;           // the compressed copy holds the whole picture
+    BOOL _linearStale;     // the display shows _comp: the IOSurface misses what was drawn since
+    BOOL _neverScan;       // the display must not show _comp (any more)
+    BOOL _told;            // the kernel knows the pair
+    uint32_t _layoutWords[6];  // for the display: pixel offset, pixel pitch, flag pitch, bytes, width, height
 }
 @end
 struct NMV2TwinUse {
@@ -13256,6 +13262,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
 - (void)_twinPrepare:(NMV2ScanTwin *)twin replacesAll:(BOOL)replacesAll;
 - (void)_twinChanged:(NMV2ScanTwin *)twin x0:(uint32_t)x0 y0:(uint32_t)y0 x1:(uint32_t)x1 y1:(uint32_t)y1;
 - (void)_twinBlitInto:(NMV2Texture *)tex origin:(MTLOrigin)origin size:(MTLSize)size;
+- (BOOL)_twinShow:(NMV2ScanTwin *)twin;
 - (void)_twinCopyOut;
 - (void)_twinDistrust;
 @property(copy, nullable) NSString *label;
@@ -13586,19 +13593,34 @@ static inline NMV2Texture *nm_v2_as_texture(__unsafe_unretained id obj) {
     return [obj isKindOfClass:sCls] ? (NMV2Texture *)obj : nil;
 }
 
+// 1 the display shows the compressed copy (or the message was understood), 0 not now, negative never.
+static int32_t nm_v2_twin_tell(NMV2ScanTwin *twin, uint32_t flags) {
+    NMV2Texture *lin = twin->_linear, *comp = twin->_comp;
+    NmV2Device *dev = nm_v2_dev_ptr(lin->_device, lin->_backendBox);
+    if (!dev || lin->_res.token_id == 0 || comp->_res.token_id == 0) return -1;
+    return nm_v2_scan_twin(dev, lin->_res.token_id, lin->_res.token_generation, lin->_res.token_kind, lin->_res.token_flags,
+                           comp->_res.token_id, comp->_res.token_generation, comp->_res.token_kind, comp->_res.token_flags,
+                           flags, twin->_layoutWords);
+}
 @implementation NMV2ScanTwin
+- (void)dealloc {
+    if (_told) (void)nm_v2_twin_tell(self, NM_V2_SCAN_FORGET);
+}
 @end
-static BOOL nm_v2_scan_twin_enabled(void) {
-    static const BOOL sOn = []() -> BOOL {
-        const char *e = getenv("NATIVE_METAL_SCANOUT_TWIN");
-        return (e && e[0] == '1') ? YES : NO;
-    }();
-    return sOn;
+static BOOL nm_v2_scan_twin_enabled(NmV2Device *dev) {
+    static std::atomic<int> sOn{-1};
+    int on = sOn.load(std::memory_order_relaxed);
+    if (__builtin_expect(on >= 0, 1)) return on != 0;
+    const char *e = getenv("NATIVE_METAL_SCANOUT_TWIN");
+    if (e && (e[0] == '0' || e[0] == '1')) on = (e[0] == '1');
+    else on = (nm_v2_is_window_server_proc() && dev && nm_v2_scan_twin(dev, 0, 0, 0, 0, 0, 0, 0, 0, 0, nullptr) == 1);
+    sOn.store(on, std::memory_order_relaxed);
+    return on != 0;
 }
 static std::atomic<bool> gNmTwinLive{false};  // a twin exists; keeps the checks below free when the switch is off
 static NMV2Lock gNmTwinLock;                  // guards _valid and _seed of every twin, and the table of twins
 static struct {
-    std::atomic<uint32_t> made, refusedShared, refusedUsage, linearReads, frames, outs, ins;
+    std::atomic<uint32_t> made, refusedShared, refusedUsage, linearReads, frames, outs, ins, shown, touched;
     std::atomic<uint64_t> outPixels, inPixels;
 } gNmTwinStats;
 static inline NMV2ScanTwin *nm_v2_twin_of(__unsafe_unretained NMV2Texture *tex) {
@@ -13614,11 +13636,15 @@ static inline NMV2Texture *nm_v2_twin_readable(__unsafe_unretained NMV2Texture *
     if (__builtin_expect(!gNmTwinLive.load(std::memory_order_relaxed), 1) || !tex || !tex->_twin) return tex;
     __unsafe_unretained NMV2ScanTwin *twin = tex->_twin;
     BOOL current = NO;
-    NMV2_LOCK_RAW(gNmTwinLock) { current = twin->_valid && twin->_seed == IOSurfaceGetSeed(tex->_iosurface); }
+    NMV2_LOCK_RAW(gNmTwinLock) {
+        current = twin->_linearStale || (twin->_valid && twin->_seed == IOSurfaceGetSeed(tex->_iosurface));
+    }
     if (current) return tex;
     gNmTwinStats.linearReads.fetch_add(1u, std::memory_order_relaxed);
     return twin->_linear;
 }
+
+static void nm_v2_twin_make_linear(NMV2ScanTwin *twin);
 
 static inline NMV2SamplerState *nm_v2_as_sampler(__unsafe_unretained id obj) {
     if (!obj) return nil;
@@ -16507,6 +16533,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         return;
     }
     if (_twin) {
+        nm_v2_twin_make_linear(_twin);
         [_twin->_linear replaceRegion:region mipmapLevel:level slice:slice withBytes:pixelBytes bytesPerRow:bytesPerRow
                         bytesPerImage:bytesPerImage];
         NMV2_LOCK_RAW(gNmTwinLock) { _twin->_valid = NO; }
@@ -16841,6 +16868,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         return;
     }
     if (_twin) {
+        nm_v2_twin_make_linear(_twin);
         [_twin->_linear getBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage fromRegion:region
                      mipmapLevel:level slice:slice];
         return;
@@ -25867,6 +25895,11 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
         }
     }
     if (NMV2ScanTwin *twin = nm_v2_twin_of(nmTex)) {
+        NMV2_LOCK_RAW(gNmTwinLock) { twin->_neverScan = YES; }  // a Metal present reads the IOSurface
+        BOOL stale = NO;
+        NMV2_LOCK_RAW(gNmTwinLock) { stale = twin->_linearStale; }
+        if (stale)
+            [self _twinChanged:twin x0:0u y0:0u x1:(uint32_t)twin->_comp->_desc.width y1:(uint32_t)twin->_comp->_desc.height];
         [self _twinCopyOut];
         nmTex = twin->_linear;
     }
@@ -29007,7 +29040,16 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     BOOL copyIn = NO;
     NMV2_LOCK_RAW(gNmTwinLock) {
         const uint32_t seed = IOSurfaceGetSeed(lin->_iosurface);
-        if (!twin->_valid || twin->_seed != seed) copyIn = !replacesAll;
+        if (twin->_linearStale) {
+            // The picture is in the twin alone. Somebody locked the IOSurface for writing meanwhile: this surface stays linear
+            // for the display from now on, so that what they do next is seen.
+            if (twin->_seed != seed) {
+                twin->_neverScan = YES;
+                gNmTwinStats.touched.fetch_add(1u, std::memory_order_relaxed);
+            }
+        } else if (!twin->_valid || twin->_seed != seed) {
+            copyIn = !replacesAll;
+        }
         twin->_valid = YES;
         twin->_seed = seed;
     }
@@ -29061,6 +29103,33 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                     x1:(uint32_t)std::min<NSUInteger>(origin.x + size.width, w)
                     y1:(uint32_t)std::min<NSUInteger>(origin.y + size.height, h)];
 }
+// Whether the display will show the compressed copy itself, so that this command buffer copies nothing. Asked before the command
+// buffer is committed: the display waits for the GPU through the IOSurface, which therefore counts as written all the same.
+- (BOOL)_twinShow:(NMV2ScanTwin *)twin {
+    BOOL ask = NO;
+    NMV2_LOCK_RAW(gNmTwinLock) { ask = !twin->_neverScan && twin->_valid; }
+    if (!ask || !_batch || _inRenderPass) return NO;
+    std::vector<NMV2CmdPhysAccess> acc;
+    nm_v2_append_texture_accesses(acc, twin->_linear, YES);
+    if (acc.empty() || ![self _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) return NO;
+    if (nm_v2_batch_barrier(_batch, 1u, 1u) != NM_V2_OK) return NO;
+    _hasGpuCommands = YES;
+    const int32_t answer = nm_v2_twin_tell(twin, 0u);
+    NMV2_LOCK(self) { [_retainedObjects addObject:twin]; }
+    NMV2_LOCK_RAW(gNmTwinLock) {
+        if (answer == 1) {
+            twin->_told = YES;
+            twin->_linearStale = YES;
+        } else if (answer < 0) {
+            twin->_neverScan = YES;
+        }
+    }
+    if (answer != 1) return NO;
+    // The display may still read this memory after the texture is gone: it goes back to the kernel, never to another texture.
+    twin->_comp->_ownedPoolEpoch = 0ULL;
+    gNmTwinStats.shown.fetch_add(1u, std::memory_order_relaxed);
+    return YES;
+}
 // Copies what changed to the IOSurface. Runs before anything that tells another reader the picture is ready.
 - (void)_twinCopyOut {
     if (_twinUses.empty()) return;
@@ -29073,8 +29142,16 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
     }
     if (todo.empty()) return;
-    for (const NMV2TwinUse &u : todo) {
+    for (NMV2TwinUse &u : todo) {
         NMV2Texture *lin = u.twin->_linear, *comp = u.twin->_comp;
+        if ([self _twinShow:u.twin]) continue;
+        BOOL wasStale = NO;
+        NMV2_LOCK_RAW(gNmTwinLock) { wasStale = u.twin->_linearStale; }
+        if (wasStale) {  // the IOSurface missed whole frames
+            u.x0 = u.y0 = 0u;
+            u.x1 = (uint32_t)comp->_desc.width;
+            u.y1 = (uint32_t)comp->_desc.height;
+        }
         const uint32_t w = (uint32_t)comp->_desc.width, h = (uint32_t)comp->_desc.height;
         // 16 pixels are 64 bytes, the smallest step for a linear copy; 4 rows are one compression block.
         const uint32_t x0 = u.x0 & ~15u, y0 = u.y0 & ~3u;
@@ -29103,6 +29180,13 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             NMV2_LOCK(self) { if (!_error) _error = nm_make_error(rc, @"compressed screen buffer: copy out failed"); }
             continue;
         }
+        if (wasStale) {
+            NMV2_LOCK_RAW(gNmTwinLock) {
+                u.twin->_linearStale = NO;
+                u.twin->_seed = IOSurfaceGetSeed(lin->_iosurface);
+            }
+            (void)nm_v2_twin_tell(u.twin, NM_V2_SCAN_LINEAR_CURRENT);
+        }
         gNmTwinStats.outs.fetch_add(1u, std::memory_order_relaxed);
         gNmTwinStats.outPixels.fetch_add((uint64_t)(x1 - x0) * (y1 - y0), std::memory_order_relaxed);
     }
@@ -29112,11 +29196,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (now - at < 5000000000ULL || !sLoggedAt.compare_exchange_strong(at, now)) return;
     auto &st = gNmTwinStats;
-    char row[96];
-    snprintf(row, sizeof row, "twin cb%u out%u/%uMp in%u/%uMp lin%u made%u shr%u use%u", st.frames.exchange(0u),
+    char row[128];
+    snprintf(row, sizeof row, "twin cb%u show%u out%u/%uMp in%u/%uMp lin%u made%u shr%u use%u cpu%u", st.frames.exchange(0u),
+             st.shown.exchange(0u),
              st.outs.exchange(0u), (unsigned)(st.outPixels.exchange(0u) / 1000000u), st.ins.exchange(0u),
              (unsigned)(st.inPixels.exchange(0u) / 1000000u), st.linearReads.exchange(0u), st.made.load(),
-             st.refusedShared.load(), st.refusedUsage.load());
+             st.refusedShared.load(), st.refusedUsage.load(), st.touched.load());
     os_log(nm_v2_os_log(), "nmv2 %{public}s", row);
     nm_v2_table_row(row);
 }
@@ -40461,6 +40546,24 @@ static inline Class nm_v2_device_superclass(void) {
     return devCls ? class_getSuperclass(devCls) : Nil;
 }
 
+// The CPU is about to use the IOSurface: bring it up to date, and keep it so from now on.
+static void nm_v2_twin_make_linear(NMV2ScanTwin *twin) {
+    BOOL stale = NO;
+    NMV2_LOCK_RAW(gNmTwinLock) {
+        stale = twin->_linearStale;
+        twin->_neverScan = YES;
+    }
+    if (!stale) return;
+    id<MTLDevice> device = twin->_linear->_device;
+    NMV2DeviceState *st = nm_v2_state(device);
+    id<MTLCommandQueue> queue = st ? [st _internalUploadQueueForDevice:device] : nil;
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)[queue commandBuffer];
+    if (!cb) return;
+    [cb _twinChanged:twin x0:0u y0:0u x1:(uint32_t)twin->_comp->_desc.width y1:(uint32_t)twin->_comp->_desc.height];
+    [(id<MTLCommandBuffer>)cb commit];
+    [(id<MTLCommandBuffer>)cb waitUntilCompleted];
+}
+
 // One log row for each kind of screen-sized surface: whether it got a twin, and if not, why.
 static void nm_v2_twin_note(NMV2Texture *lin, const char *what) {
     MTLTextureDescriptor *desc = lin->_desc;
@@ -40517,6 +40620,17 @@ static NMV2Texture *nm_v2_twin_texture(NMV2Texture *lin) {
             twin->_comp = comp;
             twin->_linear = lin;
             twin->_surfaceId = surfaceId;
+            NmA740Ubwc4Layout ubwc{};
+            if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, comp->_nmPixelFormat, 1u, 1u, 1u,
+                                             &ubwc) == NM_EMIT_OK &&
+                ubwc.pixel_pitch == (uint32_t)comp->_bytesPerRow && ubwc.total_bo_bytes <= comp->_res.size_bytes &&
+                nm_v2_dev_ptr(lin->_device, lin->_backendBox) == st->_dev) {
+                const uint32_t words[6] = {(uint32_t)ubwc.pixel_offset, ubwc.pixel_pitch, ubwc.flag_pitch,
+                                           (uint32_t)ubwc.total_bo_bytes, (uint32_t)desc.width, (uint32_t)desc.height};
+                memcpy(twin->_layoutWords, words, sizeof words);
+            } else {
+                twin->_neverScan = YES;
+            }
             [sTwins setObject:twin forKey:@(surfaceId)];
             gNmTwinStats.made.fetch_add(1u, std::memory_order_relaxed);
             gNmTwinLive.store(true, std::memory_order_release);
@@ -43473,7 +43587,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                 tex->_nonNativeScanout = (!nativeSize && !nm_v2_is_window_server_proc());
             }
             nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
-            if (nm_v2_scan_twin_enabled() && tex->_layout == NM_LAYOUT_LINEAR && planeCount <= 1u && !p0RotMode) {
+            if (nm_v2_scan_twin_enabled(st->_dev) && tex->_layout == NM_LAYOUT_LINEAR && planeCount <= 1u && !p0RotMode) {
                 if (NMV2Texture *twinned = nm_v2_twin_texture(tex)) return twinned;
             }
             return tex;

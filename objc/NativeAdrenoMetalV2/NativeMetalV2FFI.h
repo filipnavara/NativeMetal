@@ -179,6 +179,12 @@ int32_t nm_v2_resource_pair_ubwc_companion(NmV2Device *dev,
                                            uint16_t comp_kind, uint16_t comp_flags,
                                            uint32_t pixel_offset, uint32_t pixel_pitch,
                                            uint32_t flag_pitch, uint32_t total_bytes);
+/* Direct scanout of a compressed screen buffer: rust/native-metal-v2-ffi nm_v2_scan_twin. 1 shown compressed, 0 not now, < 0 never. */
+#define NM_V2_SCAN_LINEAR_CURRENT 1u
+#define NM_V2_SCAN_FORGET 2u
+int32_t nm_v2_scan_twin(NmV2Device *dev, uint64_t screen_id, uint32_t screen_gen, uint16_t screen_kind, uint16_t screen_flags,
+                        uint64_t twin_id, uint32_t twin_gen, uint16_t twin_kind, uint16_t twin_flags, uint32_t flags,
+                        const uint32_t *layout);
 int32_t nm_v2_resource_mark_cpu_written(NmV2Device *dev, uint64_t token_id,
                                         uint32_t token_generation, uint16_t token_kind,
                                         uint16_t token_flags);
