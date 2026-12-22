@@ -11046,8 +11046,27 @@ static void nm_v2_register_spi_protocols(void);
 @property(copy, nullable) NSString *label;
 @end
 
+// NATIVE_METAL_SCANOUT_TWIN=1 (off by default, for measuring): the process draws its screen buffers in a private compressed
+// texture. The IOSurface that the display and every other reader use stays linear; before a command buffer ends, signals an
+// event or presents, the rectangle it changed is copied there. Tells what compressed drawing saves and what the copy costs.
+@class NMV2Texture;
+@interface NMV2ScanTwin : NSObject {
+@public
+    NMV2Texture *_comp;    // private, UBWC
+    NMV2Texture *_linear;  // the IOSurface itself
+    uint32_t _surfaceId;
+    uint32_t _seed;        // IOSurface seed when the two last matched: a CPU write changes it
+    BOOL _valid;           // the compressed copy holds the whole picture
+}
+@end
+struct NMV2TwinUse {
+    NMV2ScanTwin *twin;
+    uint32_t x0, y0, x1, y1;  // changed and not yet copied to the IOSurface; empty when x0 >= x1
+};
+
 @interface NMV2Texture : NMV2Object <MTLTexture> {
 @public
+    NMV2ScanTwin *_twin;  // this texture draws into the compressed twin of _iosurface
     __weak id<MTLDevice> _device;
     NMV2BackendBox *_backendBox;
     NmV2ResourceInfo _res;
@@ -13173,7 +13192,13 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint64_t _directWaitDeadlineNs;
     double _profSubmitT0;
     std::vector<NMV2ProfDispatch> _profDispatches;
+    std::vector<NMV2TwinUse> _twinUses;  // compressed screen buffers this command buffer writes
 }
+- (void)_twinPrepare:(NMV2ScanTwin *)twin replacesAll:(BOOL)replacesAll;
+- (void)_twinChanged:(NMV2ScanTwin *)twin x0:(uint32_t)x0 y0:(uint32_t)y0 x1:(uint32_t)x1 y1:(uint32_t)y1;
+- (void)_twinBlitInto:(NMV2Texture *)tex origin:(MTLOrigin)origin size:(MTLSize)size;
+- (void)_twinCopyOut;
+- (void)_twinDistrust;
 @property(copy, nullable) NSString *label;
 - (NSMutableDictionary *)userDictionary;
 - (void)configWithCommandBufferDescriptor:(MTLCommandBufferDescriptor *)descriptor;
@@ -13361,6 +13386,8 @@ struct NMV2SingleSampleResolveCopy {
     uint32_t _viewportCount;
     uint32_t _scissorCount;
     BOOL _viewportScissorDirty;
+    NMV2ScanTwin *_twin;  // color(0) is a compressed screen buffer; what the pass changed in it:
+    uint32_t _twinX0, _twinY0, _twinX1, _twinY1;
     uint32_t _renderWidth;
     uint32_t _renderHeight;
     uint32_t _cullMode;
@@ -13498,6 +13525,40 @@ static inline NMV2Texture *nm_v2_as_texture(__unsafe_unretained id obj) {
     if (__builtin_expect(!sCls, 0)) sCls = [NMV2Texture class];
     if (__builtin_expect(object_getClass(obj) == sCls, 1)) return (NMV2Texture *)obj;
     return [obj isKindOfClass:sCls] ? (NMV2Texture *)obj : nil;
+}
+
+@implementation NMV2ScanTwin
+@end
+static BOOL nm_v2_scan_twin_enabled(void) {
+    static const BOOL sOn = []() -> BOOL {
+        const char *e = getenv("NATIVE_METAL_SCANOUT_TWIN");
+        return (e && e[0] == '1') ? YES : NO;
+    }();
+    return sOn;
+}
+static std::atomic<bool> gNmTwinLive{false};  // a twin exists; keeps the checks below free when the switch is off
+static NMV2Lock gNmTwinLock;                  // guards _valid and _seed of every twin, and the table of twins
+static struct {
+    std::atomic<uint32_t> made, refusedShared, refusedUsage, linearReads, frames, outs, ins;
+    std::atomic<uint64_t> outPixels, inPixels;
+} gNmTwinStats;
+static inline NMV2ScanTwin *nm_v2_twin_of(__unsafe_unretained NMV2Texture *tex) {
+    if (__builtin_expect(!gNmTwinLive.load(std::memory_order_relaxed), 1)) return nil;
+    for (unsigned depth = 0; tex && depth < 8u; ++depth) {
+        if (tex->_twin) return tex->_twin;
+        tex = tex->_parentTexture;
+    }
+    return nil;
+}
+// The texture a shader or a copy may read: the IOSurface itself while the compressed copy does not hold the picture.
+static inline NMV2Texture *nm_v2_twin_readable(__unsafe_unretained NMV2Texture *tex) {
+    if (__builtin_expect(!gNmTwinLive.load(std::memory_order_relaxed), 1) || !tex || !tex->_twin) return tex;
+    __unsafe_unretained NMV2ScanTwin *twin = tex->_twin;
+    BOOL current = NO;
+    NMV2_LOCK_RAW(gNmTwinLock) { current = twin->_valid && twin->_seed == IOSurfaceGetSeed(tex->_iosurface); }
+    if (current) return tex;
+    gNmTwinStats.linearReads.fetch_add(1u, std::memory_order_relaxed);
+    return twin->_linear;
 }
 
 static inline NMV2SamplerState *nm_v2_as_sampler(__unsafe_unretained id obj) {
@@ -16386,6 +16447,12 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     if (_isImmutableGpuRo || (_desc && _desc.sampleCount > 1)) {
         return;
     }
+    if (_twin) {
+        [_twin->_linear replaceRegion:region mipmapLevel:level slice:slice withBytes:pixelBytes bytesPerRow:bytesPerRow
+                        bytesPerImage:bytesPerImage];
+        NMV2_LOCK_RAW(gNmTwinLock) { _twin->_valid = NO; }
+        return;
+    }
     if (_isPvrtcEmulated) {
         if (!_res.cpu_ptr || !pixelBytes || region.size.width == 0 || region.size.height == 0 ||
             region.size.depth == 0) {
@@ -16712,6 +16779,11 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
      mipmapLevel:(NSUInteger)level
            slice:(NSUInteger)slice {
     if (_desc && _desc.sampleCount > 1) {
+        return;
+    }
+    if (_twin) {
+        [_twin->_linear getBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage fromRegion:region
+                     mipmapLevel:level slice:slice];
         return;
     }
     if (_layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3) {
@@ -24875,6 +24947,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
         NMV2DeviceState *emSt = nm_v2_state(cb->_device);
         if (emSt && emSt->_dev) nm_v2_emit_stats_maybe_send(emSt->_dev);
     }
+    [cb _twinCopyOut];
     [cb _emitPendingGpuRotPresents];
     [cb _runCommitTimeUboCopies];
     // The queue's priorities as they stand at commit (RenderBox sets them just before), carried by the
@@ -25734,6 +25807,10 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
             nmTex = (NMV2Texture *)dtex;
         }
     }
+    if (NMV2ScanTwin *twin = nm_v2_twin_of(nmTex)) {
+        [self _twinCopyOut];
+        nmTex = twin->_linear;
+    }
     if (nmTex && _batch && nmTex->_res.token_id != 0) {
         NMV2Texture *rotRoot = nm_v2_texture_gpu_rot_root(nmTex);
         if (rotRoot) {
@@ -25844,6 +25921,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
 }
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (![event isKindOfClass:[NMV2Event class]] || !_batch) return;
+    [self _twinCopyOut];
     BOOL hasPendingShadowWrite = NO;
     NMV2_LOCK(self) {
         if (_status >= MTLCommandBufferStatusCommitted) return;
@@ -26939,6 +27017,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
          tailReservationsHeld:(BOOL)tailReservationsHeld
                  tailCommitOk:(BOOL)tailCommitOk
             tailDirectLeaseId:(uint64_t)tailDirectLeaseId {
+    if (wrc != NM_V2_OK && !_twinUses.empty()) [self _twinDistrust];
     if (nm_v2_prof_enabled() && !_profDispatches.empty() && _profSubmitT0 > 0.0) {
         const double dtMs = std::max(0.0, (nm_v2_uptime_sec() - _profSubmitT0) * 1000.0);
         uint64_t sumTgs = 0;
@@ -28856,6 +28935,131 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     }
     _gpuTsState = 2u;
 }
+// Before this command buffer first writes the twin: bring in the IOSurface's picture unless the write replaces all of it.
+- (void)_twinPrepare:(NMV2ScanTwin *)twin replacesAll:(BOOL)replacesAll {
+    NMV2Texture *lin = twin->_linear, *comp = twin->_comp;
+    BOOL copyIn = NO;
+    NMV2_LOCK_RAW(gNmTwinLock) {
+        const uint32_t seed = IOSurfaceGetSeed(lin->_iosurface);
+        if (!twin->_valid || twin->_seed != seed) copyIn = !replacesAll;
+        twin->_valid = YES;
+        twin->_seed = seed;
+    }
+    [self _twinChanged:twin x0:0u y0:0u x1:0u y1:0u];
+    if (!copyIn || !_batch) return;
+    std::vector<NMV2CmdPhysAccess> acc;
+    nm_v2_append_texture_accesses(acc, lin, NO);
+    if (!acc.empty() && ![self _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) return;
+    const uint32_t w = (uint32_t)comp->_desc.width, h = (uint32_t)comp->_desc.height;
+    [self _nmPassMark:kNMV2MarkBlitBegin info:0u drain:YES];
+    int32_t rc = nm_v2_batch_barrier(_batch, 1u, 1u);
+    if (rc == NM_V2_OK) {
+        rc = nm_v2_batch_blit_copy_buffer_to_texture(
+            _batch, lin->_res.token_id, lin->_res.token_generation, lin->_res.token_kind, lin->_res.token_flags, 0ULL,
+            (uint32_t)lin->_bytesPerRow, comp->_res.token_id, comp->_res.token_generation, comp->_res.token_kind,
+            comp->_res.token_flags, 0ULL, w, h, (uint32_t)comp->_bytesPerRow, 0u, 0u, w, h);
+    }
+    if (rc == NM_V2_OK) rc = nm_v2_batch_barrier(_batch, 1u, 1u);
+    [self _nmPassMark:kNMV2MarkBlitEnd info:0u drain:YES];
+    _hasGpuCommands = YES;
+    if (rc != NM_V2_OK) {
+        NMV2_LOCK(self) { if (!_error) _error = nm_make_error(rc, @"compressed screen buffer: copy in failed"); }
+        return;
+    }
+    gNmTwinStats.ins.fetch_add(1u, std::memory_order_relaxed);
+    gNmTwinStats.inPixels.fetch_add((uint64_t)w * h, std::memory_order_relaxed);
+}
+- (void)_twinChanged:(NMV2ScanTwin *)twin x0:(uint32_t)x0 y0:(uint32_t)y0 x1:(uint32_t)x1 y1:(uint32_t)y1 {
+    NMV2_LOCK(self) {
+        NMV2TwinUse *use = nullptr;
+        for (NMV2TwinUse &u : _twinUses) if (u.twin == twin) use = &u;
+        if (!use) {
+            _twinUses.push_back(NMV2TwinUse{twin, 0u, 0u, 0u, 0u});
+            use = &_twinUses.back();
+        }
+        if (x0 >= x1 || y0 >= y1) return;
+        if (use->x0 >= use->x1) {
+            use->x0 = x0; use->y0 = y0; use->x1 = x1; use->y1 = y1;
+        } else {
+            use->x0 = std::min(use->x0, x0); use->y0 = std::min(use->y0, y0);
+            use->x1 = std::max(use->x1, x1); use->y1 = std::max(use->y1, y1);
+        }
+    }
+}
+- (void)_twinBlitInto:(NMV2Texture *)tex origin:(MTLOrigin)origin size:(MTLSize)size {
+    NMV2ScanTwin *twin = nm_v2_twin_of(tex);
+    if (!twin) return;
+    const uint32_t w = (uint32_t)twin->_comp->_desc.width, h = (uint32_t)twin->_comp->_desc.height;
+    [self _twinPrepare:twin replacesAll:(origin.x == 0 && origin.y == 0 && size.width >= w && size.height >= h)];
+    [self _twinChanged:twin x0:(uint32_t)origin.x y0:(uint32_t)origin.y
+                    x1:(uint32_t)std::min<NSUInteger>(origin.x + size.width, w)
+                    y1:(uint32_t)std::min<NSUInteger>(origin.y + size.height, h)];
+}
+// Copies what changed to the IOSurface. Runs before anything that tells another reader the picture is ready.
+- (void)_twinCopyOut {
+    if (_twinUses.empty()) return;
+    std::vector<NMV2TwinUse> todo;
+    NMV2_LOCK(self) {
+        for (NMV2TwinUse &u : _twinUses) {
+            if (u.x0 >= u.x1) continue;
+            todo.push_back(u);
+            u.x0 = u.y0 = u.x1 = u.y1 = 0u;
+        }
+    }
+    if (todo.empty()) return;
+    for (const NMV2TwinUse &u : todo) {
+        NMV2Texture *lin = u.twin->_linear, *comp = u.twin->_comp;
+        const uint32_t w = (uint32_t)comp->_desc.width, h = (uint32_t)comp->_desc.height;
+        // 16 pixels are 64 bytes, the smallest step for a linear copy; 4 rows are one compression block.
+        const uint32_t x0 = u.x0 & ~15u, y0 = u.y0 & ~3u;
+        const uint32_t x1 = std::min((u.x1 + 15u) & ~15u, w), y1 = std::min((u.y1 + 3u) & ~3u, h);
+        if (x0 >= x1 || y0 >= y1) continue;
+        int32_t rc = (_batch && !_inRenderPass) ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+        if (rc == NM_V2_OK) {
+            std::vector<NMV2CmdPhysAccess> acc;
+            nm_v2_append_texture_accesses(acc, lin, YES);
+            if (!acc.empty() && ![self _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) return;
+            NMV2_LOCK(self) { [_retainedObjects addObject:u.twin]; }
+            [self _nmPassMark:kNMV2MarkBlitBegin info:0u drain:YES];
+            rc = nm_v2_batch_barrier(_batch, 1u, 1u);
+            if (rc == NM_V2_OK) {
+                rc = nm_v2_batch_blit_copy_texture_to_buffer(
+                    _batch, comp->_res.token_id, comp->_res.token_generation, comp->_res.token_kind, comp->_res.token_flags,
+                    0ULL, w, h, (uint32_t)comp->_bytesPerRow, x0, y0, x1 - x0, y1 - y0, lin->_res.token_id,
+                    lin->_res.token_generation, lin->_res.token_kind, lin->_res.token_flags,
+                    (uint64_t)y0 * lin->_bytesPerRow + (uint64_t)x0 * 4u, (uint32_t)lin->_bytesPerRow);
+            }
+            if (rc == NM_V2_OK) rc = nm_v2_batch_barrier(_batch, 1u, 1u);
+            [self _nmPassMark:kNMV2MarkBlitEnd info:0u drain:YES];
+            _hasGpuCommands = YES;
+        }
+        if (rc != NM_V2_OK) {
+            NMV2_LOCK(self) { if (!_error) _error = nm_make_error(rc, @"compressed screen buffer: copy out failed"); }
+            continue;
+        }
+        gNmTwinStats.outs.fetch_add(1u, std::memory_order_relaxed);
+        gNmTwinStats.outPixels.fetch_add((uint64_t)(x1 - x0) * (y1 - y0), std::memory_order_relaxed);
+    }
+    gNmTwinStats.frames.fetch_add(1u, std::memory_order_relaxed);
+    static std::atomic<uint64_t> sLoggedAt{0};
+    uint64_t at = sLoggedAt.load(std::memory_order_relaxed);
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now - at < 5000000000ULL || !sLoggedAt.compare_exchange_strong(at, now)) return;
+    auto &st = gNmTwinStats;
+    char row[96];
+    snprintf(row, sizeof row, "twin cb%u out%u/%uMp in%u/%uMp lin%u made%u shr%u use%u", st.frames.exchange(0u),
+             st.outs.exchange(0u), (unsigned)(st.outPixels.exchange(0u) / 1000000u), st.ins.exchange(0u),
+             (unsigned)(st.inPixels.exchange(0u) / 1000000u), st.linearReads.exchange(0u), st.made.load(),
+             st.refusedShared.load(), st.refusedUsage.load());
+    os_log(nm_v2_os_log(), "nmv2 %{public}s", row);
+    nm_v2_table_row(row);
+}
+// The GPU did not run this command buffer to its end: the IOSurface is what counts.
+- (void)_twinDistrust {
+    NMV2_LOCK_RAW(gNmTwinLock) {
+        for (NMV2TwinUse &u : _twinUses) u.twin->_valid = NO;
+    }
+}
 - (void)_beginActiveRenderEncoder {
     if (!_waitCond) {
         _activeEncoderTotalAtomic.fetch_add(1u, std::memory_order_acq_rel);
@@ -28922,6 +29126,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 - (void)commit {
     // Encoders still open on other threads finish first; the end-of-buffer timestamps must come after their work.
     [self _waitForActiveEncodersBeforeCommit];
+    [self _twinCopyOut];
     if (_passTsCount > 0u) [self _nmPassMark:kNMV2MarkCbEnd info:0u drain:YES];
     if (_gpuTsState == 1u) [self _nmGpuTsEnd];
     if (_queue) {
@@ -29079,6 +29284,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 }
 - (BOOL)commitAndWaitUntilSubmitted {
     [self _waitForActiveEncodersBeforeCommit];
+    [self _twinCopyOut];
     static const BOOL sWsSyncCaw = []() -> BOOL {
         const char *e1 = getenv("NM_V2_WS_SYNC_CAW");
         const char *e2 = getenv("NM_V2_WS_INLINE_COMMIT");
@@ -29923,6 +30129,18 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         }
         NMV2Texture *tex = (NMV2Texture *)texObj;
         nm_v2_tex_ensure_pod(tex);
+        if (NMV2ScanTwin *twin = nm_v2_twin_of(tex)) {
+            const NSUInteger tw = twin->_comp->_desc.width, th = twin->_comp->_desc.height;
+            [self _twinPrepare:twin replacesAll:(att.loadAction == MTLLoadActionClear && (!explicitWidth || rtW >= tw) &&
+                                                 (!explicitHeight || rtH >= th))];
+            // Drawing is followed through color(0)'s scissor; a clear or another attachment counts as the whole picture.
+            if (i != 0u || att.loadAction == MTLLoadActionClear)
+                [self _twinChanged:twin x0:0u y0:0u x1:(uint32_t)tw y1:(uint32_t)th];
+        }
+        if (NMV2ScanTwin *twin = nm_v2_twin_of(nm_v2_as_texture(att.resolveTexture))) {
+            [self _twinPrepare:twin replacesAll:NO];
+            [self _twinChanged:twin x0:0u y0:0u x1:(uint32_t)twin->_comp->_desc.width y1:(uint32_t)twin->_comp->_desc.height];
+        }
         if (__builtin_expect(i == 0u && tex->_wsUbwcCandidate && att.level == 0u && att.slice == 0u, 0)) {
             NMV2Texture *baseTex = tex;
             while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
@@ -30916,7 +31134,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     uint32_t passInfo = 0u;
     if (nm_v2_pass_timing_enabled()) {
         passInfo = (uint32_t)(((uint64_t)rp.render_width * rp.render_height) / 1000u) & ~(kNMV2PassInfoClear | kNMV2PassInfoShared);
-        if (rp.color_count > 0u && colorTextures[0] && colorTextures[0]->_layout != NM_LAYOUT_UBWC_4 &&
+        if (rp.color_count > 0u && colorTextures[0] && (colorTextures[0]->_layout != NM_LAYOUT_UBWC_4 || colorTextures[0]->_twin) &&
             (colorTextures[0]->_iosurface || colorTextures[0]->_iosurfaceRoot)) {
             passInfo |= kNMV2PassInfoShared;
         }
@@ -30997,6 +31215,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     }
     enc->_renderWidth = derivedWidth;
     enc->_renderHeight = derivedHeight;
+    enc->_twin = nm_v2_twin_of(colorTextures[0]);
     enc->_slots->viewports[0] = MTLViewport{0.0, 0.0, (double)derivedWidth, (double)derivedHeight, 0.0, 1.0};
     enc->_slots->scissors[0] = MTLScissorRect{0, 0, derivedWidth, derivedHeight};
     enc->_viewportCount = 1u;
@@ -31063,6 +31282,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     return enc;
 }
 - (void)dealloc {
+    if (!_twinUses.empty() && _status < MTLCommandBufferStatusCommitted) [self _twinDistrust];  // dropped without a commit
     if (_committedShadowWriteRoots.count > 0 || _committedDirectWriteId != 0ULL) {
         NMV2DeviceState *st = nm_v2_state(_device);
         if (st) {
@@ -31644,8 +31864,10 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         sourceSize.depth == 0) {
         return;
     }
-    NMV2Texture *s = (NMV2Texture *)sourceTexture;
+    NMV2Texture *s = nm_v2_twin_readable((NMV2Texture *)sourceTexture);
     NMV2Texture *d = (NMV2Texture *)destinationTexture;
+    sourceTexture = s;
+    [_cmdBuf _twinBlitInto:d origin:destinationOrigin size:sourceSize];
     if (__builtin_expect(d->_wsUbwcCandidate && destinationLevel == 0u && destinationSlice == 0u, 0)) {
         NMV2Texture *baseTex = d;
         while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
@@ -32488,6 +32710,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     NMV2Buffer *s = (NMV2Buffer *)sourceBuffer;
     NMV2Texture *d = (NMV2Texture *)destinationTexture;
     if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
+    [_cmdBuf _twinBlitInto:d origin:destinationOrigin size:sourceSize];
     if (d->_isImmutableGpuRo) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
@@ -33330,8 +33553,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         }
         return;
     }
-    NMV2Texture *s = (NMV2Texture *)sourceTexture;
+    NMV2Texture *s = nm_v2_twin_readable((NMV2Texture *)sourceTexture);
     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
+    sourceTexture = s;
     if (d->_isGpuRo) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: cannot write GPU read-only destination buffer");
@@ -34481,6 +34705,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
+    t = nm_v2_twin_readable(t);
     if (__builtin_expect(t->_wsUbwcCandidate && !t->_gpuReadOnly, 0)) {
         NMV2Texture *baseTex = t;
         while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
@@ -36985,6 +37210,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
+    t = nm_v2_twin_readable(t);
     if (_slots->vertexTextures[index] == t) return;
     _slots->vertexTextures[index] = t;
     if (index < 64u) _vsTexMaskLo |= (1ULL << index);
@@ -37169,6 +37395,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
+    t = nm_v2_twin_readable(t);
     if (_slots->fragmentTextures[index] == t) return;
     _slots->fragmentTextures[index] = t;
     if (index < 64u) _fsTexMaskLo |= (1ULL << index);
@@ -38489,6 +38716,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _fbDirtyMask = 0u;
     }
     const uint32_t curColorWriteMask = _pipeline->_fsColorWriteMask;
+    if (__builtin_expect(_twin != nil, 0) && curColorWriteMask != 0u) {
+        const uint32_t dx0 = curDrawFullRt ? 0u : curAx0, dy0 = curDrawFullRt ? 0u : curAy0;
+        const uint32_t dx1 = curDrawFullRt ? _renderWidth : std::min(curAx1, _renderWidth);
+        const uint32_t dy1 = curDrawFullRt ? _renderHeight : std::min(curAy1, _renderHeight);
+        const BOOL first = (_twinX0 >= _twinX1);
+        _twinX0 = first ? dx0 : std::min(_twinX0, dx0);
+        _twinY0 = first ? dy0 : std::min(_twinY0, dy0);
+        _twinX1 = first ? dx1 : std::max(_twinX1, dx1);
+        _twinY1 = first ? dy1 : std::max(_twinY1, dy1);
+    }
     if (curColorWriteMask != 0u) {
         _fbDirtyMask |= curColorWriteMask;
         if (curDrawFullRt) {
@@ -39289,6 +39526,10 @@ regularIndexed:
     }
     if (_cmdBuf) {
         _cmdBuf->_inRenderPass = NO;
+        if (_twin) {
+            [_cmdBuf _twinChanged:_twin x0:_twinX0 y0:_twinY0 x1:_twinX1 y1:_twinY1];
+            _twin = nil;
+        }
         [_cmdBuf _endActiveRenderEncoder];
     }
     const uint32_t pendingCopyCount = _singleSampleResolveCount;
@@ -40152,6 +40393,97 @@ static Class nm_v2_metal_device_class(void);
 static inline Class nm_v2_device_superclass(void) {
     Class devCls = nm_v2_metal_device_class();
     return devCls ? class_getSuperclass(devCls) : Nil;
+}
+
+// One log row for each kind of screen-sized surface: whether it got a twin, and if not, why.
+static void nm_v2_twin_note(NMV2Texture *lin, const char *what) {
+    MTLTextureDescriptor *desc = lin->_desc;
+    nm_v2_table_once("twin %ux%u fmt%u use%x pitch%u: %s", (unsigned)desc.width, (unsigned)desc.height,
+                     (unsigned)desc.pixelFormat, (unsigned)desc.usage, (unsigned)lin->_bytesPerRow, what);
+}
+
+// `lin` wraps a screen-sized BGRA8 IOSurface: the same texture on the surface's compressed twin, made here at the first
+// texture that can be drawn to. nil leaves `lin` in use.
+static NMV2Texture *nm_v2_twin_texture(NMV2Texture *lin) {
+    static NSMapTable<NSNumber *, NMV2ScanTwin *> *sTwins = [NSMapTable strongToWeakObjectsMapTable];
+    MTLTextureDescriptor *desc = lin->_desc;
+    IOSurfaceRef surface = lin->_iosurface;
+    if (!surface || desc.width * desc.height < 2000000u) return nil;
+    if (!lin->_iosurfaceRoot || desc.textureType != MTLTextureType2D ||
+        (lin->_nmPixelFormat != NM_FMT_BGRA8_UNORM && lin->_nmPixelFormat != NM_FMT_BGRA8_UNORM_SRGB) ||
+        desc.width != IOSurfaceGetWidth(surface) || desc.height != IOSurfaceGetHeight(surface) ||
+        lin->_bufferOffset != 0u || (lin->_bytesPerRow & 63u) != 0u) {
+        nm_v2_twin_note(lin, "no twin, format or layout");
+        return nil;
+    }
+    NMV2DeviceState *st = nm_v2_state(lin->_device);
+    if (!st || !st->_dev) return nil;
+    const uint32_t surfaceId = IOSurfaceGetID(surface);
+    const BOOL draws = (desc.usage & MTLTextureUsageRenderTarget) != 0;
+    static NMV2Lock sMakeLock;
+    NMV2ScanTwin *twin = nil;
+    NMV2_LOCK_RAW(sMakeLock) {
+        twin = [sTwins objectForKey:@(surfaceId)];
+        if ((desc.usage & MTLTextureUsageShaderWrite) != 0) {  // UBWC is off for storage textures on this GPU
+            if (draws || twin) gNmTwinStats.refusedUsage.fetch_add(1u, std::memory_order_relaxed);
+            nm_v2_twin_note(lin, "no twin, storage usage");
+            return nil;
+        }
+        if (!twin) {
+            if (!draws) return nil;
+            if (lin->_iosurfaceRoot->_refCount > 1u) {  // an older texture would go on reading the IOSurface in mid-frame
+                gNmTwinStats.refusedShared.fetch_add(1u, std::memory_order_relaxed);
+                nm_v2_twin_note(lin, "no twin, older texture on the surface");
+                return nil;
+            }
+            MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:desc.width
+                                                                                         height:desc.height
+                                                                                      mipmapped:NO];
+            cd.storageMode = MTLStorageModePrivate;
+            cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            NMV2Texture *comp = nm_v2_as_texture([lin->_device newTextureWithDescriptor:cd]);
+            if (!comp || comp->_layout != NM_LAYOUT_UBWC_4 || comp->_parentTexture) {
+                nm_v2_twin_note(lin, "no twin, the private copy is not compressed");
+                return nil;
+            }
+            twin = [[NMV2ScanTwin alloc] init];
+            twin->_comp = comp;
+            twin->_linear = lin;
+            twin->_surfaceId = surfaceId;
+            [sTwins setObject:twin forKey:@(surfaceId)];
+            gNmTwinStats.made.fetch_add(1u, std::memory_order_relaxed);
+            gNmTwinLive.store(true, std::memory_order_release);
+            nm_v2_twin_note(lin, "twin made");
+        }
+    }
+    NMV2Texture *comp = twin->_comp;
+    NmV2ResourceInfo view{};
+    if (nm_v2_resource_create_view_with_layout(st->_dev, comp->_res.token_id, comp->_res.token_generation,
+                                               comp->_res.token_kind, comp->_res.token_flags, NM_RES_TEXTURE_VIEW,
+                                               NM_LAYOUT_UBWC_4, 0ULL, comp->_res.size_bytes, lin->_nmPixelFormat,
+                                               (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)comp->_bytesPerRow,
+                                               &view) != NM_V2_OK) {
+        return nil;
+    }
+    NMV2Texture *tex = [[NMV2Texture alloc] init];
+    tex->_device = lin->_device;
+    tex->_backendBox = lin->_backendBox;
+    tex->_res = view;
+    tex->_twin = twin;
+    tex->_desc = [desc copy];
+    tex->_hwSampleCount = 1u;
+    CFRetain(surface);
+    tex->_iosurface = surface;
+    tex->_iosurfacePlane = lin->_iosurfacePlane;
+    tex->_rotation = lin->_rotation;
+    tex->_bytesPerRow = comp->_bytesPerRow;
+    tex->_bytesPerImage = comp->_bytesPerImage;
+    tex->_nmPixelFormat = lin->_nmPixelFormat;
+    tex->_layout = NM_LAYOUT_UBWC_4;
+    tex->_gpuReadOnly = lin->_gpuReadOnly;
+    memcpy(tex->_swizzle, lin->_swizzle, sizeof(tex->_swizzle));
+    return tex;
 }
 
 @implementation NMV2DeviceMethods
@@ -43075,6 +43407,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                 tex->_nonNativeScanout = (!nativeSize && !nm_v2_is_window_server_proc());
             }
             nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+            if (nm_v2_scan_twin_enabled() && tex->_layout == NM_LAYOUT_LINEAR && planeCount <= 1u && !p0RotMode) {
+                if (NMV2Texture *twinned = nm_v2_twin_texture(tex)) return twinned;
+            }
             return tex;
         }
     }
