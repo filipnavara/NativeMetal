@@ -1659,6 +1659,29 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
     return YES;
 }
 
+// Which build this process really runs. The Mach-O UUID goes to the driver's log, and, if the process was started with
+// NATIVE_METAL_LOADED=<32 zeros>, over those zeros in the process's own environment, where `ps -E` shows it from outside.
+extern "C" const struct mach_header_64 nm_v2_own_header __asm("___dso_handle");
+static void nm_v2_tell_build(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        char text[33] = {};
+        const uint8_t *at = (const uint8_t *)(&nm_v2_own_header + 1);
+        for (uint32_t i = 0; i < nm_v2_own_header.ncmds; ++i) {
+            const struct load_command *lc = (const struct load_command *)at;
+            if (lc->cmd == LC_UUID) {
+                const uint8_t *uuid = ((const struct uuid_command *)at)->uuid;
+                for (unsigned k = 0; k < 16u; ++k) snprintf(text + 2u * k, 3u, "%02X", uuid[k]);
+                break;
+            }
+            at += lc->cmdsize;
+        }
+        nm_v2_diag_logf("driver %s", text);
+        char *room = getenv("NATIVE_METAL_LOADED");
+        if (room && strlen(room) == 32u && text[0]) memcpy(room, text, 32u);
+    });
+}
+
 // D1-P0.4: Lightweight ref-counted owner of the Rust `NmV2Device *` and IOKit service port.
 // Held strongly by NMV2DeviceState AND by all GPU resource / PSO / event objects so surviving
 // resources NEVER UAF if MTLDevice deallocates first — without creating any retain cycle with
@@ -1692,6 +1715,7 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
     IOObjectRetain(port);
 #endif
     _acceleratorPort = port;
+    nm_v2_tell_build();
     if (port) {
         uint32_t none = 0u;
         if (gNmV2TablePort.compare_exchange_strong(none, (uint32_t)port)) {
