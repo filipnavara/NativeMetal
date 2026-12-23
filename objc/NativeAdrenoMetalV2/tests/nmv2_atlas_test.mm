@@ -4,7 +4,7 @@
 // page. The test plays the GPU: it runs the copies of the command stream on the memory of the driver, with the rules of gen8, and compares
 // the pages with what a plain copy gives. The same for copies whose pixels overlap, and for reads into a buffer. A copy the driver refuses must
 // not take the other copies of its command buffer with it. It also stops when two copies of different formats meet in one cache line without a flush
-// between them, because the color cache keeps one copy of the line for each format.
+// between them, because the color cache keeps one copy of the line for each format, and when a copy reads a line whose newest bytes are in a cache.
 // Arguments: ROUNDS SEED.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -13,6 +13,7 @@
 #include <cstring>
 #include <map>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -69,6 +70,23 @@ static uint32_t formatBytes(uint32_t f) {
 }
 static std::map<uint64_t, uint32_t> sLines;      // what the color cache may hold: line and format
 static const uint32_t kCp = 0x100;
+// Where the newest bytes of a line are. A blit writes into the color cache and reads through the texture cache, the CP writes and reads memory. What a
+// blit wrote is in memory after a clean of the color cache and a wait for idle; what the CP wrote, after a wait for its writes. The texture cache
+// keeps the lines it has read until it is invalidated: a line written since then is old there. One blit may read and write different texels of a line.
+static std::set<uint64_t> sInColor, sInCp, sInTexture, sOld;
+static bool sClean;
+static void moved(uint64_t va, uint64_t bytes, bool write, bool cp) {
+    for (uint64_t l = va >> 6; l <= (va + bytes - 1) >> 6; ++l) {
+        const char *w = nullptr;
+        if (cp ? sInColor.count(l) : !write && sInColor.count(l)) w = "a line is still in the color cache";
+        else if (!cp && sInCp.count(l)) w = "a line the CP has not finished";
+        else if (!cp && !write && sOld.count(l)) w = "the texture cache has an old line";
+        if (w) { char b[120]; snprintf(b, sizeof b, "%s when %s %s it", w, cp ? "the CP" : "a blit", write ? "writes" : "reads"); wrong(b); }
+        if (!write) { if (!cp) sInTexture.insert(l); continue; }
+        (cp ? sInCp : sInColor).insert(l);
+        if (sInTexture.count(l)) sOld.insert(l);
+    }
+}
 static void touched(uint64_t va, uint64_t bytes, uint32_t format) {
     for (uint64_t l = va >> 6; l <= (va + bytes - 1) >> 6; ++l) {
         const auto it = format == kCp ? sLines.find(l) : sLines.emplace(l, format).first;   // what the CP writes does not go through the color cache
@@ -95,6 +113,8 @@ static void blit(const std::map<uint32_t, uint32_t> &r) {
     const uint64_t row = (uint64_t)(x1 - x0 + 1) * bpp;
     snprintf(b, sizeof b, "blit %u B%s", bpp, type == 5 ? " from a buffer" : "");
     ++sPaths[b];
+    for (uint32_t y = y0; y <= y1; ++y) moved(src + (uint64_t)(sy + (int32_t)(y - y0)) * srcPitch + (uint64_t)sx * bpp, row, false, false);
+    for (uint32_t y = y0; y <= y1; ++y) moved(dst + (uint64_t)y * dstPitch + (uint64_t)x0 * bpp, row, true, false);
     for (uint32_t y = y0; y <= y1; ++y) {
         const uint64_t to = dst + (uint64_t)y * dstPitch + (uint64_t)x0 * bpp;
         touched(to, row, out);
@@ -107,22 +127,34 @@ static void gpu(const uint32_t *w, uint32_t count) {
     std::map<uint32_t, uint32_t> regs;
     sLines.clear();
     sStaging.clear();
+    sInColor.clear(); sInCp.clear(); sInTexture.clear(); sOld.clear();
+    sClean = false;
     for (uint32_t i = 0; i < count;) {
         const uint32_t type = w[i] >> 28, n = type == 7 ? w[i] & 0x3fff : w[i] & 0x7f, op = w[i] >> 16 & 0x7f;
         const uint32_t *p = w + i + 1;
         if (type == 4) for (uint32_t k = 0; k < n; ++k) regs[(w[i] >> 8 & 0x3ffff) + k] = p[k];
         else if (type != 7) { wrong("not a packet"); return; }
         else if (op == 0x2c) blit(regs);
-        else if (op == 0x46 && (p[0] & 0xff) == 25) sLines.clear();                           // the color cache is thrown away (after a clean)
+        else if (op == 0x46) {
+            const uint32_t event = p[0] & 0xff;
+            if (event == 25) sLines.clear();                                                  // the color cache is thrown away (after a clean)
+            if (event == 33 || event == 29) sClean = true;                                    // the color cache is cleaned
+            if (event == 51 || event == 50) { sInTexture.clear(); sOld.clear(); }             // the texture cache is thrown away
+        } else if (op == 0x26) { if (sClean) sInColor.clear(); sClean = false; }              // wait for idle
+        else if (op == 0x12) sInCp.clear();                                                   // wait for the CP's writes
         else if (op == 0x75) {
             const uint64_t from = p[1] | (uint64_t)p[2] << 32, to = p[3] | (uint64_t)p[4] << 32;
             ++sPaths["memcpy"];
             touched(to, p[0] * 4ull, kCp);
+            moved(from, p[0] * 4ull, false, true);
+            moved(to, p[0] * 4ull, true, true);
             memmove(at(to, p[0] * 4ull), at(from, p[0] * 4ull), p[0] * 4ull);
         } else if (op == 0x73) {
             const uint64_t to = p[1] | (uint64_t)p[2] << 32, from = p[3] | (uint64_t)p[4] << 32, bytes = p[0] >> 29 & 1 ? 8 : 4;
             ++sPaths["mem to mem"];
             touched(to, bytes, kCp);
+            moved(from, bytes, false, true);
+            moved(to, bytes, true, true);
             memmove(at(to, bytes), at(from, bytes), bytes);
         }
         i += n + 1;
