@@ -72,6 +72,10 @@ enum NmVisibilityResultType {
     NM_VISIBILITY_RESULT_TYPE_ACCUMULATE = 1,
 };
 
+/* NM_CMD_NOP with this in `inline_args[0]`: here was a draw that the driver took out because a later one hides it. It writes nothing for
+ * the GPU, but counts as a draw in every decision: how a pass is drawn must not depend on it. */
+#define NM_NOP_REMOVED_DRAW UINT64_C(1)
+
 /* Inline flag bits for NM_CMD_BEGIN_PASS (`inline_args[2]`). */
 #define NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK (UINT64_C(1) << 0)
 #define NM_BEGIN_PASS_FLAG_VISIBILITY_ACCUMULATE (UINT64_C(1) << 1)

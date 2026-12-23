@@ -849,8 +849,9 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 Ok(b.len())
             }
             method::GET_DEVICE_INFO => {
+                let chip = std::env::var("NM_MOCK_CHIP_ID").ok(); // hexadecimal, for tests of what depends on the chip
                 let info = NativeAdrenoAbiDeviceInfo {
-                    chip_id: ADRENO740_CHIP_ID,
+                    chip_id: chip.and_then(|c| u32::from_str_radix(&c, 16).ok()).unwrap_or(ADRENO740_CHIP_ID),
                     gmem_bytes: ADRENO740_GMEM_BYTES,
                     gmem_base: ADRENO740_GMEM_BASE,
                     uche_trap_base: ADRENO740_UCHE_TRAP_BASE,

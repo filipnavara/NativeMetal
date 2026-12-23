@@ -4129,10 +4129,11 @@ enum NMV2DropCount : uint32_t {
     kNMV2DropUnread,   // fills and covering draws whose place is unknown
     kNMV2DropWritten,  // of these: the GPU may have written the buffers
     kNMV2DropStops,    // draws that keep all fills before them
+    kNMV2DropFlips,    // passes that would be drawn differently, or joined, if the draws taken out did not count any more; one command buffer late
     kNMV2DropNs,       // the CPU time at the commits
     kNMV2DropCounts
 };
-static const char *const kNMV2DropNames[kNMV2DropCounts] = {"fills", "removed", "kpx", "unread", "written", "stops", "ns"};
+static const char *const kNMV2DropNames[kNMV2DropCounts] = {"fills", "removed", "kpx", "unread", "written", "stops", "flips", "ns"};
 static uint32_t nm_v2_drop_mode(void) {
     static const uint32_t sMode = []() -> uint32_t {
         if (!nm_v2_is_compositor_name(getprogname())) return 0u;
@@ -29559,6 +29560,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     if (gone && nm_v2_batch_remove_draws(_batch, numbers, gone) != NM_V2_OK) { gone = 0u; counts[kNMV2DropKpx] = 0ULL; }
     counts[kNMV2DropRemoved] = gone;
     if (nm_v2_drop_mode() != 2u) return;
+    counts[kNMV2DropFlips] = nm_v2_take_removed_draw_flips() + nm_pm4_a740_take_removed_draw_flips();
     counts[kNMV2DropNs] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began;
     nm_v2_drop_note(counts);
 }

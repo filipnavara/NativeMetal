@@ -5319,6 +5319,12 @@ pub unsafe extern "C" fn nm_v2_batch_remove_draws(batch: *mut NmV2CommandBatch, 
     })
 }
 
+/// Passes since the last call that were not joined only because the draws taken out still count.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_take_removed_draw_flips() -> u64 {
+    metal_plan::REMOVED_DRAW_FLIPS.swap(0, core::sync::atomic::Ordering::Relaxed)
+}
+
 /// The last commit as the PM4 emitter would get it (the mock emits nothing), its address space generation and the chip.
 #[cfg(feature = "host-mock")]
 static LAST_BATCH: Mutex<(Vec<u8>, [u64; 2])> = Mutex::new((Vec::new(), [0; 2]));

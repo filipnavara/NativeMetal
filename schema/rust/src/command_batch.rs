@@ -275,6 +275,9 @@ pub mod viewport_flags {
     pub const DEPTH_CLIP_NEG1_TO_1: u32 = 1 << 0;
 }
 
+/// `CommandOpcode::Nop` with this in `inline_args[0]`: here was a draw that was taken out. It still counts in every decision.
+pub const NOP_REMOVED_DRAW: u64 = 1;
+
 /// Inline flag bits for `CommandOpcode::BeginPass` (`inline_args[2]`).
 pub mod begin_pass_flags {
     pub const RASTER_ORDER_FEEDBACK: u64 = 1 << 0;

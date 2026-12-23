@@ -132,20 +132,22 @@ def main() -> int:
         objc_flags = ["-fobjc-arc", "-Wno-deprecated-declarations", "-Wno-unused-function", "-Wno-unused-variable",
                       "-Wno-unused-const-variable", "-Wno-unused-but-set-variable"]
 
-        objs: list[str] = []
-        for src_rel in PM4_SOURCES:
-            obj = td_path / (Path(src_rel).stem + ".o")
-            run(clang + ["-c", str(pm4_dir / src_rel), "-o", str(obj)])
-            objs.append(str(obj))
-        for src in (objc_dir / "NativeAdrenoMetalV2.mm", objc_dir / "tests/nmv2_objc_runtime_test.mm",
-                    objc_dir / "tests/nmv2_screen_surface_test.mm", objc_dir / "tests/nmv2_drop_hidden_test.mm"):
-            obj = td_path / (src.stem + ".o")
-            run(clang + objc_flags + ["-c", str(src), "-o", str(obj)])
-            objs.append(str(obj))
-        # Their own processes, and by their name the render server.
-        drop_obj = objs.pop()
-        screen_obj = objs.pop()
-        runtime_obj = objs.pop()
+        def compile_all(folder: str, tests: list[str], flags: list[str]) -> list[str]:
+            """The driver and these tests, one object each, the tests last."""
+            (td_path / folder).mkdir(exist_ok=True)
+            srcs = [pm4_dir / s for s in PM4_SOURCES] + [objc_dir / "NativeAdrenoMetalV2.mm"] + [objc_dir / "tests" / t for t in tests]
+
+            def one(src: Path) -> str:
+                obj = td_path / folder / (src.stem + ".o")
+                run(clang + flags + (objc_flags if src.suffix == ".mm" else []) + ["-c", str(src), "-o", str(obj)])
+                return str(obj)
+
+            with concurrent.futures.ThreadPoolExecutor(4) as pool:
+                return list(pool.map(one, srcs))
+
+        # Their own processes, and by their name the render server. How passes are drawn depends on the chip, so one is built for the A810.
+        *objs, runtime_obj, screen_obj = compile_all("a740", ["nmv2_objc_runtime_test.mm", "nmv2_screen_surface_test.mm"], [])
+        *drop_objs, drop_obj = compile_all("a810", ["nmv2_drop_hidden_test.mm"], ["-DNM_PM4_CHIP=A8XX", "-DNM_DEFAULT_CHIP_ID=0x44010000u"])
 
         mesa_libs: list[str] = []
         if with_air:
@@ -169,14 +171,17 @@ def main() -> int:
                 return str(obj)
 
             with concurrent.futures.ThreadPoolExecutor() as pool:
-                objs += list(pool.map(compile_air, AIR_SOURCES))
+                air_objs = list(pool.map(compile_air, AIR_SOURCES))
+            objs += air_objs
+            drop_objs += air_objs
             mesa_libs = [os.path.join(args.mesa_build, lib) for lib in MESA_LIBS] + ["-lz"]
             for zdir in ("/opt/homebrew/lib", "/usr/local/lib"):
                 if os.path.isfile(os.path.join(zdir, "libzstd.dylib")) or os.path.isfile(os.path.join(zdir, "libzstd.a")):
                     mesa_libs += [f"-L{zdir}", "-lzstd"]
                     break
 
-        for name, test_obj in (("backboardd", screen_obj), ("drop/backboardd", drop_obj), ("nmv2_objc_runtime_test", runtime_obj)):
+        for name, test_objs in (("backboardd", [screen_obj, *objs]), ("drop/backboardd", [drop_obj, *drop_objs]),
+                                ("nmv2_objc_runtime_test", [runtime_obj, *objs])):
             bin_path = td_path / name
             bin_path.parent.mkdir(exist_ok=True)
             run(
@@ -187,8 +192,7 @@ def main() -> int:
                     sdk,
                     # NativeAdrenoMetalDevice subclasses IOGPU.framework's private IOGPUMetalDevice.
                     f"-F{sdk}/System/Library/PrivateFrameworks",
-                    test_obj,
-                    *objs,
+                    *test_objs,
                     str(ffi_a),
                     *mesa_libs,
                     "-framework",

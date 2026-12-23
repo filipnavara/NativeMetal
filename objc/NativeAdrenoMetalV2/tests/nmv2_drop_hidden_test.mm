@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // NATIVE_METAL_DROP_HIDDEN: the picture must stay the same, bit for bit. The driver encodes a pass and commits it; the draws that are left are
 // read from the command stream it writes for the GPU; the Mac's own GPU then draws the pass once with all draws and once with those that are left.
-// Runs as a program named backboardd, because only the render server drops fills. Arguments: bench 0|1 [center] measures the CPU time instead.
+// How the passes are drawn, directly or in tiles, and which are joined must not change either: two processes, one without the switch, tell
+// what the command stream does for the same passes. Runs as a program named backboardd, because only the render server drops fills.
+// Arguments: ROUNDS SEED for the random passes; bench 0|1 [center] measures the CPU time instead.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -9,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <string>
 #include <vector>
 #include "pm4_a740/pm4_a740_cabi.h"
 extern "C" const char *nm_pm4_a740_last_error_detail(void);
@@ -125,20 +128,22 @@ struct Pass {
     id<MTLRenderPipelineState> instead = nil;
     int seed = 1;
     bool gen = false, badIndex = false;
+    id<MTLTexture> target;
 
-    Pass() {
-        vb = [dev newBufferWithLength:64 * 4 * sizeof(Vertex) options:0];
-        ib = [dev newBufferWithLength:64 * 32 options:0];
+    Pass(id<MTLTexture> to = screen, size_t quads = 64) : target(to) {
+        view.width = clip.width = to.width; view.height = clip.height = to.height;
+        vb = [dev newBufferWithLength:quads * 4 * sizeof(Vertex) options:0];
+        ib = [dev newBufferWithLength:quads * 32 options:0];
         open();
     }
     void open() {
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-        rp.colorAttachments[0].texture = screen;
+        rp.colorAttachments[0].texture = target;
         rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         enc = [cb renderCommandEncoderWithDescriptor:rp];
     }
-    static void matrix(float *m) { const float v[16] = {2.0f / N, 0, 0, 0, 0, -2.0f / N, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1}; memcpy(m, v, sizeof v); }
+    static void matrix(float *m, float w = N, float h = N) { const float v[16] = {2.0f / w, 0, 0, 0, 0, -2.0f / h, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1}; memcpy(m, v, sizeof v); }
     void draw(Kind kind, std::vector<Quad> quads, bool refused = false) {
         std::vector<Vertex> c;
         for (const Quad &q : quads) {
@@ -167,7 +172,7 @@ struct Pass {
         [enc setScissorRect:clip];
         [enc setCullMode:cull];
         float m[16];
-        matrix(m);
+        matrix(m, target.width, target.height);
         const uint8_t config[4] = {};
         if (gen) [enc setVertexBytes:config length:4 atIndex:0];
         [enc setVertexBytes:m length:sizeof m atIndex:2];
@@ -183,8 +188,7 @@ struct Pass {
         [cb waitUntilCompleted];
         return nm_v2_host_test_drop_counts();
     }
-    // The numbers of the draws the GPU gets, from the draw packets of the command stream.
-    std::vector<size_t> left() {
+    std::vector<uint32_t> stream() {  // the command stream for the GPU
         uint64_t about[2];
         std::vector<uint8_t> batch(nm_v2_test_last_batch(nullptr, 0, about));
         nm_v2_test_last_batch(batch.data(), batch.size(), about);
@@ -199,6 +203,11 @@ struct Pass {
             exit(1); }
         const std::vector<uint32_t> w(pm4.words, pm4.words + pm4.word_count);
         nm_pm4_a740_result_free(&pm4);
+        return w;
+    }
+    // The numbers of the draws the GPU gets, from the draw packets of the command stream.
+    std::vector<size_t> left() {
+        const std::vector<uint32_t> w = stream();
         std::vector<size_t> out;
         for (size_t i = 0; i < w.size();) {
             const uint32_t type = w[i] >> 28;
@@ -476,6 +485,100 @@ static void bench(bool center) {
            ns / 1000.0 / encode.size(), (double)removed / encode.size());
 }
 
+// Prints for every pass how the GPU gets it. Some are at the limits where one draw more or less decides, the rest are random.
+static void ways(void) {
+    std::mt19937 rnd(5);
+    auto upTo = [&](uint32_t n) { return (uint32_t)(rnd() % n); };
+    NSMutableDictionary<NSNumber *, id<MTLTexture>> *targets = [NSMutableDictionary dictionary];
+    auto target = [&](NSUInteger w, NSUInteger h) {
+        NSNumber *key = @(w << 16 | h);
+        if (!targets[key]) {
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+            d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+            d.storageMode = MTLStorageModePrivate;
+            targets[key] = [dev newTextureWithDescriptor:d];
+        }
+        return targets[key];
+    };
+    uint64_t removed = 0, flips = 0;
+    NmPm4PassEmitStats was, is;
+    auto tell = [&](const std::string &what, Pass &p) {
+        NSDictionary *got = p.end();  // the counter comes one command buffer late, which does not matter for the sum
+        removed += of(got, @"removed"); flips += of(got, @"flips");
+        nm_pm4_a740_get_pass_emit_stats(&was);
+        p.stream();
+        nm_pm4_a740_get_pass_emit_stats(&is);
+        printf("%s: %llu in tiles, %llu directly\n", what.c_str(), is.gmem_emitted - was.gmem_emitted, is.sysmem_emitted - was.sysmem_emitted);
+    };
+    // `count` draws, the first a fill that the second hides. With `wide` the scissor of the hidden fill reaches over the whole target and
+    // those of the others only over its upper left part. `fetches` of the draws read their own pixel, the last ones.
+    auto one = [&](Pass &p, uint32_t count, uint32_t fetches, bool wide) {
+        const float w = p.target.width, h = p.target.height;
+        p.draw(kFill, {{0, 0, 40, 40}});
+        if (wide) { p.clip.width = MIN((NSUInteger)w, 200); p.clip.height = MIN((NSUInteger)h, 200); }
+        p.draw(kPicture, {{0, 0, 50, 50}});
+        for (uint32_t i = 2; i < count; ++i) p.draw(i + fetches >= count ? kFetch : kBlended, {{0, 0, w, h}});
+    };
+    for (uint32_t h = 160; h <= 1920; h += 160) for (uint32_t draws = 3; draws <= 5; ++draws) @autoreleasepool {
+        Pass p(target(512, h)); one(p, draws, 1, false);
+        tell("512x" + std::to_string(h) + ", " + std::to_string(draws) + " draws, one reads its pixel", p);
+    }
+    for (uint32_t h = 160; h <= 1920; h += 160) @autoreleasepool {
+        Pass p(target(512, h)); one(p, 20, 0, true);  // up to 16 draws in a linear target are drawn directly anyway
+        tell("512x" + std::to_string(h) + ", 20 draws, only the hidden fill has a wide scissor", p);
+    }
+    for (uint32_t h : {30u, 60u, 90u, 120u}) for (uint32_t draws = 2; draws <= 4; ++draws) @autoreleasepool {
+        Pass p(target(100, h)); one(p, draws, 0, false);
+        tell("100x" + std::to_string(h) + ", " + std::to_string(draws) + " draws", p);
+    }
+    for (uint32_t h : {64u, 1920u}) for (uint32_t draws = h > 64 ? 126 : 510; draws <= (h > 64 ? 130u : 514u); ++draws) @autoreleasepool {
+        Pass p(target(512, h), 600); one(p, draws / 2, 0, false);
+        [p.enc endEncoding]; p.open(); one(p, draws - draws / 2, 0, false);
+        tell("512x" + std::to_string(h) + ", two passes of " + std::to_string(draws) + " draws", p);
+    }
+    for (int i = 0; i < 400; ++i) @autoreleasepool {
+        Pass p(target(64 + upTo(5) * 250, 64 + upTo(8) * 250));
+        const int passes = 1 + (int)upTo(3);
+        for (int k = 0; k < passes; ++k) {
+            if (k) { [p.enc endEncoding]; p.open(); p.clip = {0, 0, p.target.width, p.target.height}; }
+            one(p, 2 + upTo(upTo(2) ? 5 : 20), upTo(3), upTo(2));
+        }
+        tell("random " + std::to_string(i) + ", " + std::to_string(p.target.width) + "x" + std::to_string(p.target.height), p);
+    }
+    { Pass p; p.draw(kFill, {kAll}); flips += of(p.end(), @"flips"); }  // for the last ones
+    printf("sum %llu %llu\n", removed, flips);
+}
+static void sameWays(const char *self) {
+    std::vector<std::string> told[2];
+    unsigned long long sum[2][2] = {};
+    for (int on = 0; on < 2; ++on) {
+        NSTask *t = [NSTask new];
+        t.executableURL = [NSURL fileURLWithPath:@(self)];
+        t.arguments = @[@"ways"];
+        NSPipe *out = [NSPipe pipe];
+        t.standardOutput = out;
+        NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
+        env[@"NATIVE_METAL_DROP_HIDDEN"] = on ? @"2" : @"0";
+        t.environment = env;
+        NSError *e = nil;
+        if (![t launchAndReturnError:&e]) { check("the passes in a process of their own", false); return; }
+        NSString *all = [[NSString alloc] initWithData:[out.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding];
+        [t waitUntilExit];
+        for (NSString *line in [all componentsSeparatedByString:@"\n"]) {
+            if (sscanf(line.UTF8String, "sum %llu %llu", &sum[on][0], &sum[on][1]) != 2 && line.length) told[on].push_back(line.UTF8String);
+        }
+        if (t.terminationStatus) { printf("%s\n", all.UTF8String); check("the passes in a process of their own", false); return; }
+    }
+    int other = 0, tiled = 0;
+    for (size_t i = 0; i < std::min(told[0].size(), told[1].size()); ++i) {
+        tiled += told[0][i].find(": 0 in tiles") == std::string::npos;
+        if (told[0][i] != told[1][i] && ++other <= 40) printf("  %s; with the switch%s\n", told[0][i].c_str(), told[1][i].substr(told[1][i].rfind(": ") + 1).c_str());
+    }
+    printf("%zu command buffers, %d of them with tiles, %llu fills taken out; drawn in another way %d; the log counts %llu\n", told[0].size(), tiled, sum[1][0], other, sum[1][1]);
+    check("every pass is drawn as without the switch", told[0].size() > 400 && told[0].size() == told[1].size() && !other && tiled > 50 && sum[1][0] >= told[0].size() && !sum[0][0]);
+    check("the log counts passes that would be drawn differently", sum[1][1] > 0 && !sum[0][1]);
+}
+
 // The switch is read once per process, so every case is a process of its own that tells its mode.
 static void switches(const char *self) {
     NSString *path = @(self), *copy = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"drop-%d-SpringBoard", getpid()]];
@@ -502,8 +605,9 @@ static void switches(const char *self) {
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     if (argc == 2 && !strcmp(argv[1], "mode")) return 10 + (int)nm_v2_host_test_drop_mode();
-    const bool measure = argc > 2 && !strcmp(argv[1], "bench");
-    if (!measure || atoi(argv[2])) setenv("NATIVE_METAL_DROP_HIDDEN", "2", 1);
+    const bool measure = argc > 2 && !strcmp(argv[1], "bench"), tellWays = argc == 2 && !strcmp(argv[1], "ways");
+    if (measure ? atoi(argv[2]) != 0 : !tellWays) setenv("NATIVE_METAL_DROP_HIDDEN", "2", 1);
+    setenv("NM_MOCK_CHIP_ID", "44010000", 1);  // the A810: the others have other limits
     @autoreleasepool {
         dev = nm_v2_create_host_test_device();
         queue = [dev newCommandQueue];
@@ -517,6 +621,7 @@ int main(int argc, char **argv) {
         uint8_t unknown[32] = {1};
         stranger = pipeline(kFill, unknown, YES, "vs2");
         if (measure) { bench(argc > 3); return 0; }
+        if (tellWays) { ways(); return 0; }
         mac = MTLCreateSystemDefaultDevice();
         if (!mac) { printf("FAIL: this Mac has no GPU to draw with\n"); return 1; }
         printf("drawn by %s\n", mac.name.UTF8String);
@@ -529,6 +634,8 @@ int main(int argc, char **argv) {
         [macOther replaceRegion:MTLRegionMake2D(0, 0, N, N) mipmapLevel:0 withBytes:px.data() bytesPerRow:N * 4];
         printf("== the switch\n");
         switches(argv[0]);
+        printf("== drawn as without it\n");
+        sameWays(argv[0]);
         makeMac();
         cases();
         compare(argc > 1 ? atoi(argv[1]) : 1500, argc > 2 ? (unsigned)atoi(argv[2]) : 7u);

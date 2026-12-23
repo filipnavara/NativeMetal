@@ -198,6 +198,10 @@ typedef struct NmPm4PassEmitStats {
 
 void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
 
+/* Passes since the last call that were drawn directly and would have been drawn in tiles if the draws taken out (NM_NOP_REMOVED_DRAW)
+ * did not count any more. */
+uint64_t nm_pm4_a740_take_removed_draw_flips(void);
+
 /* What the emitter wrote since the process started, for the UniXNU boot log (NativeMetal sends deltas about once a second):
  * see NmPm4EmitCounter. */
 enum NmPm4EmitCounter {
