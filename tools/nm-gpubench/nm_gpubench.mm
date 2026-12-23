@@ -95,6 +95,7 @@ vertex OrderV order_vs(uint vid [[vertex_id]],
 fragment float4 order_fs(OrderV in [[stage_in]], float4 fb [[color(0)]]) {
     return fb * 0.5 + in.color * 0.5;
 }
+fragment float4 order_add_fs(OrderV in [[stage_in]]) { return in.color; }  // added by fixed-function blending
 
 // Compositor scenarios: one textured quad per draw, premultiplied alpha.
 struct Quad {
@@ -358,12 +359,13 @@ struct Ctx {
     id<MTLRenderPipelineState> pFetch;        // BGRA8, [[color(0)]] affine blend
     id<MTLRenderPipelineState> pBlur;         // RGBA8, box blur
     id<MTLRenderPipelineState> pOrder;        // BGRA8, single-draw order test
+    id<MTLRenderPipelineState> pOrderAdd;     // BGRA8, the same triangles, dst + src
     id<MTLRenderPipelineState> pQuad;         // BGRA8, premultiplied blend (compositor scenarios)
     id<MTLRenderPipelineState> pGlassBlur;    // BGRA8, blur of a captured region
     id<MTLDepthStencilState> dsLessEqual;
 };
 
-enum class BlendMode { None, HalfSrcAlpha, Premultiplied };
+enum class BlendMode { None, HalfSrcAlpha, Premultiplied, Add };
 
 id<MTLFunction> function(Ctx &c, const char *name) {
     id<MTLFunction> f = [c.lib newFunctionWithName:@(name)];
@@ -394,6 +396,12 @@ id<MTLRenderPipelineState> makePipeline(Ctx &c, const char *vs, const char *fs, 
         ca.sourceRGBBlendFactor = ca.sourceAlphaBlendFactor = MTLBlendFactorOne;
         ca.destinationRGBBlendFactor = ca.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
     }
+    if (blend == BlendMode::Add) {
+        MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[0];
+        ca.blendingEnabled = YES;
+        ca.sourceRGBBlendFactor = ca.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        ca.destinationRGBBlendFactor = ca.destinationAlphaBlendFactor = MTLBlendFactorOne;
+    }
     d.depthAttachmentPixelFormat = depth;
     NSError *err = nil;
     id<MTLRenderPipelineState> p = [c.dev newRenderPipelineStateWithDescriptor:d error:&err];
@@ -419,6 +427,7 @@ void initContext(Ctx &c) {
     c.pFetch = makePipeline(c, "fs_tri_vs", "fetch_affine_fs", bgra, BlendMode::None);
     c.pBlur = makePipeline(c, "fs_tri_vs", "blur_fs", MTLPixelFormatRGBA8Unorm, BlendMode::None);
     c.pOrder = makePipeline(c, "order_vs", "order_fs", bgra, BlendMode::None);
+    c.pOrderAdd = makePipeline(c, "order_vs", "order_add_fs", bgra, BlendMode::Add);
     c.pQuad = makePipeline(c, "quad_vs", "quad_fs", bgra, BlendMode::Premultiplied);
     c.pGlassBlur = makePipeline(c, "fs_tri_vs", "glass_blur_fs", bgra, BlendMode::None);
     MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
@@ -1246,6 +1255,27 @@ struct FetchBlendOrder : Scenario {
         memcpy(colBuf.contents, cols.data(), sizeof(RGBA) * TRIS);
         rp = colorPass(target, MTLLoadActionClear, MTLStoreActionStore, clear);
     }
+    // Calls f(index of the pixel) for every pixel inside triangle t.
+    template <class F> void eachPixel(int t, F f) const {
+        const Tri &tr = tris[(size_t)t];
+        int minx = std::min({tr.x[0], tr.x[1], tr.x[2]}), maxx = std::max({tr.x[0], tr.x[1], tr.x[2]});
+        int miny = std::min({tr.y[0], tr.y[1], tr.y[2]}), maxy = std::max({tr.y[0], tr.y[1], tr.y[2]});
+        long long area = (long long)(tr.x[1] - tr.x[0]) * (tr.y[2] - tr.y[0]) -
+                         (long long)(tr.y[1] - tr.y[0]) * (tr.x[2] - tr.x[0]);
+        for (int py = std::max(miny, 0); py < std::min(maxy, S); ++py)
+            for (int px = std::max(minx, 0); px < std::min(maxx, S); ++px) {
+                bool inside = true;
+                for (int e = 0; e < 3; ++e) {
+                    int a = e, b = (e + 1) % 3;
+                    // Edge function at the pixel centre, all coordinates doubled.
+                    long long ev = (long long)(2 * tr.x[b] - 2 * tr.x[a]) * (2 * py + 1 - 2 * tr.y[a]) -
+                                   (long long)(2 * tr.y[b] - 2 * tr.y[a]) * (2 * px + 1 - 2 * tr.x[a]);
+                    if (ev == 0) fail("fetch_blend_order: triangle edge hits a pixel centre (test bug)");
+                    if ((ev > 0) != (area > 0)) { inside = false; break; }
+                }
+                if (inside) f((size_t)py * S + px);
+            }
+    }
     // Returns the expected image; also fills overlap statistics.
     std::vector<int> reference(long long &covered, int &maxOverlap) const {
         std::vector<int> img((size_t)S * S * 4);
@@ -1253,31 +1283,14 @@ struct FetchBlendOrder : Scenario {
         clearToBytes(clear, c0);
         for (int i = 0; i < S * S; ++i) memcpy(&img[(size_t)i * 4], c0, sizeof c0);
         std::vector<int> count((size_t)S * S, 0);
-        for (int t = 0; t < TRIS; ++t) {
-            const Tri &tr = tris[(size_t)t];
-            int minx = std::min({tr.x[0], tr.x[1], tr.x[2]}), maxx = std::max({tr.x[0], tr.x[1], tr.x[2]});
-            int miny = std::min({tr.y[0], tr.y[1], tr.y[2]}), maxy = std::max({tr.y[0], tr.y[1], tr.y[2]});
-            long long area = (long long)(tr.x[1] - tr.x[0]) * (tr.y[2] - tr.y[0]) -
-                             (long long)(tr.y[1] - tr.y[0]) * (tr.x[2] - tr.x[0]);
-            for (int py = std::max(miny, 0); py < std::min(maxy, S); ++py)
-                for (int px = std::max(minx, 0); px < std::min(maxx, S); ++px) {
-                    bool inside = true;
-                    for (int e = 0; e < 3; ++e) {
-                        int a = e, b = (e + 1) % 3;
-                        // Edge function at the pixel centre, all coordinates doubled.
-                        long long ev = (long long)(2 * tr.x[b] - 2 * tr.x[a]) * (2 * py + 1 - 2 * tr.y[a]) -
-                                       (long long)(2 * tr.y[b] - 2 * tr.y[a]) * (2 * px + 1 - 2 * tr.x[a]);
-                        if (ev == 0) fail("fetch_blend_order: triangle edge hits a pixel centre (test bug)");
-                        if ((ev > 0) != (area > 0)) { inside = false; break; }
-                    }
-                    if (!inside) continue;
-                    int *p = &img[((size_t)py * S + px) * 4];
-                    const RGBA &k = cols[(size_t)t];
-                    p[0] = blendHalf(p[0], k.r); p[1] = blendHalf(p[1], k.g);
-                    p[2] = blendHalf(p[2], k.b); p[3] = blendHalf(p[3], k.a);
-                    ++count[(size_t)py * S + px];
-                }
-        }
+        for (int t = 0; t < TRIS; ++t)
+            eachPixel(t, [&](size_t at) {
+                int *p = &img[at * 4];
+                const RGBA &k = cols[(size_t)t];
+                p[0] = blendHalf(p[0], k.r); p[1] = blendHalf(p[1], k.g);
+                p[2] = blendHalf(p[2], k.b); p[3] = blendHalf(p[3], k.a);
+                ++count[at];
+            });
         covered = 0;
         maxOverlap = 0;
         for (int n : count) { if (n) ++covered; maxOverlap = std::max(maxOverlap, n); }
@@ -1317,6 +1330,91 @@ struct FetchBlendOrder : Scenario {
             .set("max_abs_err", JV::integer(maxErr)).set("tolerance", JV::integer(2));
         r.verdict = "wrong " + fmtCount(worst, (long long)S * S) + " px (worst of " + std::to_string(REPS) +
                     " reps), max_err " + std::to_string(maxErr) + ", max overlap " + std::to_string(maxOverlap);
+    }
+};
+
+// ----------------------------------------------------------------------------
+// G. fetch_order_mixed
+// ----------------------------------------------------------------------------
+
+// Draws that read the framebuffer and a shape that does not, in turns in one pass. A driver may stop ordering overlapping triangles for the
+// shape; then the draws before it must be done, and the next reading draw must see all of it. The reading draws between are small, because
+// each layer halves what a mistake before it leaves behind.
+struct FetchOrderMixed : FetchBlendOrder {
+    static constexpr int W = 1080, H = 2392, X = 200, Y = 900, SHAPE = 100, FEW = 4, TURNS = 3;  // as large as a screen, drawn in S x S of it
+    id<MTLBuffer> ones, linBuf;
+    id<MTLTexture> targets[2];
+
+    const char *name() const override { return "fetch_order_mixed"; }
+    const char *desc() const override {
+        return "1080x2392 BGRA8, private and linear; one pass: 256 triangles with out = fb*0.5 + c*0.5, then 3 times a shape of 100 overlapping "
+               "triangles that add 1/255 by fixed-function blending and 4 more reading triangles; must equal submission order";
+    }
+    void setup(Ctx &c) override {
+        FetchBlendOrder::setup(c);
+        ones = makeBuffer(c, sizeof(RGBA) * TRIS);
+        for (int t = 0; t < TRIS; ++t) ((RGBA *)ones.contents)[t] = RGBA{1 / 255.f, 1 / 255.f, 1 / 255.f, 1 / 255.f};
+        const size_t align = linearAlignment(c), bpr = ((size_t)W * 4 + align - 1) / align * align;
+        linBuf = makeBuffer(c, bpr * H);
+        targets[0] = makeTexture(c, MTLPixelFormatBGRA8Unorm, W, H, MTLTextureUsageRenderTarget);
+        targets[1] = makeLinearTexture(linBuf, W, H, 0, bpr);
+    }
+    void run(Ctx &c, const Config &, Result &r) override {
+        long long covered = 0;
+        int maxOverlap = 0;
+        std::vector<int> ref = reference(covered, maxOverlap);
+        for (int turn = 0; turn < TURNS; ++turn) {
+            for (int t = 0; t < SHAPE; ++t) eachPixel(t, [&](size_t at) { for (int i = 0; i < 4; ++i) ref[at * 4 + i] = std::min(ref[at * 4 + i] + 1, 255); });
+            for (int t = turn * FEW; t < (turn + 1) * FEW; ++t)
+                eachPixel(t, [&](size_t at) {
+                    int *p = &ref[at * 4];
+                    const RGBA &k = cols[(size_t)t];
+                    p[0] = blendHalf(p[0], k.r); p[1] = blendHalf(p[1], k.g); p[2] = blendHalf(p[2], k.b); p[3] = blendHalf(p[3], k.a);
+                });
+        }
+        const float invHalf[2] = {2.f / S, 2.f / S};
+        r.pass = true;
+        for (int side = 0; side < 2; ++side) {
+            JV perRep = JV::array(), gpuMs = JV::array();
+            long long worst = 0;
+            int maxErr = 0;
+            double least = 1e9;
+            for (int rep = 0; rep < REPS; ++rep) {
+                id<MTLCommandBuffer> cb = [c.q commandBuffer];
+                id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:colorPass(targets[side], MTLLoadActionClear, MTLStoreActionStore, clear)];
+                [e setViewport:MTLViewport{(double)X, (double)Y, (double)S, (double)S, 0, 1}];
+                [e setVertexBuffer:posBuf offset:0 atIndex:0];
+                [e setVertexBytes:invHalf length:sizeof invHalf atIndex:2];
+                auto draw = [&](bool reads, int from, int n) {
+                    [e setRenderPipelineState:reads ? c.pOrder : c.pOrderAdd];
+                    [e setVertexBuffer:reads ? colBuf : ones offset:0 atIndex:1];
+                    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:(NSUInteger)from * 3 vertexCount:(NSUInteger)n * 3];
+                };
+                draw(true, 0, TRIS);
+                for (int turn = 0; turn < TURNS; ++turn) { draw(false, 0, SHAPE); draw(true, turn * FEW, FEW); }
+                [e endEncoding];
+                id<MTLCommandBuffer> copy = [c.q commandBuffer];  // apart, so that the time is the pass alone
+                blitTextureToBuffer(copy, targets[side], MTLOriginMake(X, Y, 0), MTLSizeMake(S, S, 1), readback, 0, S * 4);
+                [cb commit];
+                submitWait(copy, "fetch_order_mixed");
+                checkCompleted(cb, "fetch_order_mixed");
+                const double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000;
+                gpuMs.push(JV::num(ms));
+                least = std::min(least, ms);
+                Cmp cmp;
+                const uint8_t *px = (const uint8_t *)readback.contents;
+                for (int i = 0; i < S * S; ++i) { int got[4]; loadBGRA(px + i * 4, got); cmp.add(got, &ref[(size_t)i * 4], 2); }
+                perRep.push(JV::integer(cmp.wrong));
+                worst = std::max(worst, cmp.wrong);
+                maxErr = std::max(maxErr, cmp.maxErr);
+            }
+            r.pass = r.pass && worst == 0;
+            r.correctness.set(side ? "linear" : "private", JV::object().set("wrong_pixels", JV::integer(worst)).set("wrong_pixels_per_rep", perRep)
+                                                               .set("max_abs_err", JV::integer(maxErr)).set("gpu_ms", gpuMs));
+            r.verdict += std::string(side ? "; linear: " : "private: ") + "wrong " + fmtCount(worst, (long long)S * S) + " px, max_err " +
+                         std::to_string(maxErr) + ", " + std::to_string(least) + " ms at best";
+        }
+        r.correctness.set("reps", JV::integer(REPS)).set("tolerance", JV::integer(2));
     }
 };
 
@@ -1789,7 +1887,7 @@ void usage(FILE *f) {
             "  --only LIST  comma-separated scenario names\n"
             "  --json PATH  write the JSON document to PATH instead of stdout\n"
             "scenarios: pass_fusion_plain_1k fetch_blend_heavy blur_chain_offscreen pass_fusion_matrix\n"
-            "           optc_boundary_sentinel optc_rt_sentinel fetch_blend_order\n"
+            "           optc_boundary_sentinel optc_rt_sentinel fetch_blend_order fetch_order_mixed\n"
             "           compositor_linear compositor_ubwc compositor_ubwc_copy compositor_copy_full compositor_copy_part\n"
             "           shared_surface_rules\n"
             "Human summary goes to stderr. Exit status: 0 all pass, 1 a check failed/errored, 2 usage, 3 no device.\n");
@@ -1839,6 +1937,7 @@ int main(int argc, char **argv) {
         all.emplace_back(new OptcSentinel(false));
         all.emplace_back(new OptcSentinel(true));
         all.emplace_back(new FetchBlendOrder);
+        all.emplace_back(new FetchOrderMixed);
         for (auto m : {Compositor::Linear, Compositor::Compressed, Compositor::CompressedCopy, Compositor::CopyFull,
                        Compositor::CopyPart})
             all.emplace_back(new Compositor(m));
