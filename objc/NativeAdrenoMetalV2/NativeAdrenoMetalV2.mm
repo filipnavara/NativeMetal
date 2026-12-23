@@ -1707,6 +1707,8 @@ static void nm_v2_tell_build(void) {
 
 static uint32_t nm_v2_drop_exact(void);
 static void nm_v2_set_loose_shapes(bool compositor);
+static void nm_v2_base0_start(void);
+static int32_t nm_v2_base0_commit(const void *batch, int32_t (^commit)(void));
 @implementation NMV2BackendBox
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
     self = [super init];
@@ -1756,6 +1758,7 @@ static void nm_v2_set_loose_shapes(bool compositor);
     (void)nm_v2_device_set_priority(_dev, isCompositor ? 0u : 1u, isCompositor ? 0u : 2u);
     if (nm_v2_drop_exact()) nm_v2_device_watch_writes(_dev);
     nm_v2_set_loose_shapes(isCompositor);
+    nm_v2_base0_start();
     return self;
 }
 - (void)_deferIoSurfaceReleaseUntilDeviceClose:(IOSurfaceRef)surf {
@@ -4210,6 +4213,86 @@ static void nm_v2_set_loose_shapes(bool compositor) {
     dispatch_source_set_timer(sTimer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 20, NSEC_PER_SEC / 100);
     dispatch_resume(sTimer);
 }
+// NATIVE_METAL_BASE0=1, in any process: names what a render pass writes to or reads from without a target behind it, so from address 0
+// (nm_pm4_a740_set_base0_handler). Weather and Maps do that. Each case once, at most 64 in a process, in the unified log:
+//   base0 WeatherApp output 1 (second source) pass "Glow" 390x844 colors 0x2 of "..." pipeline "...": <vertex> / <fragment>
+// and once at the start "base0 <process> on", to see that the variable has arrived. The commands to the GPU do not change.
+struct NMV2Base0Pass { std::string label, buffer; uint32_t w, h; };
+static std::mutex gNMV2Base0Lock;
+static std::unordered_map<const void *, std::vector<NMV2Base0Pass>> gNMV2Base0Passes;  // of the batches that are not committed yet
+static std::unordered_map<uint64_t, std::string> gNMV2Base0Pipes;                      // by fragment shader
+static thread_local const void *tNMV2Base0Batch;
+static bool nm_v2_base0_on(void) {
+    static const bool sOn = []() { const char *e = getenv("NATIVE_METAL_BASE0"); return e && e[0] == '1' && !e[1]; }();
+    return sOn;
+}
+static std::string nm_v2_base0_text(NSString *s) {
+    const char *u = s.UTF8String;
+    return std::string(u ?: "").substr(0, 80);
+}
+#if NM_V2_HOST_TEST
+static std::vector<std::string> gNMV2Base0Told;
+#endif
+static void nm_v2_base0_found(const NmPm4Base0Case *c) {
+    static const char *const kWhat[NM_PM4_BASE0_KINDS] = {"output", "output", "fetch", "attachment", "resolve"};
+    if (c->kind >= NM_PM4_BASE0_KINDS) return;
+    std::lock_guard<std::mutex> hold(gNMV2Base0Lock);
+    NMV2Base0Pass pass{"?", "?", 0u, 0u};
+    const auto batch = gNMV2Base0Passes.find(tNMV2Base0Batch);
+    if (batch != gNMV2Base0Passes.end() && c->pass < batch->second.size()) pass = batch->second[c->pass];
+    const auto pipe = gNMV2Base0Pipes.find(c->fs_va);
+    char row[640];
+    snprintf(row, sizeof row, "base0 %s %s %u%s pass \"%s\" %ux%u colors 0x%x of \"%s\"%s%s", getprogname() ?: "?", kWhat[c->kind], c->index,
+             c->kind == NM_PM4_BASE0_DUAL ? " (second source)" : "", pass.label.c_str(), pass.w, pass.h, c->color_mask, pass.buffer.c_str(),
+             c->fs_va ? " pipeline " : "", !c->fs_va ? "" : pipe != gNMV2Base0Pipes.end() ? pipe->second.c_str() : "?");
+    static std::unordered_set<std::string> sTold;
+    if (sTold.size() >= 64u || !sTold.insert(row).second) return;
+#if NM_V2_HOST_TEST
+    gNMV2Base0Told.push_back(row);
+#endif
+    os_log(nm_v2_os_log(), "nmv2 %{public}s", row);
+}
+#if NM_V2_HOST_TEST
+extern "C" size_t nm_v2_test_last_batch(uint8_t *to, size_t room, uint64_t about[2]);
+static void nm_v2_host_test_emit_last(void) {
+    uint64_t about[2];
+    std::vector<uint8_t> batch(nm_v2_test_last_batch(nullptr, 0, about));
+    nm_v2_test_last_batch(batch.data(), batch.size(), about);
+    NmPm4EmitConfig config = {};
+    config.max_dwords_per_ib = 1000000; config.max_bo_refs_per_ib = 65536; config.max_relocs_per_ib = 1048576; config.max_segments = 128;
+    config.chip_id = (uint32_t)about[1];
+    NmPm4SegmentedResult pm4 = {};
+    (void)nm_pm4_a740_emit_batch_inprocess(batch.data(), batch.size(), about[0], &config, &pm4);
+    nm_pm4_a740_result_free(&pm4);
+}
+#endif
+static void nm_v2_base0_start(void) {
+    static std::atomic<bool> sDone;
+    if (!nm_v2_base0_on() || sDone.exchange(true)) return;
+    nm_pm4_a740_set_base0_handler(nm_v2_base0_found);
+    os_log(nm_v2_os_log(), "nmv2 base0 %{public}s on", getprogname() ?: "?");
+}
+static int32_t nm_v2_base0_commit(const void *batch, int32_t (^commit)(void)) {
+    if (!nm_v2_base0_on()) return commit();
+    tNMV2Base0Batch = batch;
+    const int32_t rc = commit();
+#if NM_V2_HOST_TEST
+    if (rc == NM_V2_OK) nm_v2_host_test_emit_last();  // the host build's commit does not emit
+#endif
+    tNMV2Base0Batch = nullptr;
+    std::lock_guard<std::mutex> hold(gNMV2Base0Lock);
+    gNMV2Base0Passes.erase(batch);
+    return rc;
+}
+#if NM_V2_HOST_TEST
+extern "C" NSArray<NSString *> *nm_v2_host_test_base0_told(void) {
+    std::lock_guard<std::mutex> hold(gNMV2Base0Lock);
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (const std::string &t : gNMV2Base0Told) [out addObject:@(t.c_str())];
+    gNMV2Base0Told.clear();
+    return out;
+}
+#endif
 static os_unfair_lock gNMV2DropLock = OS_UNFAIR_LOCK_INIT;
 static uint64_t gNMV2Drop[kNMV2DropCounts + 1u];  // the last: command buffers
 static void nm_v2_drop_note(const uint64_t *add) {
@@ -9664,7 +9747,7 @@ nmv2_ios_root_unlocked:
         }
     };
     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
-        const int32_t crc = nm_v2_batch_commit(_dev, batch, outFence);
+        const int32_t crc = nm_v2_base0_commit(batch, ^{ return nm_v2_batch_commit(self->_dev, batch, outFence); });
         if (crc == NM_V2_OK) {
             logPassEmitPeriodic();
             const uint64_t nowNs = nm_v2_uptime_ns();
@@ -9742,7 +9825,7 @@ nmv2_ios_root_unlocked:
         gNmCpuProf.commitSeedsNs.fetch_add(tFfi0 - tSeeds0, std::memory_order_relaxed);
         gNmCpuProf.commitSeedsTotal.fetch_add(count, std::memory_order_relaxed);
     }
-    const int32_t crc = nm_v2_batch_commit_with_seeds(_dev, batch, ptr, count, outFence);
+    const int32_t crc = nm_v2_base0_commit(batch, ^{ return nm_v2_batch_commit_with_seeds(self->_dev, batch, ptr, count, outFence); });
     if (profCommitSub) {
         gNmCpuProf.commitFfiNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tFfi0, std::memory_order_relaxed);
     }
@@ -13507,6 +13590,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint32_t _drawsAtCommit;
     uint32_t _dispatchesAtCommit;
     std::vector<NMV2DropDraw> _dropDraws;
+    const void *_base0Batch;  // the batch of the last pass, nm_v2_base0_on only
     BOOL _inRenderPass; // #510: YES while inside an active NMV2RenderCommandEncoder
     std::atomic<uint32_t> _activeEncoderTotalAtomic;
     uint32_t _activeRenderEncCount;
@@ -13843,6 +13927,7 @@ struct NMV2SingleSampleResolveCopy {
     NSUInteger _visibilityOffset;
     BOOL _drop;             // NATIVE_METAL_DROP_HIDDEN and a pass it can follow
     uint32_t _dropPending;  // draws noted since the last draw that keeps them and that may be taken out
+    uint32_t _base0Pass;    // its place in the batch, nm_v2_base0_on only
 }
 @property(copy, nullable) NSString *label;
 - (BOOL)_flushPendingIndexedDraws;
@@ -31885,6 +31970,14 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
 
     NMV2RenderCommandEncoder *enc = [[NMV2RenderCommandEncoder alloc] init];
     enc->_cmdBuf = self;
+    if (nm_v2_base0_on()) {
+        std::lock_guard<std::mutex> hold(gNMV2Base0Lock);
+        auto &passes = gNMV2Base0Passes[_batch];
+        if (_base0Batch != _batch) passes.clear();  // a new batch at the address of one that was never committed
+        _base0Batch = _batch;
+        enc->_base0Pass = (uint32_t)passes.size();
+        passes.push_back({"", nm_v2_base0_text(self.label), rp.render_width, rp.render_height});
+    }
     enc->_visibilityResultBuffer = visBuf;
     enc->_visibilityMode = MTLVisibilityResultModeDisabled;
     enc->_visibilityOffset = 0u;
@@ -37522,6 +37615,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     const BOOL prevEffGl = (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled));
     const BOOL newEffGl = (_passOpenGLModeEnabled || pso->_openGLModeEnabled);
+    if (nm_v2_base0_on()) {
+        const std::string name = "\"" + nm_v2_base0_text(pso.label) + "\": " + nm_v2_base0_text(pso->_vertexFunction ? pso->_vertexFunction->_name : nil) + " / " +
+                                 nm_v2_base0_text(pso->_fragmentFunction ? pso->_fragmentFunction->_name : nil);
+        std::lock_guard<std::mutex> hold(gNMV2Base0Lock);
+        gNMV2Base0Pipes[pso->_fsRes.gpu_va] = name;
+    }
     _pipeline = pso;
     nm_v2_cb_retain_fast(_cmdBuf, pso);
     _pipelineStateDirty = YES;
@@ -40249,6 +40348,11 @@ regularIndexed:
     if (_ended) return;
     NM_CPUPROF_SCOPE(kNmProfEndEnc);
     _ended = YES;
+    if (nm_v2_base0_on() && _cmdBuf) {
+        std::lock_guard<std::mutex> hold(gNMV2Base0Lock);
+        auto &passes = gNMV2Base0Passes[_cmdBuf->_base0Batch];
+        if (_base0Pass < passes.size()) passes[_base0Pass].label = nm_v2_base0_text(self.label);
+    }
     if (_pendingIndexedDrawCount > 0u) {
         (void)[self _flushPendingIndexedDraws];
     }

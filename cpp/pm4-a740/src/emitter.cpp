@@ -293,6 +293,27 @@ static uint8_t pass_color_mask(const RenderPass &rp) {
     return mask;
 }
 
+// nm_pm4_a740_set_base0_handler.
+std::atomic<NmPm4Base0Handler> g_base0{nullptr};
+
+// The color outputs a bound pipeline turns on, as emit_render_pipeline_state decides it (SP_PS_OUTPUT_MASK). *dual: output 1 is on as the
+// second source of color 0's blending.
+static uint8_t pipeline_outputs(const NmRenderPipelinePayload &pl, const NmRenderPipelineMrtExtPayload *mrt,
+                                const NmRenderPipelineLinkageExtPayload *link, const NmRenderPipelineExt2Payload *ext2, bool *dual) {
+    const uint32_t constant = ext2 ? ext2->reserved0 : 0u;
+    uint8_t on = 0u;
+    *dual = false;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const bool written = (mrt ? mrt->mrts[i].ps_output_regid : i ? 0xFCu : pl.ps_output_regid & 0xFFu) != 0xFCu || ((constant >> (i * 4u)) & 0xFu) != 0u;
+        const bool active = mrt ? i < mrt->mrt_count && mrt->mrts[i].pixel_format != NM_FMT_NONE : i == 0u && pl.mrt0_format != NM_FMT_NONE;
+        const bool second = i == 1u && !active && link && (link->flags & NM_LINK_FLAG_DUAL_SRC_BLEND) != 0u;
+        if (!written || (!active && !second)) continue;
+        on |= static_cast<uint8_t>(1u << i);
+        if (second) *dual = true;
+    }
+    return on;
+}
+
 NmEmitStatus emit_fb_probe_ts(IbWriter &writer, uint32_t &slot_out) {
     slot_out = UINT32_MAX;
     if (prof_is_armed() ||
@@ -2459,6 +2480,37 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     }
                     if (mask_unbound && prof_is_armed()) pstate.dstat.unbound_mrt_binds++;
                 }
+                if (const auto told = g_base0.load(std::memory_order_acquire); __builtin_expect(told != nullptr, 0) && !pstate.binning_only) {
+                    uint32_t begin = idx, pass = 0u;
+                    while (begin > 0u && commands[begin].opcode != NM_CMD_BEGIN_PASS) --begin;
+                    for (uint32_t j = 0u; j < begin; ++j) pass += commands[j].opcode == NM_CMD_BEGIN_PASS;
+                    const auto tell = [&](uint32_t kind, uint32_t index) {
+                        const NmPm4Base0Case found{kind, index, pass, pstate.color_mask, rp_pl.fs_va};
+                        told(&found);
+                    };
+                    bool dual = false;
+                    const uint8_t on = pipeline_outputs(rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr, &dual);
+                    for (uint32_t i = 0u; i < 8u; ++i) {
+                        if ((on & (1u << i)) == 0u) continue;
+                        if (dual && i == 1u) {
+                            if ((pstate.color_mask & 1u) == 0u) tell(NM_PM4_BASE0_DUAL, i);
+                        } else if ((pstate.color_mask & (1u << i)) == 0u) tell(NM_PM4_BASE0_OUTPUT, i);
+                    }
+                    // The pipeline announces descriptors up to its highest color; the pass loads them up to the highest one that a pipeline of
+                    // it reads and that it has (pack_fb_fetch_descriptors).
+                    uint32_t reads = (rp_pl.fs_flags >> 8u) & 0xFFu, all = 0u;
+                    if (reads != 0u) {
+                        for (uint32_t j = begin + 1u; j < hdr.command_count && commands[j].opcode != NM_CMD_END_PASS; ++j) {
+                            if (commands[j].opcode != NM_CMD_BIND_RENDER_PIPELINE || commands[j].payload_bytes < sizeof(NmRenderPipelinePayload)) continue;
+                            uint32_t flags = 0u;
+                            std::memcpy(&flags, batch_bytes + hdr.payload_offset + commands[j].payload_offset + offsetof(NmRenderPipelinePayload, fs_flags), sizeof(flags));
+                            all |= (flags >> 8u) & 0xFFu;
+                        }
+                        const uint32_t loaded = 32u - static_cast<uint32_t>(std::countl_zero(all & pstate.color_mask));
+                        for (reads = loaded < 8u ? reads >> loaded << loaded : 0u; reads != 0u; reads &= reads - 1u)
+                            tell(NM_PM4_BASE0_FETCH, static_cast<uint32_t>(std::countr_zero(reads)));
+                    }
+                }
                 const bool reads_fb = ((rp_pl.fs_flags >> 8u) & 0xFFu) != 0u;
                 if (!record_only) {
                     const uint32_t fb_load_budget = (reads_fb && pstate.fb_tex_count > 0u) ? 12u : 0u;
@@ -3979,6 +4031,28 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     }
                     const NmRenderPassAttachmentDesc *sep_stencil_ptr =
                         has_sep_stencil ? &sep_stencil : nullptr;
+                    if (const auto told = g_base0.load(std::memory_order_acquire); __builtin_expect(told != nullptr, 0)) {
+                        uint32_t pass = 0u;
+                        for (uint32_t j = 0u; j < ci; ++j) pass += commands[j].opcode == NM_CMD_BEGIN_PASS;
+                        const auto tell = [&](uint32_t kind, uint32_t index) {
+                            const NmPm4Base0Case found{kind, index, pass, pass_color_mask(rp), 0ULL};
+                            told(&found);
+                        };
+                        // In tiles a memoryless attachment has no address and needs none; drawn directly even that one is written.
+                        const auto used = [&](const NmRenderPassAttachmentDesc &a) {
+                            return a.pixel_format != NM_FMT_NONE && a.va == 0ULL &&
+                                   (rp.render_mode == NM_RENDER_MODE_SYSMEM || a.load_action == NM_LOAD_ACTION_LOAD || a.store_action == NM_STORE_ACTION_STORE ||
+                                    a.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+                        };
+                        for (uint32_t i = 0u; i < rp.color_count; ++i) {
+                            if (used(rp.colors[i])) tell(NM_PM4_BASE0_ATTACHMENT, i);
+                            if ((resolve_mask & (1u << i)) != 0u && resolve_colors[i].va == 0ULL &&
+                                (rp.colors[i].store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+                                 rp.colors[i].store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE)) tell(NM_PM4_BASE0_RESOLVE, i);
+                        }
+                        if (rp.has_depth_stencil && used(rp.depth_stencil)) tell(NM_PM4_BASE0_ATTACHMENT, 8u);
+                        if (sep_stencil_ptr && used(sep_stencil)) tell(NM_PM4_BASE0_ATTACHMENT, 9u);
+                    }
 
                     // Pre-scan active occlusion query offsets ONLY when visibilityResultBuffer is bound
                     // (`oq_vis_va != 0`); passes without OQ skip this loop completely (zero overhead).
@@ -11646,6 +11720,8 @@ void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats) {
     out_stats->sysmem_emitted = nm::pm4::g_pm4_sysmem_emitted.load(std::memory_order_relaxed);
     out_stats->a740_high_tile_demoted = nm::pm4::g_pm4_a740_high_tile_demoted.load(std::memory_order_relaxed);
 }
+
+void nm_pm4_a740_set_base0_handler(NmPm4Base0Handler handler) { nm::pm4::g_base0.store(handler, std::memory_order_release); }
 
 void nm_pm4_a740_set_loose_shapes(uint32_t vertices) { nm::pm4::g_loose_shapes.store(vertices, std::memory_order_relaxed); }
 uint64_t nm_pm4_a740_get_loosened_shapes(void) { return nm::pm4::g_loosened_shapes.load(std::memory_order_relaxed); }
