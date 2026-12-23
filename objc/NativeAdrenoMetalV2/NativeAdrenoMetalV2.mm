@@ -3010,6 +3010,13 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
 static void nm_v2_ws_register_queue(id queue);
 static void nm_v2_ws_drain_pending_submits(void);
 
+// On an Apple GPU VectorKit (Maps) blends in its shaders, by reading the framebuffer. On the A810 such a pass goes directly to memory, and from
+// its first reading draw on the GPU orders all overlapping triangles until the pass ends. GGL_DISABLE_FBF is VectorKit's own switch to fixed
+// blending, read once when it opens the device. GGL_DISABLE_FBF=0 in the environment keeps the reading shaders.
+__attribute__((constructor)) static void nm_v2_vectorkit_fixed_blending(void) {
+    setenv("GGL_DISABLE_FBF", "1", 0);
+}
+
 __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
     if (!nm_v2_is_compositor_name(getprogname())) return;
 
