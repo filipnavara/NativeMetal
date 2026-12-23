@@ -1706,6 +1706,7 @@ static void nm_v2_tell_build(void) {
 @end
 
 static uint32_t nm_v2_drop_exact(void);
+static void nm_v2_set_loose_shapes(bool compositor);
 @implementation NMV2BackendBox
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
     self = [super init];
@@ -1754,6 +1755,7 @@ static uint32_t nm_v2_drop_exact(void);
         (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0));
     (void)nm_v2_device_set_priority(_dev, isCompositor ? 0u : 1u, isCompositor ? 0u : 2u);
     if (nm_v2_drop_exact()) nm_v2_device_watch_writes(_dev);
+    nm_v2_set_loose_shapes(isCompositor);
     return self;
 }
 - (void)_deferIoSurfaceReleaseUntilDeviceClose:(IOSurfaceRef)surf {
@@ -4145,6 +4147,7 @@ enum NMV2DropCount : uint32_t {
     kNMV2DropAged,     // buffers that only the filters take for written
     kNMV2DropStops,    // draws that keep all fills before them
     kNMV2DropFlips,    // passes that would be drawn differently, or joined, if the draws taken out did not count any more; one command buffer late
+    kNMV2DropLoose,    // not about hidden draws: those that left the GPU's ordering, nm_v2_set_loose_shapes
     kNMV2DropNs,       // the CPU time at the commits
     kNMV2DropFinished, // buffers whose writes are all done: read, or with EXACT=1 one of the "written"
     kNMV2DropOpen,     // why "written", not with EXACT=0: by a command buffer that is not done
@@ -4154,7 +4157,7 @@ enum NMV2DropCount : uint32_t {
     kNMV2DropEarly,    // command buffers in which nothing is looked up: others may still write before them
     kNMV2DropCounts
 };
-static const char *const kNMV2DropNames[kNMV2DropCounts] = {"fills", "removed", "kpx", "pictures", "picturekpx", "unread", "written", "asked", "aged", "stops", "flips", "ns",
+static const char *const kNMV2DropNames[kNMV2DropCounts] = {"fills", "removed", "kpx", "pictures", "picturekpx", "unread", "written", "asked", "aged", "stops", "flips", "loose", "ns",
                                                              "finished", "open", "shared", "foreign", "copies", "early"};
 static uint32_t nm_v2_drop_mode(void) {
     static const uint32_t sMode = []() -> uint32_t {
@@ -4175,6 +4178,37 @@ static uint32_t nm_v2_drop_exact(void) {
         return !nm_v2_drop_mode() ? 0u : e && (e[0] == '0' || e[0] == '1') && !e[1] ? (uint32_t)(e[0] - '0') : 2u;
     }();
     return sExact;
+}
+// NATIVE_METAL_LOOSE_SHAPES: from how many vertices on a draw that does not read the framebuffer leaves the GPU's ordering of overlapping
+// triangles (nm_pm4_a740_set_loose_shapes). 0: never. Without it 64 in the render server and 0 elsewhere: Control Center's round shapes have
+// hundreds and spend 0.2 ms waiting for themselves, the many rounded rectangles have up to 54 and do not overlap themselves.
+// 64/3, for a comparison of pictures in one running UI: 64 and 0 in turns of 3 seconds, 64 while the uptime divided by 3 is even. After each
+// turn a line in the unified log: "loose <uptime ms> limit <that of the turn> draws <that left the ordering in it>".
+static void nm_v2_set_loose_shapes(bool compositor) {
+    static std::atomic<bool> sDone;
+    if (sDone.exchange(true)) return;
+    const char *e = getenv("NATIVE_METAL_LOOSE_SHAPES");
+    char *rest = nullptr;
+    const bool given = e && e[0] >= '0' && e[0] <= '9';
+    const uint32_t limit = given ? (uint32_t)MIN(strtoul(e, &rest, 10), 0xFFFFFFFFul) : compositor ? 64u : 0u;
+    nm_pm4_a740_set_loose_shapes(limit);
+    const uint64_t turn = given && *rest == '/' ? strtoul(rest + 1, nullptr, 10) * NSEC_PER_SEC : 0ULL;
+    if (!turn || turn > 3600ULL * NSEC_PER_SEC) return;
+    static dispatch_source_t sTimer;
+    sTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
+    __block uint32_t was = limit;
+    __block uint64_t told = 0ULL;
+    dispatch_source_set_event_handler(sTimer, ^{
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        const uint32_t is = now / turn & 1u ? 0u : limit;
+        if (is == was) return;
+        nm_pm4_a740_set_loose_shapes(is);
+        const uint64_t all = nm_pm4_a740_get_loosened_shapes();
+        os_log(OS_LOG_DEFAULT, "nmv2 loose %llu limit %u draws %llu", (unsigned long long)(now / 1000000ULL), was, (unsigned long long)(all - told));
+        was = is; told = all;
+    });
+    dispatch_source_set_timer(sTimer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 20, NSEC_PER_SEC / 100);
+    dispatch_resume(sTimer);
 }
 static os_unfair_lock gNMV2DropLock = OS_UNFAIR_LOCK_INIT;
 static uint64_t gNMV2Drop[kNMV2DropCounts + 1u];  // the last: command buffers
@@ -29641,6 +29675,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     counts[kNMV2DropRemoved] = gone;
     if ((nm_v2_drop_mode() & 1u) && !nm_v2_drop_exact()) return;  // as before: silent
     counts[kNMV2DropFlips] = nm_v2_take_removed_draw_flips() + nm_pm4_a740_take_removed_draw_flips();
+    static std::atomic<uint64_t> sLoose;
+    const uint64_t loose = nm_pm4_a740_get_loosened_shapes();
+    counts[kNMV2DropLoose] = loose - sLoose.exchange(loose);  // those of this command buffer come with the next one
     counts[kNMV2DropNs] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began;
     nm_v2_drop_note(counts);
 }

@@ -346,6 +346,11 @@ bool gen8_fb_skip_barriers() {
     return !every && gen8_fb_order();
 }
 
+// gen8: draws of this many vertices and more that do not read the framebuffer run without that ordering, 0: none. Set by
+// nm_pm4_a740_set_loose_shapes. A shape of many triangles that overlap each other waits for each of them otherwise.
+std::atomic<uint32_t> g_loose_shapes{0u};
+std::atomic<uint64_t> g_loosened_shapes{0u};
+
 // NATIVE_METAL_PROFILE_CTRS=1: snapshot A7xx SP/TP/UCHE perf counters next to every pass
 // profiling timestamp (same raw countables as Qualcomm's AGI/gpudataproducer derived metrics,
 // see Mesa fd7_perfcntr.c), so per-pass instruction/texture/memory work can be compared with the
@@ -1534,6 +1539,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         bool fb_draws_ordered = true;
         bool gmem_fb_barrier_done = false;
         bool cur_pipe_reads_fb = false;
+        // gen8, direct passes that do not sample their own target: the vertex limit of g_loose_shapes, else 0.
+        uint32_t loose_shapes = 0u;
         struct ProfDrawStat {
             uint32_t draws = 0u;
             uint32_t pipe_emitted = 0u;
@@ -2042,8 +2049,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             case NM_CMD_SET_GRAPHICS_BINDLESS: return 8u;
             case NM_CMD_SET_SHADER_UBO: return 8u;
             case NM_CMD_SET_FS_PREFETCH: return 16u;
-            case NM_CMD_DRAW_PRIMITIVES: return 38u;
-            case NM_CMD_DRAW_INDEXED_PRIMITIVES: return 46u;
+            case NM_CMD_DRAW_PRIMITIVES: return 41u;
+            case NM_CMD_DRAW_INDEXED_PRIMITIVES: return 49u;
             case NM_CMD_DRAW_PRIMITIVES_INDIRECT: return 32u;
             case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: return 38u;
             case NM_CMD_WAIT_FENCE:
@@ -2183,6 +2190,41 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     // and single-pass GMEM draw-body recording (replayed across tiles without duplication).
     auto emit_render_pass_inner_cmd = [&](IbWriter &dst_writer, uint32_t idx, bool record_only,
                                           PassInnerState &pstate) -> NmEmitStatus {
+        // GRAS_SC_CNTL: whether overlapping primitives wait for each other from here on.
+        auto set_prim_order = [&](bool on) -> NmEmitStatus {
+            const auto fb_prim_mode = (dst_writer.is_a750() || gen8_fb_order())
+                                          ? FLUSH_PER_OVERLAP_AND_OVERWRITE
+                                          : FLUSH_PER_OVERLAP;
+            const auto gras_sc = GRAS_SC_CNTL(
+                NM_PM4_CHIP,
+                .single_prim_mode = on ? fb_prim_mode : NO_FLUSH,
+                .raster_mode = TYPE_TILED,
+                .raster_direction = LR_TB,
+                .sequenced_thread_distribution = DIST_SCREEN_COORD,
+                .ccusinglecachelinesize = 2,
+            );
+            const NmEmitStatus es = dst_writer.emit_reg32(gras_sc);
+            if (es != NM_EMIT_OK) return es;
+            dst_writer.set_sysmem_fast_gras_sc(static_cast<uint32_t>(gras_sc.value));
+            pstate.single_prim_flush_active = on;
+            return NM_EMIT_OK;
+        };
+        // Before a direct draw, 3 dwords: turns the ordering off for a large shape that does not read the framebuffer. The reading draws before
+        // it must be done first: they may still read pixels of a compressed block that it changes. The next reading pipeline turns the
+        // ordering on again, and its barrier is emitted because fb_draws_ordered is false.
+        auto loosen_shape = [&](uint64_t vertices) -> NmEmitStatus {
+            if (pstate.loose_shapes == 0u || pstate.cur_pipe_reads_fb) return NM_EMIT_OK;
+            if (pstate.single_prim_flush_active) {
+                if (vertices < pstate.loose_shapes) return NM_EMIT_OK;
+                const NmEmitStatus es = dst_writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+                if (es != NM_EMIT_OK) return es;
+                const NmEmitStatus os = set_prim_order(false);
+                if (os != NM_EMIT_OK) return os;
+                g_loosened_shapes.fetch_add(1u, std::memory_order_relaxed);
+            }
+            pstate.fb_draws_ordered = false;
+            return NM_EMIT_OK;
+        };
         const auto &c = commands[idx];
         const auto &c_relocs = relocs_by_cmd[idx];
         const uint32_t n_rel = static_cast<uint32_t>(c_relocs.size());
@@ -2608,21 +2650,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         (pstate.single_prim_flush_active && gen8_fb_skip_barriers());
                     if (!want_flush) pstate.fb_draws_ordered = false;
                     if (want_flush != pstate.single_prim_flush_active) {
-                        const auto fb_prim_mode = (dst_writer.is_a750() || gen8_fb_order())
-                                                      ? FLUSH_PER_OVERLAP_AND_OVERWRITE
-                                                      : FLUSH_PER_OVERLAP;
-                        const auto gras_sc = GRAS_SC_CNTL(
-                            NM_PM4_CHIP,
-                            .single_prim_mode = want_flush ? fb_prim_mode : NO_FLUSH,
-                            .raster_mode = TYPE_TILED,
-                            .raster_direction = LR_TB,
-                            .sequenced_thread_distribution = DIST_SCREEN_COORD,
-                            .ccusinglecachelinesize = 2,
-                        );
-                        rs = dst_writer.emit_reg32(gras_sc);
+                        rs = set_prim_order(want_flush);
                         if (rs != NM_EMIT_OK) return rs;
-                        dst_writer.set_sysmem_fast_gras_sc(static_cast<uint32_t>(gras_sc.value));
-                        pstate.single_prim_flush_active = want_flush;
                     }
                 }
                 pstate.pipe_bound = true;
@@ -3268,9 +3297,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const uint32_t binst = static_cast<uint32_t>(c.inline_args[2] >> 32);
                 if (!record_only) {
                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
-                    rs = dst_writer.ensure_budget(38u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(41u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
+                    if (rs != NM_EMIT_OK) return rs;
+                    rs = loosen_shape(static_cast<uint64_t>(vcount) * (icount ? icount : 1u));
                     if (rs != NM_EMIT_OK) return rs;
                 }
                 if (pstate.gfx_bindless_dirty_mask != 0u) {
@@ -3343,9 +3374,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
                 if (!record_only) {
                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
-                    rs = dst_writer.ensure_budget(46u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(49u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
+                    if (rs != NM_EMIT_OK) return rs;
+                    rs = loosen_shape(static_cast<uint64_t>(icount) * (inst_cnt ? inst_cnt : 1u));
                     if (rs != NM_EMIT_OK) return rs;
                 }
                 if (pstate.gfx_bindless_dirty_mask != 0u) {
@@ -7958,6 +7991,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     cur_pass_state.pass_has_ubwc_color = pass_has_ubwc_color;
                     cur_pass_state.pass_raster_order_feedback = raster_order_feedback;
                     cur_pass_state.single_prim_flush_active = raster_order_feedback;
+                    cur_pass_state.loose_shapes = gen8_fb_skip_barriers() && !raster_order_feedback
+                                                      ? g_loose_shapes.load(std::memory_order_relaxed) : 0u;
                     active_sysmem_samples = rp.sample_count ? rp.sample_count : 1u;
                     for (uint32_t i = 0; i < rp.color_count; ++i) {
                         if ((resolve_mask & (1u << i)) != 0u &&
@@ -11611,6 +11646,9 @@ void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats) {
     out_stats->sysmem_emitted = nm::pm4::g_pm4_sysmem_emitted.load(std::memory_order_relaxed);
     out_stats->a740_high_tile_demoted = nm::pm4::g_pm4_a740_high_tile_demoted.load(std::memory_order_relaxed);
 }
+
+void nm_pm4_a740_set_loose_shapes(uint32_t vertices) { nm::pm4::g_loose_shapes.store(vertices, std::memory_order_relaxed); }
+uint64_t nm_pm4_a740_get_loosened_shapes(void) { return nm::pm4::g_loosened_shapes.load(std::memory_order_relaxed); }
 
 uint64_t nm_pm4_a740_take_removed_draw_flips(void) {
     return nm::pm4::g_pm4_removed_draw_flips.exchange(0u, std::memory_order_relaxed);

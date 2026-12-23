@@ -909,13 +909,49 @@ static void switches(const char *self) {
         if (ran) [t waitUntilExit];
         check(c.what, ran && t.terminationReason == NSTaskTerminationReasonExit && t.terminationStatus == 10 + c.mode);
     }
+    // NATIVE_METAL_LOOSE_SHAPES, see looseShapes().
+    struct { const char *what; NSString *path, *own; int loose; } shapes[] = {
+        {"shapes of 72 indices leave the GPU's order in the render server", path, nil, 2}, {"0: none", path, @"0", 0}, {"60: those of 60 as well", path, @"60", 3},
+        {"73: none", path, @"73", 0}, {"in turns of a second", path, @"64/1", 1}, {"nonsense does not count", path, @"yes", 2}, {"not in another program", copy, nil, 0}, {"there only if asked for", copy, @"64", 2}};
+    for (auto &c : shapes) {
+        NSTask *t = [NSTask new];
+        t.executableURL = [NSURL fileURLWithPath:c.path];
+        t.arguments = @[@"loose"];
+        NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
+        env[@"NATIVE_METAL_LOOSE_SHAPES"] = c.own;
+        t.environment = env;
+        NSError *e = nil;
+        const bool ran = [t launchAndReturnError:&e];
+        if (ran) [t waitUntilExit];
+        const int got = ran && t.terminationReason == NSTaskTerminationReasonExit ? t.terminationStatus - 20 : -1;
+        if (got != c.loose) printf("  %d instead of %d\n", got, c.loose);
+        check(c.what, got == c.loose);
+    }
     [NSFileManager.defaultManager removeItemAtPath:copy error:nil];
+}
+// One direct pass as in Control Center: draws that read their pixel, and between them shapes that do not. Returns how many left the order.
+static int looseShapes(void) {
+    Pass p(large);
+    const Quad all = {0, 0, 1100, 1900};
+    auto shape = [&](Kind kind, int quads) { p.draw(kind, std::vector<Quad>((size_t)quads, all)); };
+    shape(kBlended, 12);                       // before the first that reads: there is no order yet
+    shape(kFetch, 1); shape(kBlended, 12);     // 72 indices
+    shape(kFetch, 12); shape(kBlended, 1);
+    shape(kBlended, 12); shape(kBlended, 12);  // the second is out of the order already
+    shape(kFetch, 1); shape(kBlended, 10);     // 60 indices
+    p.end();
+    NmPm4PassEmitStats was, is;
+    nm_pm4_a740_get_pass_emit_stats(&was);
+    const uint64_t before = nm_pm4_a740_get_loosened_shapes();
+    p.stream();
+    nm_pm4_a740_get_pass_emit_stats(&is);
+    return is.sysmem_emitted == was.sysmem_emitted + 1 ? (int)(nm_pm4_a740_get_loosened_shapes() - before) : -10;
 }
 
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     if (argc == 2 && !strcmp(argv[1], "mode")) return 10 + (int)nm_v2_host_test_drop_mode();
-    const bool measure = argc > 2 && !strcmp(argv[1], "bench"), tellWays = argc == 2 && !strcmp(argv[1], "ways");
+    const bool measure = argc > 2 && !strcmp(argv[1], "bench"), tellWays = argc == 2 && !strcmp(argv[1], "ways"), loose = argc == 2 && !strcmp(argv[1], "loose");
     const char *value = measure ? argv[2] : argc > 3 ? argv[3] : "4";  // history: 4
     if (!tellWays) setenv("NATIVE_METAL_DROP_HIDDEN", value, 1);
     sPictures = atoi(value) >= 3;
@@ -937,6 +973,17 @@ int main(int argc, char **argv) {
         stranger = pipeline(kFill, unknown, YES, "vs2");
         if (measure) { bench(argc > 3, argc > 3 && !strcmp(argv[3], "app")); return 0; }
         if (tellWays) { ways(); return 0; }
+        if (loose && strchr(getenv("NATIVE_METAL_LOOSE_SHAPES") ?: "", '/')) {  // in the middle of eight seconds: 1 if every even one has them and no odd one
+            int right = 0;
+            for (int i = 0; i < 8; ++i) @autoreleasepool {
+                const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                usleep((useconds_t)((NSEC_PER_SEC * 3 / 2 - now % NSEC_PER_SEC) / 1000));
+                const bool even = !(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / NSEC_PER_SEC & 1);
+                right += looseShapes() == (even ? 2 : 0);
+            }
+            return right == 8 ? 21 : 20;
+        }
+        if (loose) return 20 + looseShapes();
         const bool old = argc == 3 && !strcmp(argv[1], "history");
         if (argc == 3 && !strcmp(argv[1], "ring")) { ring(atoi(argv[2])); return sFailed != 0; }
         mac = MTLCreateSystemDefaultDevice();

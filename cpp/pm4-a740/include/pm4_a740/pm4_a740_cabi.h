@@ -202,6 +202,12 @@ void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
  * did not count any more. */
 uint64_t nm_pm4_a740_take_removed_draw_flips(void);
 
+/* gen8 (Adreno 810), for the whole process, 0 (off) at first: once a direct pass orders overlapping primitives for its draws that read the
+ * framebuffer, draws of this many vertices and more that do not read it run without that order, after a wait for the draws before them.
+ * And how many draws have done so. */
+void nm_pm4_a740_set_loose_shapes(uint32_t vertices);
+uint64_t nm_pm4_a740_get_loosened_shapes(void);
+
 /* What the emitter wrote since the process started, for the UniXNU boot log (NativeMetal sends deltas about once a second):
  * see NmPm4EmitCounter. */
 enum NmPm4EmitCounter {

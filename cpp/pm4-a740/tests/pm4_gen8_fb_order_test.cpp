@@ -4,7 +4,8 @@
 // target has UBWC or not. Once a pass runs that way it stays so, and only its first framebuffer-fetch barrier is emitted:
 // later ones would drain the GPU for overlaps GRAS already orders. Draws before the first such draw keep NO_FLUSH.
 // NATIVE_METAL_A810_FB_BARRIERS=1: every barrier again, and NO_FLUSH for the draws between. NATIVE_METAL_A810_FB_ORDER=0:
-// the A740 rule. The test expects what its environment asks for. It also checks that compute registers say THREAD128.
+// the A740 rule. nm_pm4_a740_set_loose_shapes: a plain draw with many vertices goes back to NO_FLUSH, after a wait; the next draw that
+// reads gets its order and its barrier again. The test expects what its environment asks for. It also checks that compute registers say THREAD128.
 
 #undef NDEBUG
 #include <cassert>
@@ -12,10 +13,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "native_metal/command_batch.h"
 #include "pm4_a740/ib_writer.hpp"
+#include "pm4_a740/pm4_a740_cabi.h"
 #include "pm4_a740/ubwc_a740.h"
 
 static_assert(nm::pm4::IbWriter::kGen8, "build with -DNM_PM4_CHIP=A8XX");
@@ -112,16 +115,33 @@ struct Case {
     bool pass_order; // planner's RASTER_ORDER_FEEDBACK
 };
 
+struct Draw {
+    bool reads;             // the framebuffer
+    uint32_t vertices;
+    bool indexed;
+    bool barrier;           // a framebuffer-fetch barrier is asked for before it, as the driver does if an earlier draw since the last one overlaps
+    bool barrier_after_bind;
+    bool bind;              // false: the pipeline of the draw before
+    uint32_t instances = 1u;
+};
+std::vector<Draw> five(uint32_t plain) {
+    return {{false, plain, false, false, false, true}, {true, 96u, false, true, false, true}, {false, plain, false, false, false, true},
+            {true, 96u, false, true, false, true}, {true, 96u, false, true, false, true}};
+}
+
 struct Seen {
     std::vector<uint32_t> modes;  // single_prim_mode in force at each draw
     uint32_t drains = 0;          // CP_WAIT_FOR_IDLE between the first and the last draw
+    std::vector<uint32_t> waits;  // the same before each draw, and of these those with a clean of the color cache before them
+    std::vector<uint32_t> fences;
 };
 
 // The body of a one-tile GMEM pass is in the IB itself.
 Seen scan(const std::vector<uint32_t> &words) {
     const uint32_t reg = GRAS_SC_CNTL(A8XX, .dword = 0u).reg;
     Seen out;
-    uint32_t mode = 0xFFu, waits = 0;
+    uint32_t mode = 0xFFu, waits = 0, fences = 0;
+    bool cleaned = false;
     for (size_t i = 0; i < words.size();) {
         const uint32_t hdr = words[i], type = hdr >> 28u;
         const uint32_t cnt = type == 4u ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
@@ -136,10 +156,17 @@ Seen scan(const std::vector<uint32_t> &words) {
                 }
             } else if (op == CP_DRAW_INDX_OFFSET) {
                 if (!out.modes.empty()) out.drains += waits;
-                waits = 0;
+                out.waits.push_back(waits);
+                out.fences.push_back(fences);
+                waits = fences = 0;
+                cleaned = false;
                 out.modes.push_back(mode);
+            } else if (op == CP_EVENT_WRITE7) {
+                const uint32_t ev = words[i + 1u] & 0xFFu;
+                cleaned = cleaned || ev == CCU_CLEAN_COLOR || ev == CCU_FLUSH_COLOR;
             } else if (op == CP_WAIT_FOR_IDLE) {
                 ++waits;
+                fences += cleaned;
             }
         } else {
             break;
@@ -149,7 +176,7 @@ Seen scan(const std::vector<uint32_t> &words) {
     return out;
 }
 
-std::vector<uint32_t> emit(const Case &c, bool stamp_inside = false) {
+std::vector<uint32_t> emit(const Case &c, const std::vector<Draw> &draws, bool stamp_inside = false) {
     constexpr uint64_t gen = 7;
     const uint32_t dim = c.gmem ? 64u : 256u;
     NmA740Ubwc4Layout ubwc{};
@@ -227,21 +254,32 @@ std::vector<uint32_t> emit(const Case &c, bool stamp_inside = false) {
         at.inline_args[0] = kTimeVa + 8u;
         at.inline_args[2] = kSamplesVa;  // the pixels drawn so far, and again at the pass's end
     }
-    for (uint32_t off : {plain_off, fb_off, plain_off, fb_off, fb_off}) {
-        if (off == fb_off) {
+    for (const Draw &w : draws) {
+        auto barrier = [&]() {
             auto &bar = cmd(NM_CMD_BARRIER);
             bar.flags |= NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
             bar.inline_args[0] = 1;  // framebuffer fetch only
+        };
+        if (w.barrier && !w.barrier_after_bind) barrier();
+        if (w.bind) {
+            auto &b = cmd(NM_CMD_BIND_RENDER_PIPELINE);
+            b.resource_start = 2;
+            b.resource_count = 2;
+            b.payload_offset = w.reads ? fb_off : plain_off;
+            b.payload_bytes = sizeof(fb);
         }
-        auto &b = cmd(NM_CMD_BIND_RENDER_PIPELINE);
-        b.resource_start = 2;
-        b.resource_count = 2;
-        b.payload_offset = off;
-        b.payload_bytes = sizeof(fb);
-        auto &d = cmd(NM_CMD_DRAW_PRIMITIVES);
-        d.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
-        d.inline_args[1] = 96ull << 32u;
-        d.inline_args[2] = 1;
+        if (w.barrier && w.barrier_after_bind) barrier();
+        auto &d = cmd(w.indexed ? NM_CMD_DRAW_INDEXED_PRIMITIVES : NM_CMD_DRAW_PRIMITIVES);
+        if (w.indexed) {
+            d.inline_args[0] = 0x1C4000000ull;
+            d.inline_args[1] = NM_PRIM_TRIANGLE_LIST;  // 16-bit indices
+            d.inline_args[2] = w.vertices | static_cast<uint64_t>(w.instances) << 32u;
+            d.inline_args[4] = w.vertices * 2ull;
+        } else {
+            d.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+            d.inline_args[1] = static_cast<uint64_t>(w.vertices) << 32u;
+            d.inline_args[2] = w.instances;
+        }
     }
     cmd(NM_CMD_END_PASS).inline_args[0] = 1;
     // As the pass timer does at the end of a pass: wait, then the time and the core clock's cycles.
@@ -349,6 +387,68 @@ bool compute_threadsize() {
     return pass;
 }
 
+// Random passes against what the picture needs, not against how the emitter does it. Rectangles in blocks of 64x32 stand for the draws; a
+// barrier is asked for as the Metal side does: a draw that reads and overlaps something drawn since the last one asked for.
+// 1. A draw that reads runs with the GPU's order.
+// 2. It sees what overlapping draws before it have written: a barrier between, or both ran with the order.
+// 3. A draw without the order that comes after a draw that reads: a wait between.
+// 4. The limit counts: plain draws below it never leave the order, those above it always do. With 0 none does, and one barrier is all.
+bool random_passes(uint32_t limit) {
+    nm_pm4_a740_set_loose_shapes(limit);
+    uint32_t rng = 0x2545F491u + limit;
+    auto rnd = [&](uint32_t n) { rng ^= rng << 13u; rng ^= rng >> 17u; rng ^= rng << 5u; return rng % n; };
+    uint64_t bad[5] = {}, loosened = 0, reading = 0;
+    const uint64_t before = nm_pm4_a740_get_loosened_shapes();
+    for (uint32_t pass = 0; pass < 3000u; ++pass) {
+        const uint32_t n = 2u + rnd(14u);
+        struct Box { uint32_t x0, y0, x1, y1; };
+        std::vector<Box> box;
+        std::vector<Draw> draws;
+        uint32_t since = 0;
+        auto meet = [&](uint32_t a, uint32_t b) { return box[a].x0 < box[b].x1 && box[b].x0 < box[a].x1 && box[a].y0 < box[b].y1 && box[b].y0 < box[a].y1; };
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t x = rnd(4u), y = rnd(4u);
+            box.push_back({x, y, x + 1u + rnd(3u), y + 1u + rnd(3u)});
+            static constexpr uint32_t kSizes[] = {3u, 6u, 48u, 54u, 63u, 64u, 66u, 300u, 1200u};
+            Draw d{rnd(2u) != 0u, kSizes[rnd(9u)], rnd(2u) != 0u, false, rnd(2u) != 0u, true, rnd(4u) == 0u ? 2u : 1u};
+            d.bind = i == 0u || draws.back().reads != d.reads || rnd(2u) != 0u;
+            if (d.reads) for (uint32_t k = since; k < i; ++k) d.barrier = d.barrier || meet(k, i);
+            if (d.barrier) since = i;
+            draws.push_back(d);
+        }
+        const Seen got = scan(emit({"random", rnd(2u) != 0u, false, false}, draws));
+        if (got.modes.size() != n) { ++bad[0]; continue; }
+        bool ordered = false;
+        uint32_t fences = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const bool on = got.modes[i] == FLUSH_PER_OVERLAP_AND_OVERWRITE;
+            reading += draws[i].reads;
+            fences += i ? got.fences[i] : 0u;
+            if (draws[i].reads && !on) ++bad[1];
+            bool wait = false, fence = false;
+            for (uint32_t k = i; k-- > 0u;) {
+                wait = wait || got.waits[k + 1u];
+                fence = fence || got.fences[k + 1u];
+                const bool was = got.modes[k] == FLUSH_PER_OVERLAP_AND_OVERWRITE;
+                if (draws[i].reads && meet(k, i) && !fence && !(was && on)) { ++bad[2]; break; }
+                if (draws[k].reads && !on && !wait) { ++bad[3]; break; }
+            }
+            const bool large = limit && static_cast<uint64_t>(draws[i].vertices) * draws[i].instances >= limit;
+            if (!draws[i].reads && ordered && on == large) ++bad[4];
+            if (!draws[i].reads && ordered && !on) ++loosened;
+            if (!draws[i].reads && !ordered && on) ++bad[4];
+            ordered = on;
+        }
+        if (!limit && fences > 1u) ++bad[4];
+    }
+    const uint64_t counted = nm_pm4_a740_get_loosened_shapes() - before;
+    const bool pass = !bad[0] && !bad[1] && !bad[2] && !bad[3] && !bad[4] && counted == loosened && reading > 1000u && (loosened > 1000u) == (limit && limit <= 64u);
+    std::printf("%s random passes, limit %u: %llu draws read, %llu left the order (%llu counted); broken: %llu passes, %llu order, %llu barrier, %llu wait, %llu limit\n",
+                pass ? "PASS" : "FAIL", limit, (unsigned long long)reading, (unsigned long long)loosened, (unsigned long long)counted, (unsigned long long)bad[0],
+                (unsigned long long)bad[1], (unsigned long long)bad[2], (unsigned long long)bad[3], (unsigned long long)bad[4]);
+    return pass;
+}
+
 }  // namespace
 
 int main() {
@@ -365,8 +465,25 @@ int main() {
         {{"gmem linear", false, true, false}, {{{W, W, W, W, W}, 2}, {{W, W, W, W, W}, 6}, {{N, N, N, N, N}, 6}}},
     };
     bool ok = true;
+    // Large plain draws with a limit: only the direct passes that order by themselves change. Small ones, or without a limit: nothing does.
+    const V loose = {N, W, N, W, W};
     for (const auto &x : t) {
-        const auto words = emit(x.c);
+        for (const auto &[limit, plain] : {std::pair{0u, 96u}, {64u, 6u}, {64u, 63u}, {64u, 64u}, {64u, 96u}}) {
+            nm_pm4_a740_set_loose_shapes(limit);
+            const auto got = scan(emit(x.c, five(plain)));
+            const bool changes = limit && plain >= limit && rule == 0 && !x.c.gmem && !x.c.pass_order;
+            const bool pass = got.modes == (changes ? loose : x.want[rule].modes) && got.drains == (changes ? 3u : x.want[rule].drains);
+            std::printf("%s %s, limit %u, plain draws of %u:", pass ? "PASS" : "FAIL", x.c.name, limit, plain);
+            for (uint32_t m : got.modes) std::printf(" %u", m);
+            std::printf(", %u waits\n", got.drains);
+            ok = ok && pass;
+        }
+        nm_pm4_a740_set_loose_shapes(0u);
+    }
+    if (rule == 0) for (uint32_t limit : {0u, 1u, 48u, 64u, 100000u}) ok = random_passes(limit) && ok;
+    nm_pm4_a740_set_loose_shapes(0u);
+    for (const auto &x : t) {
+        const auto words = emit(x.c, five(96u));
         const auto got = scan(words);
         ok = stamps_and_scissor(x.c, words) && ok;
         const auto &want = x.want[rule];
@@ -378,7 +495,7 @@ int main() {
     }
     // A timestamp inside a pass: once, before the first draw, in SYSMEM and in the body of a GMEM pass; the draws do not change.
     for (const auto &x : t) {
-        const auto words = emit(x.c, true);
+        const auto words = emit(x.c, five(96u), true);
         uint32_t stamps = 0, before = 0, draws = 0, first = 0, second = 0;
         for (size_t i = 0; i < words.size();) {
             const uint32_t type = words[i] >> 28u, cnt = type == 4u ? (words[i] & 0x7Fu) : (words[i] & 0x7FFFu), op = (words[i] >> 16u) & 0x7Fu;
