@@ -11139,7 +11139,11 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
 #include "NativeMetalXR10Board.h"
 #endif
 #ifndef NM_V2_ADVERTISE_EXTENDED_XR10
-#define NM_V2_ADVERTISE_EXTENDED_XR10 TARGET_OS_OSX
+#if TARGET_OS_OSX
+#define NM_V2_ADVERTISE_EXTENDED_XR10 YES
+#else
+#define NM_V2_ADVERTISE_EXTENDED_XR10 nm_v2_xr_on()  // 552 to 555, see NMV2XrStore
+#endif
 #endif
 #ifndef NM_V2_XR10_PANEL_LAYOUT
 #define NM_V2_XR10_PANEL_LAYOUT nullptr
