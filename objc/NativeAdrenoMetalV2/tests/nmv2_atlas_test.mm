@@ -2,7 +2,8 @@
 // Many small pieces go into one atlas texture, as MapKit writes its letters and icons: a buffer with tight rows to any place in the page,
 // then a border of one pixel around the piece, copied inside the same page from its empty first row and column; and pieces that move from page to
 // page. The test plays the GPU: it runs the copies of the command stream on the memory of the driver, with the rules of gen8, and compares
-// the pages with what a plain copy gives. The same for copies whose pixels overlap, and for reads into a buffer. It also stops when two copies of different formats meet in one cache line without a flush
+// the pages with what a plain copy gives. The same for copies whose pixels overlap, and for reads into a buffer. A copy the driver refuses must
+// not take the other copies of its command buffer with it. It also stops when two copies of different formats meet in one cache line without a flush
 // between them, because the color cache keeps one copy of the line for each format.
 // Arguments: ROUNDS SEED.
 #import <Foundation/Foundation.h>
@@ -255,6 +256,40 @@ static void round_(uint32_t seed, bool rg, MTLStorageMode mode, const std::strin
                     error ? error.localizedDescription.UTF8String : "no error");
 }
 
+static void refused(void) {
+    sMemory.clear(); sOwn.clear(); sWrong.clear();
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+    id<MTLTexture> t = [dev newTextureWithDescriptor:d];
+    [sKeep addObject:t];
+    id<MTLBuffer> a = [dev newBufferWithLength:4 options:0], b = [dev newBufferWithLength:4 options:0], c = [dev newBufferWithLength:12 options:0];
+    own(t); own(a); own(b); own(c);
+    memcpy(a.contents, "left", 4);
+    memcpy(b.contents, "last", 4);
+    const auto put = [&](id<MTLBlitCommandEncoder> e, id<MTLBuffer> from, NSUInteger x) {
+        [e copyFromBuffer:from sourceOffset:0 sourceBytesPerRow:4 sourceBytesPerImage:4 sourceSize:MTLSizeMake(1, 1, 1)
+                toTexture:t destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(x, 0, 0)];
+    };
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+    put(e, a, 0);
+    put(e, a, 64);                                                                             // outside
+    put(e, b, 2);
+    [e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(3, 1, 1)
+              toBuffer:c destinationOffset:0 destinationBytesPerRow:12 destinationBytesPerImage:12];
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    check("a refused copy: the others run", !memcmp(c.contents, "left\0\0\0\0last", 12) && sWrong.empty());
+    check("a refused copy: the command buffer says so", cb.status == MTLCommandBufferStatusError && cb.error != nil);
+    cb = [queue commandBuffer];
+    e = [cb blitCommandEncoder];
+    put(e, b, 0);
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    check("the next command buffer is fine", cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+}
+
 int main(int argc, char **argv) {
     setenv("NM_MOCK_CHIP_ID", "44010000", 1);
     const int rounds = argc > 1 ? atoi(argv[1]) : 3;
@@ -264,6 +299,7 @@ int main(int argc, char **argv) {
         queue = [dev newCommandQueue];
         sKeep = [NSMutableArray array];
         nm_v2_host_test_set_gpu(gpu);
+        refused();
         for (int i = 0; i < rounds; ++i) for (int k = 0; k < 4; ++k) @autoreleasepool {
             round_(seed + (uint32_t)i, k & 1, k & 2 ? MTLStorageModeShared : MTLStorageModePrivate,
                    std::string(k & 1 ? "letters" : "icons") + (k & 2 ? ", Shared" : ", Private") + ", round " + std::to_string(i));

@@ -13532,6 +13532,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint64_t _fenceValue;
     MTLCommandBufferStatus _status;
     NSError *_error;
+    NSError *_refused;  // a copy the driver could not encode: the other commands run, and the command buffer ends with this error
     NSMutableDictionary *_userDictionary;
     NSMutableArray<MTLCommandBufferHandler> *_scheduledHandlers;
     std::vector<MTLCommandBufferHandler> _completedHandlers;
@@ -27712,7 +27713,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 _error = nm_make_error(wrc, @"nm_v2_wait_fence failed");
             }
         } else if (_status != MTLCommandBufferStatusError) {
-            _status = MTLCommandBufferStatusCompleted;
+            _status = _refused ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
+            if (!_error) _error = _refused;
             shouldPresent = YES;
         }
         presents = [_presentedDrawables copy];
@@ -32259,7 +32261,7 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
     NMV2Buffer *b = (NMV2Buffer *)buffer;
     if (b->_isGpuRo) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"fillBuffer:pattern4: cannot write GPU read-only buffer");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"fillBuffer:pattern4: cannot write GPU read-only buffer");
         }
         return;
     }
@@ -32269,7 +32271,7 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
     }
     if (((range.location & 3u) != 0) || ((range.length & 3u) != 0)) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"fillBuffer:pattern4: requires 4-byte aligned range");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"fillBuffer:pattern4: requires 4-byte aligned range");
         }
         return;
     }
@@ -32353,7 +32355,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
         if (badS || badD || !effSrc || !effDst) {
             if (_cmdBuf) {
                 NMV2_LOCK(_cmdBuf) {
-                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                    _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                     @"copyFromTexture:toTexture: unsupported MTLBlitOption for texture format");
                 }
             }
@@ -32420,7 +32422,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
     NMV2Buffer *b = (NMV2Buffer *)buffer;
     if (b->_isGpuRo) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"fillBuffer:value: cannot write GPU read-only buffer");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"fillBuffer:value: cannot write GPU read-only buffer");
         }
         return;
     }
@@ -32462,7 +32464,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
     if (d->_isGpuRo) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toBuffer: cannot write GPU read-only destination buffer");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toBuffer: cannot write GPU read-only destination buffer");
         }
         return;
     }
@@ -32498,7 +32500,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
         if (rangesOverlap) {
             if (!s->_res.cpu_ptr || !d->_res.cpu_ptr) {
                 NMV2_LOCK(_cmdBuf) {
-                    if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"overlapping unaligned copyFromBuffer on non-CPU-mapped buffer");
+                    if (!_cmdBuf->_refused) _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"overlapping unaligned copyFromBuffer on non-CPU-mapped buffer");
                 }
                 return;
             }
@@ -32619,7 +32621,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         sourceOrigin.y > sh || sourceSize.height > sh - sourceOrigin.y ||
         destinationOrigin.x > dw || sourceSize.width > dw - destinationOrigin.x ||
         destinationOrigin.y > dh || sourceSize.height > dh - destinationOrigin.y) {
-        NMV2_LOCK(_cmdBuf) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture source or destination region out of bounds"); }
+        NMV2_LOCK(_cmdBuf) { _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture source or destination region out of bounds"); }
         return YES;
     }
     if ((uint64_t)sourceSize.width > (UINT64_MAX - 63ULL) / (uint64_t)bpp) return NO;
@@ -32633,7 +32635,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     NMV2TransientBO *stage = nm_v2_alloc_pooled_staging_bo(_cmdBuf->_device,
                                                            nullptr, 0, (size_t)stageBytes, NO);
     if (!stage || stage->_res.token_id == 0) {
-        NMV2_LOCK(_cmdBuf) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for tiled texture copy"); }
+        NMV2_LOCK(_cmdBuf) { _cmdBuf->_refused = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for tiled texture copy"); }
         return YES;
     }
     {
@@ -32716,7 +32718,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     }
     if (d->_isImmutableGpuRo) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                             @"copyFromTexture:toTexture: cannot write immutable read-only destination texture");
         }
         return;
@@ -32735,7 +32737,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     }
     if (s->_plane1Res.token_id != 0 || d->_plane1Res.token_id != 0) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                             @"copyFromTexture on combined bi-planar YCbCr texture is unsupported");
         }
         return;
@@ -32753,7 +32755,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                                                slices:NSMakeRange(sourceSlice, 1)];
             if (!effSrc) {
                 NMV2_LOCK(_cmdBuf) {
-                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture: UBWC mip/slice view failed");
+                    _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture: UBWC mip/slice view failed");
                 }
                 return;
             }
@@ -32769,7 +32771,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                                                slices:NSMakeRange(destinationSlice, 1)];
             if (!effDst) {
                 NMV2_LOCK(_cmdBuf) {
-                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture: UBWC mip/slice view failed");
+                    _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture: UBWC mip/slice view failed");
                 }
                 return;
             }
@@ -32788,18 +32790,19 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         if ((isSrc3dUbwc && (sourceLevel != 0 || sourceSlice != 0)) ||
             (isDst3dUbwc && (destinationLevel != 0 || destinationSlice != 0))) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture: 3D UBWC level/slice out of range");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture: 3D UBWC level/slice out of range");
             }
             return;
         }
         [_cmdBuf->_retainedObjects addObject:s];
         [_cmdBuf->_retainedObjects addObject:d];
+        NSError *refused = _cmdBuf->_refused;
         for (NSUInteger z = 0; z < sourceSize.depth; ++z) {
             id<MTLTexture> effSrc = isSrc3dUbwc ? (id<MTLTexture>)[s _newUbwc3dSliceView:(sourceOrigin.z + z)] : sourceTexture;
             id<MTLTexture> effDst = isDst3dUbwc ? (id<MTLTexture>)[d _newUbwc3dSliceView:(destinationOrigin.z + z)] : destinationTexture;
             if (!effSrc || !effDst) {
                 NMV2_LOCK(_cmdBuf) {
-                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"copyFromTexture: failed to create 3D UBWC slice view");
+                    _cmdBuf->_refused = nm_make_error(NM_V2_ERR_BACKEND, @"copyFromTexture: failed to create 3D UBWC slice view");
                 }
                 return;
             }
@@ -32812,7 +32815,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                  destinationSlice:isDst3dUbwc ? 0 : destinationSlice
                  destinationLevel:isDst3dUbwc ? 0 : destinationLevel
                 destinationOrigin:MTLOriginMake(destinationOrigin.x, destinationOrigin.y, isDst3dUbwc ? 0 : (destinationOrigin.z + z))];
-            if (_cmdBuf->_error != nil) return;
+            if (_cmdBuf->_error != nil || _cmdBuf->_refused != refused) return;
         }
         return;
     }
@@ -32884,7 +32887,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                             sFmtFast, s->_layout, (unsigned long)s->_desc.width, (unsigned long)s->_desc.height, (unsigned long)sSamples, (unsigned long long)s->_res.size_bytes,
                             dFmtFast, d->_layout, (unsigned long)d->_desc.width, (unsigned long)d->_desc.height, (unsigned long)dSamples, (unsigned long long)d->_res.size_bytes);
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromTexture on mismatched MSAA or depth/stencil texture is unsupported");
             }
             return;
@@ -32919,7 +32922,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         if (sourceLevel != 0 || sourceOrigin.z != 0 || sourceSize.depth != 1 || destinationOrigin.z != 0 ||
             (sourceSlice > 0 && s->_layerSizeBytes == 0u)) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"tiled/UBWC -> read-only IOSurface copy requires level=0 depth=1");
             }
             return;
@@ -32927,7 +32930,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         const uint64_t srcSliceOff = (uint64_t)sourceSlice * (uint64_t)s->_layerSizeBytes;
         if (srcSliceOff >= s->_res.size_bytes) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture tiled source slice out of bounds");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture tiled source slice out of bounds");
             }
             return;
         }
@@ -32936,7 +32939,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         if (![d _resolveMipLevel:destinationLevel slice:destinationSlice outOffset:&dstBase outPitch:&dstPitch
                         outWidth:&dw outHeight:&dh]) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture dst mip/slice out of range");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture dst mip/slice out of range");
             }
             return;
         }
@@ -32946,7 +32949,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
             destinationOrigin.x > dw || sourceSize.width > dw - destinationOrigin.x ||
             destinationOrigin.y > dh || sourceSize.height > dh - destinationOrigin.y) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture region out of bounds");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture region out of bounds");
             }
             return;
         }
@@ -32955,7 +32958,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         const uint32_t bpp = nm_v2_bytes_per_pixel(sFmt);
         if (bpp == 0 || bpp != nm_v2_bytes_per_pixel(dFmt)) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture mismatched or unsupported pixelFormat");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture mismatched or unsupported pixelFormat");
             }
             return;
         }
@@ -32966,7 +32969,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
             (uint64_t)destinationOrigin.x * (uint64_t)bpp;
         if (lastDstRowOff > d->_res.size_bytes || rowBytes > d->_res.size_bytes - lastDstRowOff) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture destination range exceeds backing view");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture destination range exceeds backing view");
             }
             return;
         }
@@ -32976,7 +32979,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                                                                nullptr, 0, (size_t)stageBytes, NO);
         if (!stage || !stage->_res.cpu_ptr) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for tiled->RO texture copy");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for tiled->RO texture copy");
             }
             return;
         }
@@ -33211,7 +33214,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                         (unsigned long)destinationOrigin.x, (unsigned long)destinationOrigin.y, (unsigned long)destinationOrigin.z,
                         (unsigned long)sourceSize.width, (unsigned long)sourceSize.height, (unsigned long)sourceSize.depth);
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                             @"sub-rect/mip/slice copyFromTexture on tiled/UBWC/MSAA texture is unsupported");
         }
         return;
@@ -33223,7 +33226,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         ![d _resolveMipLevel:destinationLevel slice:destinationSlice outOffset:&dstBase outPitch:&dstPitch
                     outWidth:&dw outHeight:&dh]) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture mip level or slice out of range");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture mip level or slice out of range");
         }
         return;
     }
@@ -33238,7 +33241,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         destinationOrigin.y > dh || sourceSize.height > dh - destinationOrigin.y ||
         destinationOrigin.z > dd || sourceSize.depth > dd - destinationOrigin.z) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture source or destination region out of bounds");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture source or destination region out of bounds");
         }
         return;
     }
@@ -33251,14 +33254,14 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         bw != nm_v2_block_width(dFmt) || bh != nm_v2_block_height(dFmt) ||
         nm_v2_is_bc_format(sFmt) != nm_v2_is_bc_format(dFmt)) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture mismatched or unsupported pixelFormat");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture mismatched or unsupported pixelFormat");
         }
         return;
     }
     if ((bw > 1u && ((sourceOrigin.x % bw) != 0u || (destinationOrigin.x % bw) != 0u)) ||
         (bh > 1u && ((sourceOrigin.y % bh) != 0u || (destinationOrigin.y % bh) != 0u))) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture BC origin must be 4x4 aligned");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture BC origin must be 4x4 aligned");
         }
         return;
     }
@@ -33376,7 +33379,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     }
     if (!s->_res.cpu_ptr || !d->_res.cpu_ptr) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"sub-rect linear copyFromTexture requires CPU-mapped textures");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"sub-rect linear copyFromTexture requires CPU-mapped textures");
         }
         return;
     }
@@ -33551,7 +33554,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         sourceSize.depth == 0) {
         if (options != MTLBlitOptionNone && _cmdBuf) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromBuffer:toTexture: non-default MTLBlitOption is unsupported");
             }
         }
@@ -33563,14 +33566,14 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     [_cmdBuf _twinBlitInto:d origin:destinationOrigin size:sourceSize];
     if (d->_isImmutableGpuRo) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                             @"copyFromBuffer:toTexture: cannot write immutable read-only destination texture");
         }
         return;
     }
     if (d->_desc && d->_desc.sampleCount > 1) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                             @"copyFromBuffer:toTexture: MSAA textures are unsupported");
         }
         return;
@@ -33582,7 +33585,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         if (![d _resolveMipLevel:destinationLevel slice:destinationSlice outOffset:&mipOff outPitch:&texPitch
                         outWidth:&lw outHeight:&lh] || !s->_res.cpu_ptr || !d->_res.cpu_ptr) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: PVRTC decode target invalid");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: PVRTC decode target invalid");
             }
             return;
         }
@@ -33596,7 +33599,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         const uint64_t srcBytesNeeded = (uint64_t)p2W * (uint64_t)p2H * 8ULL;
         if ((uint64_t)sourceOffset > s->_res.size_bytes || srcBytesNeeded > s->_res.size_bytes - (uint64_t)sourceOffset) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: PVRTC source out of bounds");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: PVRTC source out of bounds");
             }
             return;
         }
@@ -33656,7 +33659,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
             }
         }
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                             @"copyFromBuffer:toTexture: combined Depth32Float_Stencil8 requires TILE6_3 level 0 with DepthFromDepthStencil or StencilFromDepthStencil");
         }
         return;
@@ -33664,7 +33667,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     if (fmt == NM_FMT_DEPTH16_UNORM || fmt == NM_FMT_DEPTH32_FLOAT) {
         if (options != MTLBlitOptionNone && options != MTLBlitOptionDepthFromDepthStencil) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromBuffer:toTexture: unsupported MTLBlitOption for depth texture");
             }
             return;
@@ -33672,14 +33675,14 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     } else if (fmt == NM_FMT_STENCIL8) {
         if (options != MTLBlitOptionNone && options != MTLBlitOptionStencilFromDepthStencil) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromBuffer:toTexture: unsupported MTLBlitOption for stencil texture");
             }
             return;
         }
     } else if (options != MTLBlitOptionNone) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                             @"copyFromBuffer:toTexture: non-default MTLBlitOption is unsupported");
         }
         return;
@@ -33689,13 +33692,13 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     const uint32_t bpp = nm_v2_block_size_bytes(fmt);
     if (bpp == 0) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromBuffer:toTexture: unsupported pixelFormat");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromBuffer:toTexture: unsupported pixelFormat");
         }
         return;
     }
     if ((bw > 1u && (destinationOrigin.x % bw) != 0u) || (bh > 1u && (destinationOrigin.y % bh) != 0u)) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: BC destination origin must be 4x4 aligned");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: BC destination origin must be 4x4 aligned");
         }
         return;
     }
@@ -33704,7 +33707,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         if (destinationLevel != 0 || destinationSlice != 0 ||
             destinationOrigin.z > depth3d || sourceSize.depth > depth3d - destinationOrigin.z) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                                 @"copyFromBuffer:toTexture: 3D UBWC level/slice/depth out of range");
             }
             return;
@@ -33715,11 +33718,12 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         const uint64_t effBpr3 = sourceBytesPerRow ? (uint64_t)sourceBytesPerRow : rowBytes3;
         const uint64_t effBpi3 = sourceBytesPerImage ? (uint64_t)sourceBytesPerImage : (effBpr3 * copyBy3);
         [_cmdBuf->_retainedObjects addObject:d];
+        NSError *refused = _cmdBuf->_refused;
         for (NSUInteger z = 0; z < sourceSize.depth; ++z) {
             NMV2Texture *sliceView = [d _newUbwc3dSliceView:(destinationOrigin.z + z)];
             if (!sliceView) {
                 NMV2_LOCK(_cmdBuf) {
-                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND,
+                    _cmdBuf->_refused = nm_make_error(NM_V2_ERR_BACKEND,
                                                     @"copyFromBuffer:toTexture: failed to create 3D UBWC slice view");
                 }
                 return;
@@ -33734,7 +33738,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                 destinationLevel:0
                destinationOrigin:MTLOriginMake(destinationOrigin.x, destinationOrigin.y, 0)
                          options:options];
-            if (_cmdBuf->_error != nil) return;
+            if (_cmdBuf->_error != nil || _cmdBuf->_refused != refused) return;
         }
         return;
     }
@@ -33742,7 +33746,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         (destinationLevel > 0 || destinationSlice > 0)) {
         if (destinationOrigin.z != 0 || sourceSize.depth != 1) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromBuffer:toTexture: 3D UBWC texture unsupported");
             }
             return;
@@ -33752,7 +33756,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                                                         slices:NSMakeRange(destinationSlice, 1)];
         if (!subD) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                                 @"copyFromBuffer:toTexture: UBWC mip level or slice out of range");
             }
             return;
@@ -33772,7 +33776,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
             ![d _resolveMipLevel:destinationLevel slice:destinationSlice outOffset:&mipOff
                         outPitch:&texPitch outWidth:&lw outHeight:&lh]) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: tiled mip level or slice out of range");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: tiled mip level or slice out of range");
             }
             return;
         }
@@ -33783,7 +33787,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         if (destinationLevel != 0 || (destinationSlice != 0 && !allowTiledSlice) ||
             (!isDstTiled3D && (destinationOrigin.z != 0 || sourceSize.depth != 1))) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromBuffer:toTexture: non-zero mip/slice/3D on tiled/UBWC texture unsupported");
             }
             return;
@@ -33791,7 +33795,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         mipOff = allowTiledSlice ? ((uint64_t)destinationSlice * (uint64_t)d->_layerSizeBytes) : 0ULL;
         if (mipOff >= d->_res.size_bytes) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                                 @"copyFromBuffer:toTexture: tiled slice offset out of range");
             }
             return;
@@ -33802,7 +33806,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     } else if (![d _resolveMipLevel:destinationLevel slice:destinationSlice outOffset:&mipOff
                            outPitch:&texPitch outWidth:&lw outHeight:&lh]) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: mip level or slice out of range");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: mip level or slice out of range");
         }
         return;
     }
@@ -33813,7 +33817,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         destinationOrigin.y > lh || sourceSize.height > lh - destinationOrigin.y ||
         destinationOrigin.z > ld || sourceSize.depth > ld - destinationOrigin.z) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: destination rect out of bounds");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: destination rect out of bounds");
         }
         return;
     }
@@ -33825,7 +33829,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     const uint64_t effBpr = sourceBytesPerRow ? (uint64_t)sourceBytesPerRow : rowBytes;
     if (effBpr < rowBytes || effBpr > UINT32_MAX || sourceOffset > s->_length) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: invalid sourceBytesPerRow or offset");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: invalid sourceBytesPerRow or offset");
         }
         return;
     }
@@ -33837,7 +33841,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         : (effBpr * copyBy);
     if (sourceSize.depth > 1 && effBpi < sliceSpan) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: invalid sourceBytesPerImage");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: invalid sourceBytesPerImage");
         }
         return;
     }
@@ -33846,7 +33850,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         : sliceSpan;
     if (totalSrcSpan > (uint64_t)(s->_length - sourceOffset)) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: source buffer range out of bounds");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: source buffer range out of bounds");
         }
         return;
     }
@@ -33971,7 +33975,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
 
     if (!s->_res.cpu_ptr) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                             @"unaligned copyFromBuffer:toTexture: requires CPU-mapped source buffer");
         }
         return;
@@ -33987,7 +33991,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                 dstBx * (uint64_t)bpp;
             if (lastDstOff > d->_res.size_bytes || rowBytes > d->_res.size_bytes - lastDstOff) {
                 NMV2_LOCK(_cmdBuf) {
-                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                    _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                                     @"copyFromBuffer:toTexture: destination range exceeds backing view");
                 }
                 return;
@@ -34124,7 +34128,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         stagePitch > UINT64_MAX / copyBy ||
         (stagePitch * copyBy) > (uint64_t)(SIZE_MAX - 4095u) / stageDepth) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: staging size overflow");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: staging size overflow");
         }
         return;
     }
@@ -34157,7 +34161,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
             stageOff = 0ULL;
             if (!stage || !stage->_res.cpu_ptr) {
                 NMV2_LOCK(_cmdBuf) {
-                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for buffer->texture copy");
+                    _cmdBuf->_refused = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for buffer->texture copy");
                 }
                 return;
             }
@@ -34215,7 +34219,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                                                                nullptr, 0, (size_t)stageBytes, NO);
         if (!stage) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for GPU buffer->texture copy");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for GPU buffer->texture copy");
             }
             return;
         }
@@ -34285,7 +34289,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                                                            nullptr, 0, (size_t)stageBytes, NO);
     if (!stage || !stage->_res.cpu_ptr) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for buffer->texture copy");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for buffer->texture copy");
         }
         return;
     }
@@ -34397,7 +34401,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         sourceSize.depth == 0) {
         if (options != MTLBlitOptionNone && _cmdBuf) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromTexture:toBuffer: non-default MTLBlitOption is unsupported");
             }
         }
@@ -34408,14 +34412,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     sourceTexture = s;
     if (d->_isGpuRo) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: cannot write GPU read-only destination buffer");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: cannot write GPU read-only destination buffer");
         }
         return;
     }
     if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
     if (s->_desc && s->_desc.sampleCount > 1) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                             @"copyFromTexture:toBuffer: MSAA textures are unsupported");
         }
         return;
@@ -34444,7 +34448,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
             }
         }
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                             @"copyFromTexture:toBuffer: combined Depth32Float_Stencil8 requires TILE6_3 level 0 with DepthFromDepthStencil or StencilFromDepthStencil");
         }
         return;
@@ -34452,7 +34456,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     if (fmt == NM_FMT_DEPTH16_UNORM || fmt == NM_FMT_DEPTH32_FLOAT) {
         if (options != MTLBlitOptionNone && options != MTLBlitOptionDepthFromDepthStencil) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromTexture:toBuffer: unsupported MTLBlitOption for depth texture");
             }
             return;
@@ -34460,14 +34464,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     } else if (fmt == NM_FMT_STENCIL8) {
         if (options != MTLBlitOptionNone && options != MTLBlitOptionStencilFromDepthStencil) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromTexture:toBuffer: unsupported MTLBlitOption for stencil texture");
             }
             return;
         }
     } else if (options != MTLBlitOptionNone) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                             @"copyFromTexture:toBuffer: non-default MTLBlitOption is unsupported");
         }
         return;
@@ -34477,13 +34481,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     const uint32_t bpp = nm_v2_block_size_bytes(fmt);
     if (bpp == 0) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture:toBuffer: unsupported pixelFormat");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture:toBuffer: unsupported pixelFormat");
         }
         return;
     }
     if ((bw > 1u && (sourceOrigin.x % bw) != 0u) || (bh > 1u && (sourceOrigin.y % bh) != 0u)) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: BC source origin must be 4x4 aligned");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: BC source origin must be 4x4 aligned");
         }
         return;
     }
@@ -34492,7 +34496,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         if (sourceLevel != 0 || sourceSlice != 0 ||
             sourceOrigin.z > depth3d || sourceSize.depth > depth3d - sourceOrigin.z) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                                 @"copyFromTexture:toBuffer: 3D UBWC level/slice/depth out of range");
             }
             return;
@@ -34503,11 +34507,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         const uint64_t effBpr3 = destinationBytesPerRow ? (uint64_t)destinationBytesPerRow : rowBytes3;
         const uint64_t effBpi3 = destinationBytesPerImage ? (uint64_t)destinationBytesPerImage : (effBpr3 * copyBy3);
         [_cmdBuf->_retainedObjects addObject:s];
+        NSError *refused = _cmdBuf->_refused;
         for (NSUInteger z = 0; z < sourceSize.depth; ++z) {
             NMV2Texture *sliceView = [s _newUbwc3dSliceView:(sourceOrigin.z + z)];
             if (!sliceView) {
                 NMV2_LOCK(_cmdBuf) {
-                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND,
+                    _cmdBuf->_refused = nm_make_error(NM_V2_ERR_BACKEND,
                                                     @"copyFromTexture:toBuffer: failed to create 3D UBWC slice view");
                 }
                 return;
@@ -34522,7 +34527,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
            destinationBytesPerRow:(NSUInteger)effBpr3
          destinationBytesPerImage:(NSUInteger)effBpi3
                           options:options];
-            if (_cmdBuf->_error != nil) return;
+            if (_cmdBuf->_error != nil || _cmdBuf->_refused != refused) return;
         }
         return;
     }
@@ -34530,7 +34535,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         (sourceLevel > 0 || sourceSlice > 0)) {
         if (sourceOrigin.z != 0 || sourceSize.depth != 1) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromTexture:toBuffer: 3D UBWC texture unsupported");
             }
             return;
@@ -34540,7 +34545,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                                                         slices:NSMakeRange(sourceSlice, 1)];
         if (!subS) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                                 @"copyFromTexture:toBuffer: UBWC mip level or slice out of range");
             }
             return;
@@ -34560,7 +34565,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
             ![s _resolveMipLevel:sourceLevel slice:sourceSlice outOffset:&mipOff
                         outPitch:&texPitch outWidth:&lw outHeight:&lh]) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: tiled mip level or slice out of range");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: tiled mip level or slice out of range");
             }
             return;
         }
@@ -34571,7 +34576,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         if (sourceLevel != 0 || (sourceSlice != 0 && !allowTiledSlice) ||
             (!isSrcTiled3D && (sourceOrigin.z != 0 || sourceSize.depth != 1))) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromTexture:toBuffer: non-zero mip/slice/3D on tiled/UBWC texture unsupported");
             }
             return;
@@ -34579,7 +34584,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         mipOff = allowTiledSlice ? ((uint64_t)sourceSlice * (uint64_t)s->_layerSizeBytes) : 0ULL;
         if (mipOff >= s->_res.size_bytes) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                                 @"copyFromTexture:toBuffer: tiled slice offset out of range");
             }
             return;
@@ -34590,7 +34595,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     } else if (![s _resolveMipLevel:sourceLevel slice:sourceSlice outOffset:&mipOff
                            outPitch:&texPitch outWidth:&lw outHeight:&lh]) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: mip level or slice out of range");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: mip level or slice out of range");
         }
         return;
     }
@@ -34601,7 +34606,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         sourceOrigin.y > lh || sourceSize.height > lh - sourceOrigin.y ||
         sourceOrigin.z > ld || sourceSize.depth > ld - sourceOrigin.z) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: source rect out of bounds");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: source rect out of bounds");
         }
         return;
     }
@@ -34613,7 +34618,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     const uint64_t effBpr = destinationBytesPerRow ? (uint64_t)destinationBytesPerRow : rowBytes;
     if (effBpr < rowBytes || effBpr > UINT32_MAX || destinationOffset > d->_length) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: invalid destinationBytesPerRow or offset");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: invalid destinationBytesPerRow or offset");
         }
         return;
     }
@@ -34625,7 +34630,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         : (effBpr * copyBy);
     if (sourceSize.depth > 1 && effBpi < sliceSpan) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: invalid destinationBytesPerImage");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: invalid destinationBytesPerImage");
         }
         return;
     }
@@ -34634,7 +34639,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         : sliceSpan;
     if (totalDstSpan > (uint64_t)(d->_length - destinationOffset)) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: destination buffer range out of bounds");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: destination buffer range out of bounds");
         }
         return;
     }
@@ -34755,7 +34760,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                                                                nullptr, 0, (size_t)stageBytes, NO);
         if (!stage) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for GPU texture->buffer copy");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for GPU texture->buffer copy");
             }
             return;
         }
@@ -34820,7 +34825,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 
     if (!d->_res.cpu_ptr) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                             @"unaligned copyFromTexture:toBuffer: requires CPU-mapped destination buffer");
         }
         return;
@@ -34955,7 +34960,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         stagePitch > UINT64_MAX / copyBy ||
         (stagePitch * copyBy) > (uint64_t)(SIZE_MAX - 4095u) / stageDepth) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: staging size overflow");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: staging size overflow");
         }
         return;
     }
@@ -34965,7 +34970,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                                                            nullptr, 0, (size_t)stageBytes, NO);
     if (!stage || !stage->_res.cpu_ptr) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for texture->buffer copy");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for texture->buffer copy");
         }
         return;
     }
@@ -35069,7 +35074,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     NMV2Texture *tex = (NMV2Texture *)texture;
     if (tex->_gpuReadOnly || tex->_isImmutableGpuRo) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                             @"generateMipmapsForTexture: cannot write GPU read-only texture");
         }
         return;
