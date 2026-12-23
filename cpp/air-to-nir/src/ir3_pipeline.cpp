@@ -12741,6 +12741,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     const bool has_kill = v->has_kill || res.meta.uses_discard;
     if (v->info.max_half_reg >= 0 || nir_uses_fp16) refl.flags |= NM_AIR_REFL_USES_FP16;
     if (res.meta.uses_bindless)    refl.flags |= NM_AIR_REFL_USES_BINDLESS;
+    if (res.meta.uses_tier2_heaps) refl.flags |= NM_AIR_REFL_USES_TIER2_HEAPS;
     if (v->info.double_threadsize) refl.flags |= NM_AIR_REFL_DOUBLE_THREADSIZE;
     if (v->writes_pos)             refl.flags |= NM_AIR_REFL_WRITES_POSITION;
     if (has_kill)                  refl.flags |= (NM_AIR_REFL_USES_DISCARD | NM_AIR_REFL_HAS_KILL);

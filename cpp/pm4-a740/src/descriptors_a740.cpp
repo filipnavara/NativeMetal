@@ -1061,6 +1061,7 @@ NmEmitStatus nm_a740_pack_buffer_u8_descriptor(uint64_t gpu_va, uint64_t size_by
         A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_BUFFER);
     out_dwords[4] = static_cast<uint32_t>(base_iova & 0xFFFFFFFFULL);
     out_dwords[5] = static_cast<uint32_t>((base_iova >> 32u) & 0x1FFFFULL);
+    if constexpr (kDescGen8) a6xx_tex_desc_to_a8xx(out_dwords, gpu_va, false);
     return NM_EMIT_OK;
 }
 
@@ -1542,6 +1543,7 @@ NmEmitStatus nm_a740_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
         A6XX_TEX_MEMOBJ_0_SWIZ_Z(A6XX_TEX_ZERO) |
         A6XX_TEX_MEMOBJ_0_SWIZ_W(A6XX_TEX_ZERO);
     out_dwords[2] = A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_BUFFER);
+    if constexpr (kDescGen8) a6xx_tex_desc_to_a8xx(out_dwords, 0u, false);
     return NM_EMIT_OK;
 }
 

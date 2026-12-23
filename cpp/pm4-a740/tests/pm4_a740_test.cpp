@@ -16878,6 +16878,20 @@ int main(int argc, char **argv) {
             assert(st_off.gmem_emitted == 1u && st_off.sysmem_emitted == 0u);
         }
 
+        // A GMEM pass whose LRZ does not fit the tracker slot gets no LRZ buffer from emit_sysmem_lrz_begin, so its
+        // draws (recorded earlier) must not enable LRZ either: the GPU would read whatever base is left over.
+        {
+            auto lrz_small = make_tracker();
+            lrz_small.slot_bytes = 0x2000u;
+            NmPm4PassEmitStats st_small{};
+            nm_pm4_a740_set_a740_prefer_sysmem_1x_override(0);
+            const auto w_small = emit_rp(rp_zpre, 2u, true, true, true, true, &lrz_small, 0, st_small);
+            nm_pm4_a740_set_a740_prefer_sysmem_1x_override(-1);
+            assert(st_small.gmem_emitted == 1u && st_small.sysmem_emitted == 0u);
+            assert(!has_lrz_enable(w_small));
+            assert(lrz_small.slots[0].valid == 0u);
+        }
+
         // Now exercise full cross-pass SYS+LRZ chain with override=1:
         // Pass 1: depth pre-pass (CLEAR+STORE, z_write=1) -> populates slot 0.
         NmPm4PassEmitStats st{};

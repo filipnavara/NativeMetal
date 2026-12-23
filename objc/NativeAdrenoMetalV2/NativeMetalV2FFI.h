@@ -104,7 +104,9 @@ int32_t nm_v2_device_send_stats(NmV2Device *dev, uint32_t tag, const uint32_t *w
 int32_t nm_v2_device_purge_pools(NmV2Device *dev);
 int32_t nm_v2_device_sweep_idle_pools(NmV2Device *dev, uint64_t max_idle_ms, uint64_t *out_next_retry_ms);
 int32_t nm_v2_device_fence_state(NmV2Device *dev, uint64_t *out_submitted, uint64_t *out_completed);
+uint32_t nm_v2_device_status_flags(NmV2Device *dev);
 int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);
+int32_t nm_v2_device_dpu_ubwc_scanout_mode(NmV2Device *dev);
 
 int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
                              uint32_t align_bytes, uint16_t pixel_format, uint32_t width,
@@ -177,6 +179,13 @@ int32_t nm_v2_resource_pair_ubwc_companion(NmV2Device *dev,
                                            uint16_t comp_kind, uint16_t comp_flags,
                                            uint32_t pixel_offset, uint32_t pixel_pitch,
                                            uint32_t flag_pitch, uint32_t total_bytes);
+/* Direct scanout of a compressed screen buffer: rust/native-metal-v2-ffi nm_v2_scan_twin. 1 shown compressed, 0 not now, < 0 never. */
+#define NM_V2_SCAN_LINEAR_CURRENT 1u
+#define NM_V2_SCAN_FORGET 2u
+#define NM_V2_SCAN_ASK 8u /* no twin: 1 if the display shows this surface, 0 if not (yet), < 0 if the kernel cannot tell */
+int32_t nm_v2_scan_twin(NmV2Device *dev, uint64_t screen_id, uint32_t screen_gen, uint16_t screen_kind, uint16_t screen_flags,
+                        uint64_t twin_id, uint32_t twin_gen, uint16_t twin_kind, uint16_t twin_flags, uint32_t flags,
+                        const uint32_t *layout);
 int32_t nm_v2_resource_mark_cpu_written(NmV2Device *dev, uint64_t token_id,
                                         uint32_t token_generation, uint16_t token_kind,
                                         uint16_t token_flags);
@@ -209,12 +218,25 @@ int32_t nm_v2_batch_has_write_to_any_exact(NmV2Device *dev, NmV2CommandBatch *ba
 int32_t nm_v2_token_never_gpu_written(NmV2Device *dev, uint64_t token_id);
 int32_t nm_v2_tokens_never_gpu_written_exact(NmV2Device *dev, const uint64_t *token_ids,
                                              uint32_t count);
+// An exact list of the living buffers that the GPU has written since they were made; the two above say "maybe" more often with every hour.
+void nm_v2_device_watch_writes(NmV2Device *dev);
+const uint64_t *nm_v2_watch_begin(NmV2Device *dev, uint64_t token_id);  // null without a list; valid until the end
+void nm_v2_watch_note(NmV2Device *dev, uint64_t token_id);
+uint64_t nm_v2_watch_job_made(NmV2Device *dev);
+void nm_v2_watch_job_done(NmV2Device *dev, uint64_t number);
+uint32_t nm_v2_watch_is_over(NmV2Device *dev, uint64_t written);
+void nm_v2_watch_end(NmV2Device *dev, uint64_t token_id);
+uint64_t nm_v2_watch_count(NmV2Device *dev);
 int32_t nm_v2_batch_snapshot_write_root_bloom(NmV2Device *dev, NmV2CommandBatch *batch,
                                               uint64_t *out_bloom8);
 
 int32_t nm_v2_batch_create(NmV2Device *dev, NmV2CommandBatch **out_batch);
 void nm_v2_batch_destroy(NmV2CommandBatch *batch);
 uint32_t nm_v2_batch_op_count(const NmV2CommandBatch *batch);
+// Names the draw recorded last (its render pass goes to *pass), or returns -1; and takes named draws out again before the commit.
+int32_t nm_v2_batch_mark_draw(NmV2CommandBatch *batch, uint32_t *pass);
+int32_t nm_v2_batch_remove_draws(NmV2CommandBatch *batch, const uint32_t *numbers, uint32_t count);
+uint64_t nm_v2_take_removed_draw_flips(void);
 int32_t nm_v2_batch_merge_from(NmV2CommandBatch *dst, NmV2CommandBatch *src);
 
 int32_t nm_v2_batch_blit_fill_buffer(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,
@@ -224,6 +246,7 @@ int32_t nm_v2_batch_blit_copy_buffer(NmV2CommandBatch *batch, uint64_t src_id, u
                                      uint16_t src_kind, uint16_t src_flags, uint64_t src_offset,
                                      uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind,
                                      uint16_t dst_flags, uint64_t dst_offset, uint64_t size_bytes);
+int32_t nm_v2_batch_aside(NmV2CommandBatch *batch, uint32_t end);
 int32_t nm_v2_batch_blit_copy_buffer_before_active_pass(
     NmV2CommandBatch *batch, uint64_t src_id, uint32_t src_gen, uint16_t src_kind,
     uint16_t src_flags, uint64_t src_offset, uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind,
@@ -232,6 +255,11 @@ int32_t nm_v2_batch_blit_copy_texture(NmV2CommandBatch *batch, uint64_t src_id, 
                                       uint16_t src_kind, uint16_t src_flags, uint64_t dst_id,
                                       uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags,
                                       uint32_t width, uint32_t height);
+int32_t nm_v2_batch_blit_copy_texture_rotated(NmV2CommandBatch *batch, uint64_t src_id,
+                                              uint32_t src_gen, uint16_t src_kind,
+                                              uint16_t src_flags, uint64_t dst_id, uint32_t dst_gen,
+                                              uint16_t dst_kind, uint16_t dst_flags, uint32_t width,
+                                              uint32_t height, uint32_t rot_mode);
 int32_t nm_v2_batch_bind_compute_pipeline(NmV2CommandBatch *batch, uint64_t shader_id,
                                           uint32_t shader_gen, uint16_t shader_kind,
                                           uint16_t shader_flags, uint64_t shader_offset,
@@ -681,6 +709,15 @@ int32_t nm_v2_batch_signal_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32
 /* Write the GPU CP_ALWAYS_ON_COUNTER (64-bit, 19.2 MHz) to dst + dst_offset (8-byte aligned). */
 int32_t nm_v2_batch_write_timestamp(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,
                                     uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset);
+/* The same, and the core clock cycles counted so far at dst + dst_offset + cycles_delta (Adreno 8xx only). */
+int32_t nm_v2_batch_write_timestamp_and_cycles(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,
+                                               uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset,
+                                               uint64_t cycles_delta);
+/* The same, and the pixels (samples) drawn so far at dst + samples_offset, or 16 bytes further with `end`. samples_offset is not 0 and a
+ * multiple of 32, with 32 bytes of room; a call without `end` and one with it have to follow each other (Adreno 8xx only). */
+int32_t nm_v2_batch_write_timestamp_and_samples(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,
+                                                uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset,
+                                                uint64_t cycles_delta, uint64_t samples_offset, uint32_t end);
 int32_t nm_v2_batch_wait_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen,
                                uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset,
                                uint64_t value, uint32_t gpu_poll);

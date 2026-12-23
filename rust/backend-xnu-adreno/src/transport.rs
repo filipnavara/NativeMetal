@@ -686,6 +686,9 @@ pub struct MockXnuTransport {
     pub params_flags: u32,
     pub va_size_override: Option<u64>,
     pub fail_method: Option<u32>,
+    /// The status a `SCAN` message gets (`None`: a kernel that does not know it), and the last one sent.
+    pub scan_status: Option<i32>,
+    pub scan_sent: (u64, [u32; 16]),
     pub fail_map_cpu_view: bool,
     /// When true, mirrors UniXNU `NativeAdrenoVm::preflight` (`aliasClass` check): rejects
     /// `BO_MAP` with `kIOReturnBadArgument` (`-536_870_206`) if another live imported BO covers
@@ -747,6 +750,8 @@ impl Default for MockXnuTransport {
             params_flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,
             va_size_override: None,
             fail_method: None,
+            scan_status: None,
+            scan_sent: (0, [0; 16]),
             fail_map_cpu_view: false,
             enforce_import_alias_class: false,
             last_mapped_permissions: None,
@@ -844,8 +849,9 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 Ok(b.len())
             }
             method::GET_DEVICE_INFO => {
+                let chip = std::env::var("NM_MOCK_CHIP_ID").ok(); // hexadecimal, for tests of what depends on the chip
                 let info = NativeAdrenoAbiDeviceInfo {
-                    chip_id: ADRENO740_CHIP_ID,
+                    chip_id: chip.and_then(|c| u32::from_str_radix(&c, 16).ok()).unwrap_or(ADRENO740_CHIP_ID),
                     gmem_bytes: ADRENO740_GMEM_BYTES,
                     gmem_base: ADRENO740_GMEM_BASE,
                     uche_trap_base: ADRENO740_UCHE_TRAP_BASE,
@@ -926,6 +932,18 @@ impl XnuAdrenoTransport for MockXnuTransport {
                     handle: 0, bytes: 0, reserved: 0, text: [0; NATIVE_ADRENO_ABI_METADATA_BYTES],
                 };
                 crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
+                if req.reserved == crate::SCAN_TWIN_TAG {
+                    let mut words = [0u32; 16];
+                    for (w, b) in words.iter_mut().zip(req.text.chunks_exact(4)) {
+                        *w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    }
+                    self.scan_sent = (req.handle, words);
+                    return match self.scan_status {
+                        Some(0) => Ok(0),
+                        Some(status) => Err(XnuAdrenoError::IoKitError { method: abi_method, status }),
+                        None => Err(XnuAdrenoError::IoKitError { method: abi_method, status: 0xe000_02c2u32 as i32 }),
+                    };
+                }
                 if req.bytes != 4 || &req.text[..4] != b"DPUQ" {
                     return Err(XnuAdrenoError::UnsupportedMethod(abi_method));
                 }

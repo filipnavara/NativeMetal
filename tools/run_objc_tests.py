@@ -6,7 +6,8 @@ The test binary links:
   * `native-metal-v2-ffi` built with `--features host-mock` (Rust `MockXnuTransport`, NOP-IB submits),
   * the pm4-a740 sources,
   * NativeAdrenoMetalV2.mm compiled with `-DNM_V2_HOST_TEST=1 -DNM_V2_NO_AIR_COMPILER=1`,
-  * objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm,
+  * objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm, and in programs of their own nmv2_screen_surface_test.mm,
+    nmv2_atlas_test.mm, nmv2_xr10_test.mm and nmv2_drop_hidden_test.mm (which also needs this Mac's own GPU),
 against the host SDK's Metal.framework, so no Adreno hardware or kernel extension is needed.
 
 With --mesa-src/--mesa-build (or NM_MESA_SRC/NM_MESA_BUILD, as for cpp/air-to-nir/tools/run_air_tests.py)
@@ -87,6 +88,8 @@ def main() -> int:
         env = os.environ.copy()
         cargo_target = Path(env.get("CARGO_TARGET_DIR") or (td_path / "cargo-target"))
         env["CARGO_TARGET_DIR"] = str(cargo_target)
+        # Without it a commit needs more stack than the queue threads of the tests have.
+        env.setdefault("CARGO_PROFILE_DEV_OPT_LEVEL", "1")
 
         run(
             [
@@ -125,17 +128,26 @@ def main() -> int:
             f"-I{objc_dir}",
             *([f"-I{repo_root / 'cpp/air-to-nir/include'}"] if with_air else []),
         ]
-        objc_flags = ["-fobjc-arc", "-Wno-deprecated-declarations"]
+        # What only an iOS build uses is unused here.
+        objc_flags = ["-fobjc-arc", "-Wno-deprecated-declarations", "-Wno-unused-function", "-Wno-unused-variable",
+                      "-Wno-unused-const-variable", "-Wno-unused-but-set-variable"]
 
-        objs: list[str] = []
-        for src_rel in PM4_SOURCES:
-            obj = td_path / (Path(src_rel).stem + ".o")
-            run(clang + ["-c", str(pm4_dir / src_rel), "-o", str(obj)])
-            objs.append(str(obj))
-        for src in (objc_dir / "NativeAdrenoMetalV2.mm", objc_dir / "tests/nmv2_objc_runtime_test.mm"):
-            obj = td_path / (src.stem + ".o")
-            run(clang + objc_flags + ["-c", str(src), "-o", str(obj)])
-            objs.append(str(obj))
+        def compile_all(folder: str, tests: list[str], flags: list[str]) -> list[str]:
+            """The driver and these tests, one object each, the tests last."""
+            (td_path / folder).mkdir(exist_ok=True)
+            srcs = [pm4_dir / s for s in PM4_SOURCES] + [objc_dir / "NativeAdrenoMetalV2.mm"] + [objc_dir / "tests" / t for t in tests]
+
+            def one(src: Path) -> str:
+                obj = td_path / folder / (src.stem + ".o")
+                run(clang + flags + (objc_flags if src.suffix == ".mm" else []) + ["-c", str(src), "-o", str(obj)])
+                return str(obj)
+
+            with concurrent.futures.ThreadPoolExecutor(4) as pool:
+                return list(pool.map(one, srcs))
+
+        # Their own processes, and by their name the render server. How passes are drawn depends on the chip, so one is built for the A810.
+        *objs, runtime_obj, screen_obj = compile_all("a740", ["nmv2_objc_runtime_test.mm", "nmv2_screen_surface_test.mm"], [])
+        *drop_objs, drop_obj, atlas_obj, xr10_obj = compile_all("a810", ["nmv2_drop_hidden_test.mm", "nmv2_atlas_test.mm", "nmv2_xr10_test.mm"], ["-DNM_PM4_CHIP=A8XX", "-DNM_DEFAULT_CHIP_ID=0x44010000u"])
 
         mesa_libs: list[str] = []
         if with_air:
@@ -159,41 +171,48 @@ def main() -> int:
                 return str(obj)
 
             with concurrent.futures.ThreadPoolExecutor() as pool:
-                objs += list(pool.map(compile_air, AIR_SOURCES))
+                air_objs = list(pool.map(compile_air, AIR_SOURCES))
+            objs += air_objs
+            drop_objs += air_objs
             mesa_libs = [os.path.join(args.mesa_build, lib) for lib in MESA_LIBS] + ["-lz"]
             for zdir in ("/opt/homebrew/lib", "/usr/local/lib"):
                 if os.path.isfile(os.path.join(zdir, "libzstd.dylib")) or os.path.isfile(os.path.join(zdir, "libzstd.a")):
                     mesa_libs += [f"-L{zdir}", "-lzstd"]
                     break
 
-        bin_path = td_path / "nmv2_objc_runtime_test"
-        run(
-            [
-                "xcrun",
-                "clang++",
-                "-isysroot",
-                sdk,
-                # NativeAdrenoMetalDevice subclasses IOGPU.framework's private IOGPUMetalDevice.
-                f"-F{sdk}/System/Library/PrivateFrameworks",
-                *objs,
-                str(ffi_a),
-                *mesa_libs,
-                "-framework",
-                "Foundation",
-                "-framework",
-                "Metal",
-                "-framework",
-                "IOSurface",
-                "-framework",
-                "IOKit",
-                "-framework",
-                "OSLog",
-                "-Wl,-weak_framework,IOGPU",
-                "-o",
-                str(bin_path),
-            ]
-        )
-        run([str(bin_path)])
+        for name, test_objs in (("backboardd", [screen_obj, *objs]), ("drop/backboardd", [drop_obj, *drop_objs]),
+                                ("nmv2_atlas_test", [atlas_obj, *drop_objs]),
+                                ("nmv2_xr10_test", [xr10_obj, *drop_objs]),
+                                ("nmv2_objc_runtime_test", [runtime_obj, *objs])):
+            bin_path = td_path / name
+            bin_path.parent.mkdir(exist_ok=True)
+            run(
+                [
+                    "xcrun",
+                    "clang++",
+                    "-isysroot",
+                    sdk,
+                    # NativeAdrenoMetalDevice subclasses IOGPU.framework's private IOGPUMetalDevice.
+                    f"-F{sdk}/System/Library/PrivateFrameworks",
+                    *test_objs,
+                    str(ffi_a),
+                    *mesa_libs,
+                    "-framework",
+                    "Foundation",
+                    "-framework",
+                    "Metal",
+                    "-framework",
+                    "IOSurface",
+                    "-framework",
+                    "IOKit",
+                    "-framework",
+                    "OSLog",
+                    "-Wl,-weak_framework,IOGPU",
+                    "-o",
+                    str(bin_path),
+                ]
+            )
+            run([str(bin_path)])
     return 0
 
 

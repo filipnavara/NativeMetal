@@ -198,6 +198,37 @@ typedef struct NmPm4PassEmitStats {
 
 void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
 
+/* Passes since the last call that were drawn directly and would have been drawn in tiles if the draws taken out (NM_NOP_REMOVED_DRAW)
+ * did not count any more. */
+uint64_t nm_pm4_a740_take_removed_draw_flips(void);
+
+/* gen8 (Adreno 810), for the whole process, 0 (off) at first: once a direct pass orders overlapping primitives for its draws that read the
+ * framebuffer, draws of this many vertices and more that do not read it run without that order, after a wait for the draws before them.
+ * And how many draws have done so. */
+void nm_pm4_a740_set_loose_shapes(uint32_t vertices);
+uint64_t nm_pm4_a740_get_loosened_shapes(void);
+
+/* A guard for debugging: what a render pass is about to write to or read from without a target behind it, so from address 0. Set a handler to
+ * turn it on for the whole process, NULL (the default) turns it off. It is called on the thread that emits, once per bound pipeline or
+ * attachment; a pass that is drawn in tiles can tell the same twice. The commands do not change. */
+enum NmPm4Base0Kind {
+    NM_PM4_BASE0_OUTPUT = 0,  /* color output `index` is on, the pass has no such attachment */
+    NM_PM4_BASE0_DUAL,        /* the second source of the blending with color 0 is on, the pass has no color 0 */
+    NM_PM4_BASE0_FETCH,       /* the shader reads color `index` of the framebuffer; the pass has none and loads no descriptor for it */
+    NM_PM4_BASE0_ATTACHMENT,  /* attachment `index` is loaded, cleared or stored at address 0: 0-7 color, 8 depth, 9 separate stencil */
+    NM_PM4_BASE0_RESOLVE,     /* color `index` is resolved to address 0 */
+    NM_PM4_BASE0_KINDS
+};
+typedef struct NmPm4Base0Case {
+    uint32_t kind;
+    uint32_t index;
+    uint32_t pass;        /* render passes begun before this one in the batch */
+    uint32_t color_mask;  /* the colors the pass has */
+    uint64_t fs_va;       /* the bound pipeline's fragment shader, 0 for an attachment */
+} NmPm4Base0Case;
+typedef void (*NmPm4Base0Handler)(const NmPm4Base0Case *found);
+void nm_pm4_a740_set_base0_handler(NmPm4Base0Handler handler);
+
 /* What the emitter wrote since the process started, for the UniXNU boot log (NativeMetal sends deltas about once a second):
  * see NmPm4EmitCounter. */
 enum NmPm4EmitCounter {

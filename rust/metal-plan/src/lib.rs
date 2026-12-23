@@ -84,12 +84,106 @@ pub type FxBuildHasher = core::hash::BuildHasherDefault<FxHasher>;
 pub type FxHashMap<K, V> = std::collections::HashMap<K, V, FxBuildHasher>;
 pub type FxHashSet<K> = std::collections::HashSet<K, FxBuildHasher>;
 
+/// When the GPU last wrote each of the living buffers, and which jobs may still be at work. The filters below never forget: with the age of the process more and
+/// more tokens "may be" in them, and a token that the buffer pool hands out again keeps what an earlier buffer did. Here a buffer is known from
+/// `begin` to `end` only, so the answer is exact and the size is that of the living buffers. Whoever is not known may have been written.
+/// The filters report every token they are given, a repeated one as well, so nothing that they know and that happened since `begin` is missing.
+///
+/// Jobs (command buffers) are numbered as they are made. A write is noted with the number of the newest job, because the writer is that one or
+/// an older one. So the write is over once every job up to this number is done, whoever wrote, and whichever of them wrote as well.
+#[derive(Debug, Default)]
+pub struct WriteWatch {
+    written: std::sync::RwLock<FxHashMap<u64, Box<core::sync::atomic::AtomicU64>>>,
+    jobs: std::sync::Mutex<WatchedJobs>,
+    /// The number of the oldest job that is not done, or the next number if there is none.
+    oldest: core::sync::atomic::AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct WatchedJobs {
+    last: u64,
+    open: std::collections::BTreeSet<u64>,
+}
+
+impl WriteWatch {
+    /// The write can come at any time from now on: somebody else has a token for the same memory.
+    pub const ALWAYS: u64 = u64::MAX;
+
+    /// A new buffer has this token. The caller has made sure that the GPU is done with an earlier one. The flag lives until `end`. It is 0 until
+    /// the first write, then what `is_over` asks for.
+    pub fn begin(&self, token_id: u64) -> *const core::sync::atomic::AtomicU64 {
+        let mut map = self.written.write().unwrap_or_else(|e| e.into_inner());
+        let flag = map.entry(token_id).or_default();
+        flag.store(0, core::sync::atomic::Ordering::Release);
+        &raw const **flag
+    }
+
+    /// The buffer is gone, and nobody reads its flag any more.
+    pub fn end(&self, token_id: u64) {
+        self.written.write().unwrap_or_else(|e| e.into_inner()).remove(&token_id);
+    }
+
+    /// A job writes this token, or will: the caller's job is not done.
+    #[inline]
+    pub fn note(&self, token_id: u64) {
+        if let Some(flag) = self.written.read().unwrap_or_else(|e| e.into_inner()).get(&token_id) {
+            let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            // Without any job nobody knows whose write this is, nor when it is over.
+            let until = if jobs.open.is_empty() { Self::ALWAYS } else { jobs.last };
+            flag.fetch_max(until, core::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    pub fn note_always(&self, token_id: u64) {
+        if let Some(flag) = self.written.read().unwrap_or_else(|e| e.into_inner()).get(&token_id) {
+            flag.store(Self::ALWAYS, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// A job was made. Its number goes to `job_done` once the GPU and the CPU have done all of it, or it is certain that it never runs.
+    pub fn job_made(&self) -> u64 {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.last += 1;
+        let number = jobs.last;
+        jobs.open.insert(number);
+        self.tell_oldest(&jobs);
+        number
+    }
+
+    pub fn job_done(&self, number: u64) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.open.remove(&number);
+        self.tell_oldest(&jobs);
+    }
+
+    fn tell_oldest(&self, jobs: &WatchedJobs) {
+        let oldest = jobs.open.first().copied().unwrap_or(jobs.last + 1);
+        self.oldest.store(oldest, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether everything that a flag tells of is done.
+    #[inline]
+    pub fn is_over(&self, written: u64) -> bool {
+        written < self.oldest.load(core::sync::atomic::Ordering::Acquire).max(1)
+    }
+
+    pub fn len(&self) -> usize {
+        self.written.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Monotonic, never-cleared 128 Ki-bit (16 KiB) 2-hash atomic Bloom filter for lock-free
 /// negative-membership fast paths (zero false negatives; false positives fall through to the exact
 /// mutex-protected check). Guards `fetch_or` with a relaxed load so repeated inserts of the same
 /// token never execute atomic RMWs or dirty the shared cache line.
 pub struct AtomicBloom128K {
     words: Box<[core::sync::atomic::AtomicU64; 2048]>,
+    /// Told of every insert, if there is one (the render server). True: for good.
+    watch: std::sync::OnceLock<(std::sync::Arc<WriteWatch>, bool)>,
 }
 
 impl Default for AtomicBloom128K {
@@ -114,7 +208,12 @@ impl AtomicBloom128K {
             .into_boxed_slice()
             .try_into()
             .expect("AtomicBloom128K fixed 2048 words");
-        Self { words }
+        Self { words, watch: std::sync::OnceLock::new() }
+    }
+
+    /// From now on `watch` hears of every insert: as a write of a job, or `always`. Only the first call counts.
+    pub fn set_watch(&self, watch: std::sync::Arc<WriteWatch>, always: bool) {
+        let _ = self.watch.set((watch, always));
     }
 
     #[inline(always)]
@@ -129,6 +228,9 @@ impl AtomicBloom128K {
     #[inline(always)]
     pub fn insert(&self, key: u64) {
         use core::sync::atomic::Ordering;
+        if let Some((watch, always)) = self.watch.get() {
+            if *always { watch.note_always(key) } else { watch.note(key) }
+        }
         let (b1, b2) = Self::bit_indices(key);
         let w1 = &self.words[b1 >> 6];
         let m1 = 1u64 << (b1 & 63);
@@ -6309,5 +6411,149 @@ mod tests {
         assert_eq!(raw_vs.src_stages, stage_mask::COMPUTE);
         // After VERTEX synced sub[7], subsequent FRAGMENT read has no remaining RAW.
         assert!(ht.record_access(&reg, subs[7], stage_mask::FRAGMENT, ACCESS_READ).is_none());
+    }
+}
+
+#[cfg(test)]
+mod write_watch_tests {
+    use super::*;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    fn until(flag: *const AtomicU64) -> u64 {
+        unsafe { &*flag }.load(Ordering::Acquire)
+    }
+    fn written(flag: *const AtomicU64) -> bool {
+        until(flag) != 0
+    }
+
+    #[test]
+    fn a_write_is_over_when_all_jobs_up_to_it_are_done() {
+        let watch = WriteWatch::default();
+        let flag = watch.begin(7);
+        assert!(watch.is_over(until(flag)));
+        let (a, b) = (watch.job_made(), watch.job_made());
+        watch.note(7);  // by a or by b, nobody can tell
+        let c = watch.job_made();
+        assert!(!watch.is_over(until(flag)));
+        watch.job_done(b);
+        assert!(!watch.is_over(until(flag)), "the older job may be the writer");
+        watch.job_done(a);
+        assert!(watch.is_over(until(flag)), "a newer job does not count");
+        watch.note(7);
+        assert!(!watch.is_over(until(flag)), "written again");
+        watch.job_done(c);
+        assert!(watch.is_over(until(flag)));
+        watch.note(7);
+        watch.job_made();
+        assert!(!watch.is_over(until(flag)) && until(flag) == WriteWatch::ALWAYS, "a write without a job");
+        let other = watch.begin(8);
+        watch.note_always(8);
+        watch.job_done(watch.job_made());
+        assert!(!watch.is_over(until(other)));
+        assert!(watch.is_over(until(watch.begin(8))), "a new buffer");
+    }
+
+    /// Against a plain model: at every point `is_over` may say yes only if no open job has written the token.
+    #[test]
+    fn never_over_while_a_writer_is_open() {
+        let watch = WriteWatch::default();
+        let flags: Vec<_> = (1..=8u64).map(|t| watch.begin(t)).collect();
+        let mut open: Vec<(u64, Vec<u64>)> = Vec::new();
+        let (mut r, mut yes, mut no) = (12345u64, 0, 0);
+        let mut next = |n: u64| {
+            r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (r >> 33) % n
+        };
+        for _ in 0..200_000 {
+            match next(4) {
+                0 if open.len() < 4 => open.push((watch.job_made(), Vec::new())),
+                1 if !open.is_empty() => {
+                    let at = next(open.len() as u64) as usize;
+                    watch.job_done(open.swap_remove(at).0);
+                }
+                _ if !open.is_empty() => {
+                    let (at, token) = (next(open.len() as u64) as usize, 1 + next(8));
+                    watch.note(token);
+                    open[at].1.push(token);
+                }
+                _ => {}
+            }
+            let token = 1 + next(8);
+            let over = watch.is_over(until(flags[token as usize - 1]));
+            assert!(!over || !open.iter().any(|j| j.1.contains(&token)));
+            if over { yes += 1 } else { no += 1 }
+            assert!(!open.is_empty() || over);
+        }
+        assert!(yes > 20_000 && no > 20_000, "{yes} {no}");
+    }
+
+    /// 100,000 jobs, each with 20 written tokens and a buffer that comes and goes. What the filter knows only grows, the list does not.
+    #[test]
+    fn stays_exact_and_small() {
+        let watch = Arc::new(WriteWatch::default());
+        let filter = AtomicBloom128K::new();
+        filter.set_watch(Arc::clone(&watch), false);
+        watch.job_made();
+        let keeps: Vec<(u64, *const AtomicU64)> = (0..200).map(|i| (1 + i, watch.begin(1 + i))).collect();
+        let mut next = 1_000u64;
+        let mut times = Vec::new();
+        for job in 0..100_000u64 {
+            let own = next;
+            let flag = watch.begin(own);
+            let t = std::time::Instant::now();
+            for _ in 0..20 {
+                next += 1;
+                filter.insert(next);
+            }
+            if job % 10_000 < 2_000 {
+                times.push((job, t.elapsed().as_nanos() as f64 / 20.0));
+            }
+            assert!(!written(flag));
+            filter.insert(own);
+            assert!(written(flag));
+            assert!(!written(watch.begin(own)), "a new buffer with the memory of the old one");
+            filter.insert(own);
+            assert!(written(flag), "a token the filter already knows is told again");
+            watch.end(own);
+            next += 1;
+        }
+        assert_eq!(watch.len(), keeps.len());
+        assert!(keeps.iter().all(|&(_, f)| !written(f)));
+        let wrong = keeps.iter().filter(|&&(id, _)| filter.may_contain(id)).count();
+        assert!(wrong > keeps.len() * 9 / 10, "the filter alone takes {wrong} of {} for written", keeps.len());
+        let mid = |from: u64| {
+            let mut v: Vec<f64> = times.iter().filter(|t| t.0 / 10_000 == from).map(|t| t.1).collect();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        println!("told of a write: {:.1} ns at first, {:.1} ns after 90,000 jobs; the filter is wrong for {wrong} of {}", mid(0), mid(9), keeps.len());
+    }
+
+    #[test]
+    fn hears_of_writes_from_other_threads() {
+        let watch = Arc::new(WriteWatch::default());
+        let filter = Arc::new(AtomicBloom128K::new());
+        filter.set_watch(Arc::clone(&watch), false);
+        watch.job_made();
+        let threads: Vec<_> = (0..4u64)
+            .map(|n| {
+                let (watch, filter) = (Arc::clone(&watch), Arc::clone(&filter));
+                std::thread::spawn(move || {
+                    for i in 0..20_000u64 {
+                        let id = n << 32 | i;
+                        let flag = watch.begin(id);
+                        assert!(!written(flag));
+                        if i % 2 == 0 {
+                            filter.insert(id);
+                        }
+                        assert_eq!(written(flag), i % 2 == 0);
+                        watch.end(id);
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        assert!(watch.is_empty());
     }
 }

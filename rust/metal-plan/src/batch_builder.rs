@@ -448,6 +448,8 @@ enum PlannedOp {
     SetFsPrefetch {
         payload: NmFsPrefetchPayload,
     },
+    /// A draw that was taken out, see `remove_marked_draws`.
+    RemovedDraw,
     DrawPrimitives {
         prim_type: PrimitiveType,
         vertex_start: u32,
@@ -530,6 +532,7 @@ enum PlannedOp {
         dst: NmResourceToken,
         width: u32,
         height: u32,
+        rot_mode: u8,
     },
     BlitCopyBufferToTexture {
         src_buf: NmResourceToken,
@@ -594,6 +597,9 @@ enum PlannedOp {
     WriteTimestamp {
         dst: NmResourceToken,
         dst_offset: u64,
+        /// The GPU's cycle count goes this many bytes after the time; 0: time only.
+        cycles_delta: u64,
+        samples_offset: u64, // 0: none; bit 0: the end of a pair
     },
     FenceDep(NmFenceDependency),
     PresentScanout {
@@ -638,6 +644,10 @@ pub struct CommandPlan {
     oq_scratch: Option<(NmResourceToken, u64, u32)>,
     /// Commit-time patchable direct ST6_UBO entries: `(patch_id, ops_index)`.
     ubo_patch_entries: Vec<(u32, usize)>,
+    /// Where the draws named by `mark_last_draw` are in `ops`.
+    marked_draws: Vec<usize>,
+    /// Between `begin_aside` and `end_aside`: the open pass, its descriptor, and where `ops` ended.
+    aside: Option<(u32, Option<u32>, usize)>,
     /// Conservative emitter IB budget limits used to ensure planner GMEM fusion never exceeds
     /// `pm4-a740` `IbLimits` (#250.1). Defaults match `IbLimits::default()` (`16384 / 256 / 1024`).
     max_ib_dwords: u32,
@@ -735,6 +745,8 @@ impl CommandPlan {
             pass_separate_stencil: Vec::new(),
             oq_scratch: None,
             ubo_patch_entries: Vec::new(),
+            marked_draws: Vec::new(),
+            aside: None,
             max_ib_dwords: 16384,
             max_ib_bo_refs: 256,
             max_ib_relocs: 1024,
@@ -767,6 +779,8 @@ impl CommandPlan {
             pass_separate_stencil: Vec::new(),
             oq_scratch: None,
             ubo_patch_entries: Vec::new(),
+            marked_draws: Vec::new(),
+            aside: None,
             max_ib_dwords: 16384,
             max_ib_bo_refs: 256,
             max_ib_relocs: 1024,
@@ -821,6 +835,8 @@ impl CommandPlan {
         self.pass_separate_stencil.clear();
         self.oq_scratch = None;
         self.ubo_patch_entries.clear();
+        self.marked_draws.clear();
+        self.aside = None;
         self.committed = false;
     }
 
@@ -955,6 +971,8 @@ impl CommandPlan {
         if other.ops.is_empty() && other.explicit_leases.is_empty() {
             return Ok(());
         }
+        self.marked_draws.clear();
+        other.marked_draws.clear();
         if self.ops.is_empty()
             && self.explicit_leases.is_empty()
             && self.next_pass_id == 1
@@ -1177,6 +1195,7 @@ impl CommandPlan {
                 | PlannedOp::SetGraphicsConstantsIndirect { .. }
                 | PlannedOp::SetShaderUbo { .. }
                 | PlannedOp::SetFsPrefetch { .. }
+                | PlannedOp::RemovedDraw
                 | PlannedOp::DrawPrimitives { .. }
                 | PlannedOp::DrawIndexedPrimitives { .. }
                 | PlannedOp::DrawPrimitivesIndirect { .. }
@@ -1265,6 +1284,9 @@ impl CommandPlan {
             Err(e) => {
                 self.ops.truncate(ops_len);
                 self.ubo_patch_entries.truncate(patch_len);
+                while self.marked_draws.last().is_some_and(|&at| at >= ops_len) {
+                    self.marked_draws.pop();
+                }
                 self.arenas.truncate_to(arena_mark);
                 self.explicit_leases.rollback_tx();
                 Err(e)
@@ -2503,6 +2525,48 @@ impl CommandPlan {
         Ok(())
     }
 
+    /// Names the draw recorded last, for `remove_marked_draws`: its number and its pass. None if the last operation is no draw or
+    /// that draw already has a number, so a draw that was refused never gets one.
+    pub fn mark_last_draw(&mut self) -> Option<(u32, u32)> {
+        let at = self.ops.len().checked_sub(1)?;
+        if self.active_pass_id == 0 || !is_draw_op(&self.ops[at]) || self.marked_draws.last().is_some_and(|&last| last >= at) {
+            return None;
+        }
+        self.marked_draws.push(at);
+        Some((self.marked_draws.len() as u32 - 1, self.active_pass_id))
+    }
+
+    /// Takes the named draws out and forgets all names. Everything else stays: state set for them, barriers, leases. So does a mark in
+    /// their place, which draws nothing but counts as a draw wherever one decides by the number or the area of the draws: how a pass is
+    /// drawn and which passes are joined must not depend on the draws taken out. Changes nothing and returns None if a number is wrong.
+    pub fn remove_marked_draws(&mut self, numbers: &[u32]) -> Option<usize> {
+        let mut gone = Vec::with_capacity(numbers.len());
+        for &n in numbers {
+            let at = *self.marked_draws.get(n as usize)?;
+            if self.committed || !self.ops.get(at).is_some_and(is_draw_op) {
+                return None;
+            }
+            gone.push(at);
+        }
+        self.marked_draws.clear();
+        gone.sort_unstable();
+        gone.dedup();
+        for &at in &gone {
+            self.ops[at] = PlannedOp::RemovedDraw;
+        }
+        Some(gone.len())
+    }
+
+    /// For tests: ends the open pass and goes on in a new one with the same targets.
+    pub fn split_active_pass(&mut self) -> Result<u32, PlanError> {
+        let Some(at) = self.active_pass_desc else {
+            return Err(PlanError::PassNotOpen);
+        };
+        let desc = self.arenas.pass_descs[at as usize].clone();
+        self.end_render_pass()?;
+        self.begin_render_pass_with_desc(desc, false)
+    }
+
     pub fn draw_primitives(
         &mut self,
         prim_type: PrimitiveType,
@@ -3070,10 +3134,63 @@ impl CommandPlan {
                         *op_idx += 1;
                     }
                 }
+                for op_idx in &mut self.marked_draws {
+                    if *op_idx >= pos {
+                        *op_idx += 1;
+                    }
+                }
                 return;
             }
         }
         self.ops.push(op);
+    }
+
+    /// What is recorded until `end_aside` runs before the open render pass, or here if none is open: work that a pass needs
+    /// and that turns up only while it is recorded, such as the conversion of a texture that is bound in it.
+    pub fn begin_aside(&mut self) -> Result<(), PlanError> {
+        if self.committed {
+            return Err(PlanError::BatchAlreadyCommitted);
+        }
+        if self.aside.is_some() {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        self.aside = Some((self.active_pass_id, self.active_pass_desc.take(), self.ops.len()));
+        self.active_pass_id = 0;
+        Ok(())
+    }
+
+    /// Ends what `begin_aside` began and opens the pass again. An error leaves the plan with the pass open and nothing moved.
+    pub fn end_aside(&mut self) -> Result<(), PlanError> {
+        let Some((pass, desc, from)) = self.aside.take() else {
+            return Err(EmitStatus::InvalidArgument.into());
+        };
+        let left_open = self.active_pass_id != 0;
+        self.active_pass_id = pass;
+        self.active_pass_desc = desc;
+        if left_open || from > self.ops.len() {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        if pass == 0 || from == self.ops.len() {
+            return Ok(());
+        }
+        let Some(to) = self.ops[..from]
+            .iter()
+            .rposition(|o| matches!(o, PlannedOp::BeginPass { pass_id, .. } if *pass_id == pass))
+        else {
+            return Err(EmitStatus::InvalidArgument.into());
+        };
+        let added = self.ops.len() - from;
+        self.ops[to..].rotate_right(added);
+        let moved = |at: &mut usize| {
+            if *at >= from {
+                *at -= from - to;
+            } else if *at >= to {
+                *at += added;
+            }
+        };
+        self.ubo_patch_entries.iter_mut().for_each(|(_, at)| moved(at));
+        self.marked_draws.iter_mut().for_each(moved);
+        Ok(())
     }
 
     /// Prepend a `BlitCopyBuffer` at the very start of this batch (before command 0).
@@ -3102,6 +3219,9 @@ impl CommandPlan {
         for &mut (_, ref mut op_idx) in &mut self.ubo_patch_entries {
             *op_idx += 1;
         }
+        for op_idx in &mut self.marked_draws {
+            *op_idx += 1;
+        }
     }
 
     pub fn blit_clear_texture(&mut self, dst: NmResourceToken, clear_rgba_u32: [u32; 4]) {
@@ -3119,6 +3239,17 @@ impl CommandPlan {
         width: u32,
         height: u32,
     ) {
+        self.blit_copy_texture_rotated(src, dst, width, height, 0);
+    }
+
+    pub fn blit_copy_texture_rotated(
+        &mut self,
+        src: NmResourceToken,
+        dst: NmResourceToken,
+        width: u32,
+        height: u32,
+        rot_mode: u8,
+    ) {
         self.explicit_leases.add(src, ACCESS_READ);
         self.explicit_leases.add(dst, ACCESS_WRITE);
         self.ops.push(PlannedOp::BlitCopyTexture {
@@ -3126,6 +3257,7 @@ impl CommandPlan {
             dst,
             width,
             height,
+            rot_mode: rot_mode & 3,
         });
     }
 
@@ -3379,8 +3511,33 @@ impl CommandPlan {
     }
 
     pub fn write_timestamp(&mut self, dst: NmResourceToken, dst_offset: u64) {
+        self.write_timestamp_and_cycles(dst, dst_offset, 0);
+    }
+
+    pub fn write_timestamp_and_cycles(
+        &mut self,
+        dst: NmResourceToken,
+        dst_offset: u64,
+        cycles_delta: u64,
+    ) {
+        self.write_timestamp_and_samples(dst, dst_offset, cycles_delta, 0);
+    }
+
+    /// Also the samples drawn so far at `samples_offset` (a multiple of 32; 0: not), 16 bytes further with bit 0 set.
+    pub fn write_timestamp_and_samples(
+        &mut self,
+        dst: NmResourceToken,
+        dst_offset: u64,
+        cycles_delta: u64,
+        samples_offset: u64,
+    ) {
         self.explicit_leases.add(dst, ACCESS_WRITE);
-        self.ops.push(PlannedOp::WriteTimestamp { dst, dst_offset });
+        self.ops.push(PlannedOp::WriteTimestamp {
+            dst,
+            dst_offset,
+            cycles_delta,
+            samples_offset,
+        });
     }
 
     pub fn add_fence_dependency(&mut self, dep: NmFenceDependency) {
@@ -4085,6 +4242,7 @@ impl CommandPlan {
         // range so aliased texture views/heaps are caught too, #214). Never blanket-force SYSMEM!
         let pass_flags = &mut scratch.pass_flags;
         let pass_draw_counts = &mut scratch.pass_draw_counts;
+        let mut any_removed_draw = false;
         {
             let mut scan_pid: u32 = 0;
             let mut scan_self_fb = false;
@@ -4168,13 +4326,14 @@ impl CommandPlan {
             };
             let arenas = &self.arenas;
             for op in &self.ops {
+                any_removed_draw |= matches!(op, PlannedOp::RemovedDraw);
                 // Count in the hazard pre-pass, then combine counts only
                 // at a successful fusion seam. Keep maximum indirect counts.
                 if scan_pid != 0 {
                     let draws = match op {
                         PlannedOp::DrawPrimitivesIndirect { draw_count, .. }
                         | PlannedOp::DrawIndexedPrimitivesIndirect { draw_count, .. } => *draw_count,
-                        op if is_draw_op(op) => 1,
+                        op if is_draw_op(op) || matches!(op, PlannedOp::RemovedDraw) => 1,
                         _ => 0,
                     };
                     if draws != 0 {
@@ -5945,20 +6104,33 @@ impl CommandPlan {
                                                 .saturating_add(min_row);
                                             u64::from(c.stride_bytes) >= min_row && c.size_bytes >= req
                                         });
-                                    let single_draw_load_store = array_len <= 1
-                                        && !sysmem_illegal_ds
-                                        && sep_stencil_att_pl.is_none()
-                                        && single_draw_load_store_prefers_sysmem(
-                                            self.chip_id,
-                                            &rp,
-                                            &pl.colors[..(pl.color_count as usize)],
-                                            &pl.depth_stencil,
-                                            pl.colors[0].layout,
-                                            tiles,
-                                            samples,
-                                            pass_draws,
-                                            has_fb_fetch_barrier,
-                                        );
+                                    let few_draws_prefer_sysmem = |draws: u32| {
+                                        array_len <= 1
+                                            && !sysmem_illegal_ds
+                                            && sep_stencil_att_pl.is_none()
+                                            && single_draw_load_store_prefers_sysmem(
+                                                self.chip_id,
+                                                &rp,
+                                                &pl.colors[..(pl.color_count as usize)],
+                                                &pl.depth_stencil,
+                                                pl.colors[0].layout,
+                                                tiles,
+                                                samples,
+                                                draws,
+                                                has_fb_fetch_barrier,
+                                            )
+                                    };
+                                    let single_draw_load_store = few_draws_prefer_sysmem(pass_draws);
+                                    if any_removed_draw {
+                                        let removed = self.ops[op_idx + 1..]
+                                            .iter()
+                                            .take_while(|o| !matches!(o, PlannedOp::EndPass { .. }))
+                                            .filter(|o| matches!(o, PlannedOp::RemovedDraw))
+                                            .count() as u32;
+                                        if few_draws_prefer_sysmem(pass_draws.saturating_sub(removed)) != single_draw_load_store {
+                                            REMOVED_DRAW_FLIPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                                        }
+                                    }
                                     if (tiles > 1 && has_uav_write)
                                         || ((has_midpass_barrier || fb_fetch_gmem_unsupported)
                                             && !sysmem_illegal_ds)
@@ -7255,6 +7427,18 @@ impl CommandPlan {
                         inline_args: [u64::from(pf.count), 0, 0, 0, 0],
                     });
                 }
+                PlannedOp::RemovedDraw => {
+                    commands.push(NmCommandRecord {
+                        opcode: CommandOpcode::Nop as u16,
+                        flags: base_flags,
+                        pass_id: cur_pass_id,
+                        resource_start: 0,
+                        resource_count: 0,
+                        payload_offset: 0,
+                        payload_bytes: 0,
+                        inline_args: [native_metal_schema::NOP_REMOVED_DRAW, 0, 0, 0, 0],
+                    });
+                }
                 PlannedOp::DrawPrimitives {
                     prim_type,
                     vertex_start,
@@ -8177,6 +8361,7 @@ impl CommandPlan {
                     dst,
                     width,
                     height,
+                    rot_mode,
                 } => {
                     let src_idx = ensure_res(src, &mut resources, res_index_by_id)?;
                     let dst_idx = ensure_res(dst, &mut resources, res_index_by_id)?;
@@ -8184,12 +8369,17 @@ impl CommandPlan {
                     let dst_desc = resources[dst_idx as usize];
                     validate_ubwc_usage(&src_desc, 1)?;
                     validate_ubwc_usage(&dst_desc, 1)?;
+                    let (dst_w, dst_h) = if rot_mode == 1 || rot_mode == 3 {
+                        (height, width)
+                    } else {
+                        (width, height)
+                    };
                     // Contract 7: A2D UBWC layout transitions derive flag-plane geometry from
                     // full surface dims; reject partial sub-rect copies on UBWC surfaces honestly.
                     if (src_desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
                         && (width != src_desc.width || height != src_desc.height))
                         || (dst_desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
-                            && (width != dst_desc.width || height != dst_desc.height))
+                            && (dst_w != dst_desc.width || dst_h != dst_desc.height))
                     {
                         note_reject_detail(format!(
                             "BlitCopyTexture ubwc subrect copy={}x{} src=(lay={} {}x{} fmt={}) dst=(lay={} {}x{} fmt={})",
@@ -8213,7 +8403,7 @@ impl CommandPlan {
                         ensure_ubwc_flag_init(
                             dst,
                             false,
-                            width == dst_desc.width && height == dst_desc.height,
+                            dst_w == dst_desc.width && dst_h == dst_desc.height,
                             hazards,
                             &mut commands,
                             &mut resources,
@@ -8281,7 +8471,9 @@ impl CommandPlan {
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::BlitCopyTexture as u16,
-                        flags: base_flags,
+                        flags: base_flags
+                            | (u16::from(rot_mode & 3)
+                                << native_metal_schema::command_flags::BLIT_ROTATE_SHIFT),
                         pass_id: cur_pass_id,
                         resource_start: 0,
                         resource_count: 0,
@@ -9115,12 +9307,19 @@ impl CommandPlan {
                         inline_args,
                     });
                 }
-                PlannedOp::WriteTimestamp { dst, dst_offset } => {
+                PlannedOp::WriteTimestamp {
+                    dst,
+                    dst_offset,
+                    cycles_delta,
+                    samples_offset,
+                } => {
                     let dst_idx = ensure_res(dst, &mut resources, res_index_by_id)?;
                     let desc = resources[dst_idx as usize];
                     let end = dst_offset
-                        .checked_add(8)
-                        .ok_or(EmitStatus::BoundsOverflow)?;
+                        .checked_add(cycles_delta)
+                        .and_then(|at| at.checked_add(8))
+                        .ok_or(EmitStatus::BoundsOverflow)?
+                        .max(if samples_offset == 0 { 0 } else { (samples_offset & !1).saturating_add(32) });
                     if end > desc.gpu_addr.size_bytes {
                         eprintln!(
                             "[NM-V2-BOUNDS] WriteTimestamp dst_off={} end={} bo_sz={}",
@@ -9142,7 +9341,13 @@ impl CommandPlan {
                         resource_count: 1,
                         payload_offset: 0,
                         payload_bytes: 0,
-                        inline_args: [va, 0, 0, 0, 0],
+                        inline_args: [
+                            va,
+                            if cycles_delta == 0 { 0 } else { va + cycles_delta },
+                            if samples_offset == 0 { 0 } else { desc.gpu_addr.va + samples_offset },
+                            0,
+                            0,
+                        ],
                     });
                     relocs.push(NmRelocEntry {
                         command_index: cmd_idx,
@@ -9974,6 +10179,10 @@ fn single_draw_load_store_prefers_sysmem(
     true
 }
 
+/// How often a rule here would have answered differently without the draws that were taken out: which passes are joined, which small
+/// ones are drawn directly.
+pub static REMOVED_DRAW_FLIPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 fn is_draw_op(op: &PlannedOp) -> bool {
     matches!(
         op,
@@ -10759,6 +10968,12 @@ fn estimate_fused_gmem_ib_budget(
                 body_words = body_words.saturating_add(16);
                 reset_prefetch = true;
             }
+            // As much as the draw that was here.
+            PlannedOp::RemovedDraw => {
+                body_words = body_words.saturating_add(32);
+                relocs = relocs.saturating_add(1);
+                seen_first_draw = true;
+            }
             PlannedOp::DrawPrimitives { .. } => {
                 body_words = body_words.saturating_add(24);
                 seen_first_draw = true;
@@ -11049,7 +11264,11 @@ fn fuse_legal_intra_cb_gmem_passes(
         out.extend_from_slice(p1_body);
         let mut merged_desc: Option<RenderPassDescriptor> = None;
         let mut merged_unspl = unspl1;
-        let mut merged_draws = p1_body.iter().filter(|o| is_draw_op(o)).count();
+        let count = |ops: &[PlannedOp]| -> (usize, usize) {
+            let removed = ops.iter().filter(|o| matches!(o, PlannedOp::RemovedDraw)).count();
+            (ops.iter().filter(|o| is_draw_op(o)).count() + removed, removed)
+        };
+        let (mut merged_draws, mut merged_removed) = count(p1_body);
         let mut cur_ds_read_only = pass_ds_read_only.get(pid1 as usize).copied().unwrap_or(false);
         fused_pass_ids.clear();
         fused_pass_ids.push(pid1);
@@ -11091,7 +11310,7 @@ fn fuse_legal_intra_cb_gmem_passes(
                 pass_use_resources.get(&pid2).map(|v| v.as_slice()),
             );
             let p2_multi_vp = pass_uses_multi_viewport(p2_body, arenas);
-            let p2_draws = p2_body.iter().filter(|o| is_draw_op(o)).count();
+            let (p2_draws, p2_removed) = count(p2_body);
             let fb2 = has_pass_flag(
                 pass_flags,
                 pid2,
@@ -11101,14 +11320,22 @@ fn fuse_legal_intra_cb_gmem_passes(
             // the merged descriptor, which try_merge_gmem_pass_descs checks (e.g. a Load+Store P2 on
             // an unpadded linear target fuses behind a Clear+Store P1).
             let merged_body_len = out.len() - body_start;
+            let too_long = |max_ops: usize, max_draws: usize| -> bool {
+                let (ops, draws) = (merged_body_len + 5 + p2_body.len(), merged_draws + p2_draws);
+                let removed = merged_removed + p2_removed;
+                let over = ops > max_ops || draws > max_draws;
+                if over && ops - removed <= max_ops && draws - removed <= max_draws {
+                    REMOVED_DRAW_FLIPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                }
+                over
+            };
             if p2_has_sync
                 || p2_has_uav_write
                 || fb2
                 || pass_visibility_for(pass_visibility, pid2).is_some()
                 || pass_separate_stencil_for(pass_separate_stencil, pid2).is_some()
                 || d2.render_mode != RenderMode::Gmem
-                || merged_body_len + 5 + p2_body.len() > precheck_max_ops
-                || merged_draws + p2_draws > precheck_max_draws
+                || too_long(precheck_max_ops, precheck_max_draws)
             {
                 break;
             }
@@ -11174,9 +11401,7 @@ fn fuse_legal_intra_cb_gmem_passes(
             } else {
                 max_fused_pass_draws
             };
-            if merged_body_len + 5 + p2_body.len() > eff_max_ops
-                || merged_draws + p2_draws > eff_max_draws
-            {
+            if too_long(eff_max_ops, eff_max_draws) {
                 break;
             }
             // v132b hazard guards for subset-MRT union fusion:
@@ -11288,6 +11513,7 @@ fn fuse_legal_intra_cb_gmem_passes(
             merged_desc = Some(next_merged);
             merged_unspl = merged_unspl || unspl2;
             merged_draws += p2_draws;
+            merged_removed += p2_removed;
             let n = pass_draw_counts.get(pid2 as usize).copied().unwrap_or(0);
             if n != 0 {
                 let idx = pid1 as usize;
@@ -12885,6 +13111,104 @@ mod occlusion_query_tests {
         assert_eq!(merge_barrier_res_hints(4 | 64, 4 | 64), 4 | 64);
         assert_eq!(merge_barrier_res_hints(1 | 2 | 128, 4), 1 | 2 | 128);
         assert_eq!(merge_barrier_res_hints(1 | 32, 1 | 2 | 128), 1 | 2 | 128);
+    }
+
+    #[test]
+    fn what_is_recorded_aside_runs_before_the_open_pass() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let buf = reg_buf(&mut reg, 10, 4096);
+        // The same commands twice: put aside while the pass is open, and simply recorded before it.
+        let record = |late: bool| {
+            let mut plan = CommandPlan::new(78, BackendKind::XnuAdreno, 0, 0);
+            let convert = |plan: &mut CommandPlan, at: u64| {
+                plan.blit_copy_buffer(buf, 0, buf, at, 16);
+                plan.blit_copy_buffer(buf, at, buf, at + 64, 16);
+            };
+            plan.blit_copy_buffer(buf, 0, buf, 1024, 16);
+            if !late {
+                convert(&mut plan, 256);
+                convert(&mut plan, 512);
+            }
+            plan.begin_render_pass(false).unwrap();
+            let pass = plan.active_pass_id();
+            let mut numbers = Vec::new();
+            for n in 0..4u32 {
+                if late && n % 2 == 1 {
+                    plan.begin_aside().unwrap();
+                    assert!(plan.begin_aside().is_err());
+                    assert_eq!(plan.active_pass_id(), 0);
+                    convert(&mut plan, if n == 1 { 256 } else { 512 });
+                    plan.end_aside().unwrap();
+                    assert!(plan.end_aside().is_err());
+                    assert_eq!(plan.active_pass_id(), pass);
+                }
+                plan.ubo_patch_entries.push((n, plan.ops.len()));
+                plan.draw_primitives(PrimitiveType::TriangleList, n, 3, 1, 0).unwrap();
+                numbers.push(plan.mark_last_draw().unwrap().0);
+            }
+            plan.end_render_pass().unwrap();
+            for &(n, at) in &plan.ubo_patch_entries {
+                assert!(matches!(plan.ops[at], PlannedOp::DrawPrimitives { vertex_start, .. } if vertex_start == n));
+            }
+            assert_eq!(plan.remove_marked_draws(&[numbers[0], numbers[2]]), Some(2));
+            format!("{:?}", plan.ops)
+        };
+        assert_eq!(record(true), record(false));
+
+        // With no pass open it stays in its place; a pass left open inside is an error, and the outer one is open again.
+        let mut plan = CommandPlan::new(79, BackendKind::XnuAdreno, 0, 0);
+        plan.begin_aside().unwrap();
+        plan.blit_copy_buffer(buf, 0, buf, 64, 16);
+        plan.end_aside().unwrap();
+        assert_eq!(plan.ops.len(), 1);
+        plan.begin_render_pass(false).unwrap();
+        let pass = plan.active_pass_id();
+        plan.begin_aside().unwrap();
+        plan.begin_render_pass(false).unwrap();
+        assert!(plan.end_aside().is_err());
+        assert_eq!(plan.active_pass_id(), pass);
+    }
+
+    #[test]
+    fn marked_draws_are_removed_wherever_they_moved() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let buf = reg_buf(&mut reg, 10, 4096);
+        let mut plan = CommandPlan::new(77, BackendKind::XnuAdreno, 0, 0);
+        assert_eq!(plan.mark_last_draw(), None); // nothing recorded
+        plan.begin_render_pass(false).unwrap();
+        assert_eq!(plan.mark_last_draw(), None); // no draw
+        let mut numbers = Vec::new();
+        for n in 0..6 {
+            plan.set_blend_color([n as f32; 4]).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, n, 3, 1, 0).unwrap();
+            if n % 2 == 0 {
+                numbers.push(plan.mark_last_draw().unwrap().0);
+                assert_eq!(plan.mark_last_draw(), None); // it has a number already
+            }
+        }
+        // An operation put before the pass and one put before everything move the draws.
+        plan.blit_copy_buffer_before_active_pass(buf, 0, buf, 64, 16);
+        plan.prepend_blit_copy_buffer(buf, 0, buf, 128, 16);
+        plan.end_render_pass().unwrap();
+        let before = plan.ops.clone();
+        assert_eq!(plan.remove_marked_draws(&[0, 3]), None); // number 3 was never given
+        assert_eq!(plan.ops.len(), before.len());
+        assert_eq!(plan.remove_marked_draws(&[numbers[2], numbers[0], numbers[2]]), Some(2));
+        let draws = |ops: &[PlannedOp]| -> Vec<u32> {
+            ops.iter()
+                .filter_map(|op| match op {
+                    PlannedOp::DrawPrimitives { vertex_start, .. } => Some(*vertex_start),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(draws(&before), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(draws(&plan.ops), [1, 2, 3, 5]);
+        assert_eq!(plan.ops.len(), before.len()); // a mark is left in the place of each, nothing else changes
+        for (now, was) in plan.ops.iter().zip(&before) {
+            assert!(matches!(now, PlannedOp::RemovedDraw) || format!("{now:?}") == format!("{was:?}"));
+        }
+        assert_eq!(plan.remove_marked_draws(&[0]), None); // the numbers are forgotten
     }
 
     #[test]

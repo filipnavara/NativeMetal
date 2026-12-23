@@ -229,6 +229,8 @@ pub mod command_flags {
     pub const SAFE_SPLIT_POINT: u16 = 1 << 1;
     pub const REQUIRES_CACHE_FLUSH: u16 = 1 << 2;
     pub const REQUIRES_CACHE_INVALIDATE: u16 = 1 << 3;
+    pub const BLIT_ROTATE_SHIFT: u16 = 8;
+    pub const BLIT_ROTATE_MASK: u16 = 3 << 8;
 }
 
 pub mod batch_flags {
@@ -272,6 +274,9 @@ pub mod depth_bias_flags {
 pub mod viewport_flags {
     pub const DEPTH_CLIP_NEG1_TO_1: u32 = 1 << 0;
 }
+
+/// `CommandOpcode::Nop` with this in `inline_args[0]`: here was a draw that was taken out. It still counts in every decision.
+pub const NOP_REMOVED_DRAW: u64 = 1;
 
 /// Inline flag bits for `CommandOpcode::BeginPass` (`inline_args[2]`).
 pub mod begin_pass_flags {

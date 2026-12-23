@@ -1093,6 +1093,7 @@ struct NmSysmemLrzState {
     bool keep_for_next_pass = false;
 };
 
+bool sysmem_lrz_supported(const NmRenderPassBeginPayload &rp, uint32_t lrz_scratch_bytes, bool is_reuse);
 NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
                                    uint32_t lrz_scratch_bytes,
                                    const NmRenderPassBeginPayload &rp,

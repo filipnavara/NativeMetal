@@ -14,6 +14,7 @@
 // Build: tools/nm-gpubench/build.sh    Usage: nm-gpubench --help
 
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
 
 #include <mach/mach_time.h>
@@ -30,6 +31,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+// Build scripts that link this file need not name the framework.
+__asm__(".linker_option \"-framework\", \"IOSurface\"");
 
 namespace {
 
@@ -90,6 +94,47 @@ vertex OrderV order_vs(uint vid [[vertex_id]],
 }
 fragment float4 order_fs(OrderV in [[stage_in]], float4 fb [[color(0)]]) {
     return fb * 0.5 + in.color * 0.5;
+}
+fragment float4 order_add_fs(OrderV in [[stage_in]]) { return in.color; }  // added by fixed-function blending
+
+// Compositor scenarios: one textured quad per draw, premultiplied alpha.
+struct Quad {
+    float4 rect;     // x, y, w, h in target pixels
+    float4 uv;       // u, v, w, h
+    float4 tint;     // premultiplied multiplier
+    float2 inv_half; // 2 / target size
+    float radius;    // corner radius in pixels
+    float mix_tint;  // 0: texture * tint, 1: tint only
+};
+struct QuadV { float4 pos [[position]]; float2 uv; float2 local; };
+vertex QuadV quad_vs(uint vid [[vertex_id]], constant Quad &q [[buffer(0)]]) {
+    float2 c = float2(float(vid & 1u), float(vid >> 1));
+    float2 p = q.rect.xy + c * q.rect.zw;
+    QuadV o;
+    o.pos = float4(p.x * q.inv_half.x - 1.0, 1.0 - p.y * q.inv_half.y, 0.5, 1.0);
+    o.uv = q.uv.xy + c * q.uv.zw;
+    o.local = (c - 0.5) * q.rect.zw;
+    return o;
+}
+fragment float4 quad_fs(QuadV in [[stage_in]], texture2d<float> tex [[texture(0)]], constant Quad &q [[buffer(0)]]) {
+    constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);
+    float4 c = mix(tex.sample(s, in.uv) * q.tint, q.tint, q.mix_tint);
+    float2 d = abs(in.local) - (q.rect.zw * 0.5 - q.radius);
+    float dist = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - q.radius;
+    return c * saturate(0.5 - dist);
+}
+// 9-tap separable blur, linear filtering; also does the half-size reduction of the captured region.
+struct GlassBlur { float2 step; float2 uv_org; float2 uv_scale; };
+fragment float4 glass_blur_fs(FsTri in [[stage_in]], texture2d<float> src [[texture(0)]],
+                              constant GlassBlur &p [[buffer(0)]]) {
+    constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);
+    float2 uv = p.uv_org + in.pos.xy * p.uv_scale;
+    float4 acc = src.sample(s, uv) * 0.2;
+    for (int i = 1; i <= 4; ++i) {
+        float w = 0.16 - 0.024 * float(i);
+        acc += (src.sample(s, uv + p.step * float(i)) + src.sample(s, uv - p.step * float(i))) * w;
+    }
+    return acc;
 }
 )MSL";
 
@@ -314,10 +359,13 @@ struct Ctx {
     id<MTLRenderPipelineState> pFetch;        // BGRA8, [[color(0)]] affine blend
     id<MTLRenderPipelineState> pBlur;         // RGBA8, box blur
     id<MTLRenderPipelineState> pOrder;        // BGRA8, single-draw order test
+    id<MTLRenderPipelineState> pOrderAdd;     // BGRA8, the same triangles, dst + src
+    id<MTLRenderPipelineState> pQuad;         // BGRA8, premultiplied blend (compositor scenarios)
+    id<MTLRenderPipelineState> pGlassBlur;    // BGRA8, blur of a captured region
     id<MTLDepthStencilState> dsLessEqual;
 };
 
-enum class BlendMode { None, HalfSrcAlpha };
+enum class BlendMode { None, HalfSrcAlpha, Premultiplied, Add };
 
 id<MTLFunction> function(Ctx &c, const char *name) {
     id<MTLFunction> f = [c.lib newFunctionWithName:@(name)];
@@ -341,6 +389,18 @@ id<MTLRenderPipelineState> makePipeline(Ctx &c, const char *vs, const char *fs, 
         ca.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
         ca.sourceAlphaBlendFactor = MTLBlendFactorZero;   // keep destination alpha
         ca.destinationAlphaBlendFactor = MTLBlendFactorOne;
+    }
+    if (blend == BlendMode::Premultiplied) {
+        MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[0];
+        ca.blendingEnabled = YES;
+        ca.sourceRGBBlendFactor = ca.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        ca.destinationRGBBlendFactor = ca.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    }
+    if (blend == BlendMode::Add) {
+        MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[0];
+        ca.blendingEnabled = YES;
+        ca.sourceRGBBlendFactor = ca.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        ca.destinationRGBBlendFactor = ca.destinationAlphaBlendFactor = MTLBlendFactorOne;
     }
     d.depthAttachmentPixelFormat = depth;
     NSError *err = nil;
@@ -367,6 +427,9 @@ void initContext(Ctx &c) {
     c.pFetch = makePipeline(c, "fs_tri_vs", "fetch_affine_fs", bgra, BlendMode::None);
     c.pBlur = makePipeline(c, "fs_tri_vs", "blur_fs", MTLPixelFormatRGBA8Unorm, BlendMode::None);
     c.pOrder = makePipeline(c, "order_vs", "order_fs", bgra, BlendMode::None);
+    c.pOrderAdd = makePipeline(c, "order_vs", "order_add_fs", bgra, BlendMode::Add);
+    c.pQuad = makePipeline(c, "quad_vs", "quad_fs", bgra, BlendMode::Premultiplied);
+    c.pGlassBlur = makePipeline(c, "fs_tri_vs", "glass_blur_fs", bgra, BlendMode::None);
     MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
     dd.depthCompareFunction = MTLCompareFunctionLessEqual;
     dd.depthWriteEnabled = YES;
@@ -1192,6 +1255,27 @@ struct FetchBlendOrder : Scenario {
         memcpy(colBuf.contents, cols.data(), sizeof(RGBA) * TRIS);
         rp = colorPass(target, MTLLoadActionClear, MTLStoreActionStore, clear);
     }
+    // Calls f(index of the pixel) for every pixel inside triangle t.
+    template <class F> void eachPixel(int t, F f) const {
+        const Tri &tr = tris[(size_t)t];
+        int minx = std::min({tr.x[0], tr.x[1], tr.x[2]}), maxx = std::max({tr.x[0], tr.x[1], tr.x[2]});
+        int miny = std::min({tr.y[0], tr.y[1], tr.y[2]}), maxy = std::max({tr.y[0], tr.y[1], tr.y[2]});
+        long long area = (long long)(tr.x[1] - tr.x[0]) * (tr.y[2] - tr.y[0]) -
+                         (long long)(tr.y[1] - tr.y[0]) * (tr.x[2] - tr.x[0]);
+        for (int py = std::max(miny, 0); py < std::min(maxy, S); ++py)
+            for (int px = std::max(minx, 0); px < std::min(maxx, S); ++px) {
+                bool inside = true;
+                for (int e = 0; e < 3; ++e) {
+                    int a = e, b = (e + 1) % 3;
+                    // Edge function at the pixel centre, all coordinates doubled.
+                    long long ev = (long long)(2 * tr.x[b] - 2 * tr.x[a]) * (2 * py + 1 - 2 * tr.y[a]) -
+                                   (long long)(2 * tr.y[b] - 2 * tr.y[a]) * (2 * px + 1 - 2 * tr.x[a]);
+                    if (ev == 0) fail("fetch_blend_order: triangle edge hits a pixel centre (test bug)");
+                    if ((ev > 0) != (area > 0)) { inside = false; break; }
+                }
+                if (inside) f((size_t)py * S + px);
+            }
+    }
     // Returns the expected image; also fills overlap statistics.
     std::vector<int> reference(long long &covered, int &maxOverlap) const {
         std::vector<int> img((size_t)S * S * 4);
@@ -1199,31 +1283,14 @@ struct FetchBlendOrder : Scenario {
         clearToBytes(clear, c0);
         for (int i = 0; i < S * S; ++i) memcpy(&img[(size_t)i * 4], c0, sizeof c0);
         std::vector<int> count((size_t)S * S, 0);
-        for (int t = 0; t < TRIS; ++t) {
-            const Tri &tr = tris[(size_t)t];
-            int minx = std::min({tr.x[0], tr.x[1], tr.x[2]}), maxx = std::max({tr.x[0], tr.x[1], tr.x[2]});
-            int miny = std::min({tr.y[0], tr.y[1], tr.y[2]}), maxy = std::max({tr.y[0], tr.y[1], tr.y[2]});
-            long long area = (long long)(tr.x[1] - tr.x[0]) * (tr.y[2] - tr.y[0]) -
-                             (long long)(tr.y[1] - tr.y[0]) * (tr.x[2] - tr.x[0]);
-            for (int py = std::max(miny, 0); py < std::min(maxy, S); ++py)
-                for (int px = std::max(minx, 0); px < std::min(maxx, S); ++px) {
-                    bool inside = true;
-                    for (int e = 0; e < 3; ++e) {
-                        int a = e, b = (e + 1) % 3;
-                        // Edge function at the pixel centre, all coordinates doubled.
-                        long long ev = (long long)(2 * tr.x[b] - 2 * tr.x[a]) * (2 * py + 1 - 2 * tr.y[a]) -
-                                       (long long)(2 * tr.y[b] - 2 * tr.y[a]) * (2 * px + 1 - 2 * tr.x[a]);
-                        if (ev == 0) fail("fetch_blend_order: triangle edge hits a pixel centre (test bug)");
-                        if ((ev > 0) != (area > 0)) { inside = false; break; }
-                    }
-                    if (!inside) continue;
-                    int *p = &img[((size_t)py * S + px) * 4];
-                    const RGBA &k = cols[(size_t)t];
-                    p[0] = blendHalf(p[0], k.r); p[1] = blendHalf(p[1], k.g);
-                    p[2] = blendHalf(p[2], k.b); p[3] = blendHalf(p[3], k.a);
-                    ++count[(size_t)py * S + px];
-                }
-        }
+        for (int t = 0; t < TRIS; ++t)
+            eachPixel(t, [&](size_t at) {
+                int *p = &img[at * 4];
+                const RGBA &k = cols[(size_t)t];
+                p[0] = blendHalf(p[0], k.r); p[1] = blendHalf(p[1], k.g);
+                p[2] = blendHalf(p[2], k.b); p[3] = blendHalf(p[3], k.a);
+                ++count[at];
+            });
         covered = 0;
         maxOverlap = 0;
         for (int n : count) { if (n) ++covered; maxOverlap = std::max(maxOverlap, n); }
@@ -1266,9 +1333,495 @@ struct FetchBlendOrder : Scenario {
     }
 };
 
+// ----------------------------------------------------------------------------
+// G. fetch_order_mixed
+// ----------------------------------------------------------------------------
+
+// Draws that read the framebuffer and a shape that does not, in turns in one pass. A driver may stop ordering overlapping triangles for the
+// shape; then the draws before it must be done, and the next reading draw must see all of it. The reading draws between are small, because
+// each layer halves what a mistake before it leaves behind.
+struct FetchOrderMixed : FetchBlendOrder {
+    static constexpr int W = 1080, H = 2392, X = 200, Y = 900, SHAPE = 100, FEW = 4, TURNS = 3;  // as large as a screen, drawn in S x S of it
+    id<MTLBuffer> ones, linBuf;
+    id<MTLTexture> targets[2];
+
+    const char *name() const override { return "fetch_order_mixed"; }
+    const char *desc() const override {
+        return "1080x2392 BGRA8, private and linear; one pass: 256 triangles with out = fb*0.5 + c*0.5, then 3 times a shape of 100 overlapping "
+               "triangles that add 1/255 by fixed-function blending and 4 more reading triangles; must equal submission order";
+    }
+    void setup(Ctx &c) override {
+        FetchBlendOrder::setup(c);
+        ones = makeBuffer(c, sizeof(RGBA) * TRIS);
+        for (int t = 0; t < TRIS; ++t) ((RGBA *)ones.contents)[t] = RGBA{1 / 255.f, 1 / 255.f, 1 / 255.f, 1 / 255.f};
+        const size_t align = linearAlignment(c), bpr = ((size_t)W * 4 + align - 1) / align * align;
+        linBuf = makeBuffer(c, bpr * H);
+        targets[0] = makeTexture(c, MTLPixelFormatBGRA8Unorm, W, H, MTLTextureUsageRenderTarget);
+        targets[1] = makeLinearTexture(linBuf, W, H, 0, bpr);
+    }
+    void run(Ctx &c, const Config &, Result &r) override {
+        long long covered = 0;
+        int maxOverlap = 0;
+        std::vector<int> ref = reference(covered, maxOverlap);
+        for (int turn = 0; turn < TURNS; ++turn) {
+            for (int t = 0; t < SHAPE; ++t) eachPixel(t, [&](size_t at) { for (int i = 0; i < 4; ++i) ref[at * 4 + i] = std::min(ref[at * 4 + i] + 1, 255); });
+            for (int t = turn * FEW; t < (turn + 1) * FEW; ++t)
+                eachPixel(t, [&](size_t at) {
+                    int *p = &ref[at * 4];
+                    const RGBA &k = cols[(size_t)t];
+                    p[0] = blendHalf(p[0], k.r); p[1] = blendHalf(p[1], k.g); p[2] = blendHalf(p[2], k.b); p[3] = blendHalf(p[3], k.a);
+                });
+        }
+        const float invHalf[2] = {2.f / S, 2.f / S};
+        r.pass = true;
+        for (int side = 0; side < 2; ++side) {
+            JV perRep = JV::array(), gpuMs = JV::array();
+            long long worst = 0;
+            int maxErr = 0;
+            double least = 1e9;
+            for (int rep = 0; rep < REPS; ++rep) {
+                id<MTLCommandBuffer> cb = [c.q commandBuffer];
+                id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:colorPass(targets[side], MTLLoadActionClear, MTLStoreActionStore, clear)];
+                [e setViewport:MTLViewport{(double)X, (double)Y, (double)S, (double)S, 0, 1}];
+                [e setVertexBuffer:posBuf offset:0 atIndex:0];
+                [e setVertexBytes:invHalf length:sizeof invHalf atIndex:2];
+                auto draw = [&](bool reads, int from, int n) {
+                    [e setRenderPipelineState:reads ? c.pOrder : c.pOrderAdd];
+                    [e setVertexBuffer:reads ? colBuf : ones offset:0 atIndex:1];
+                    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:(NSUInteger)from * 3 vertexCount:(NSUInteger)n * 3];
+                };
+                draw(true, 0, TRIS);
+                for (int turn = 0; turn < TURNS; ++turn) { draw(false, 0, SHAPE); draw(true, turn * FEW, FEW); }
+                [e endEncoding];
+                id<MTLCommandBuffer> copy = [c.q commandBuffer];  // apart, so that the time is the pass alone
+                blitTextureToBuffer(copy, targets[side], MTLOriginMake(X, Y, 0), MTLSizeMake(S, S, 1), readback, 0, S * 4);
+                [cb commit];
+                submitWait(copy, "fetch_order_mixed");
+                checkCompleted(cb, "fetch_order_mixed");
+                const double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000;
+                gpuMs.push(JV::num(ms));
+                least = std::min(least, ms);
+                Cmp cmp;
+                const uint8_t *px = (const uint8_t *)readback.contents;
+                for (int i = 0; i < S * S; ++i) { int got[4]; loadBGRA(px + i * 4, got); cmp.add(got, &ref[(size_t)i * 4], 2); }
+                perRep.push(JV::integer(cmp.wrong));
+                worst = std::max(worst, cmp.wrong);
+                maxErr = std::max(maxErr, cmp.maxErr);
+            }
+            r.pass = r.pass && worst == 0;
+            r.correctness.set(side ? "linear" : "private", JV::object().set("wrong_pixels", JV::integer(worst)).set("wrong_pixels_per_rep", perRep)
+                                                               .set("max_abs_err", JV::integer(maxErr)).set("gpu_ms", gpuMs));
+            r.verdict += std::string(side ? "; linear: " : "private: ") + "wrong " + fmtCount(worst, (long long)S * S) + " px, max_err " +
+                         std::to_string(maxErr) + ", " + std::to_string(least) + " ms at best";
+        }
+        r.correctness.set("reps", JV::integer(REPS)).set("tolerance", JV::integer(2));
+    }
+};
+
 // ============================================================================
 // Output
 // ============================================================================
+
+// ----------------------------------------------------------------------------
+// H. compositor_*: a home-screen-like frame, with the screen buffer linear or compressed
+// ----------------------------------------------------------------------------
+
+constexpr int kScreenW = 1080, kScreenH = 2392;
+constexpr size_t kScreenBpr = 4352;  // 1080 * 4 rounded up to 64 bytes
+
+struct SharedSurface {
+    IOSurfaceRef s = nullptr;
+    id<MTLTexture> tex;
+    ~SharedSurface() { tex = nil; if (s) CFRelease(s); }
+    void create(Ctx &c, int w, int h, size_t bpr, MTLTextureUsage usage) {
+        if (s) return;
+        NSDictionary *props = @{
+            (__bridge NSString *)kIOSurfaceWidth : @(w), (__bridge NSString *)kIOSurfaceHeight : @(h),
+            (__bridge NSString *)kIOSurfaceBytesPerElement : @4, (__bridge NSString *)kIOSurfaceBytesPerRow : @(bpr),
+            (__bridge NSString *)kIOSurfacePixelFormat : @(0x42475241u),  // 'BGRA'
+            (__bridge NSString *)kIOSurfaceCacheMode : @(0x400),          // kIOMapWriteCombineCache, as display buffers use
+        };
+        s = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        if (!s) fail("IOSurfaceCreate");
+        tex = wrap(c, usage);
+    }
+    id<MTLTexture> wrap(Ctx &c, MTLTextureUsage usage) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:IOSurfaceGetWidth(s)
+                                                                                     height:IOSurfaceGetHeight(s)
+                                                                                  mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        td.usage = usage;
+        id<MTLTexture> t = [c.dev newTextureWithDescriptor:td iosurface:s plane:0];
+        if (!t) fail("newTextureWithDescriptor:iosurface:plane: returned nil");
+        return t;
+    }
+    void write(const std::function<void(uint8_t *, size_t)> &fn) {
+        if (IOSurfaceLock(s, 0, nullptr) != 0) fail("IOSurfaceLock");
+        fn((uint8_t *)IOSurfaceGetBaseAddress(s), IOSurfaceGetBytesPerRow(s));
+        IOSurfaceUnlock(s, 0, nullptr);
+    }
+    std::vector<uint8_t> read() {
+        const size_t w = IOSurfaceGetWidth(s) * 4, h = IOSurfaceGetHeight(s);
+        std::vector<uint8_t> out(w * h);
+        if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, nullptr) != 0) fail("IOSurfaceLock");
+        const uint8_t *p = (const uint8_t *)IOSurfaceGetBaseAddress(s);
+        for (size_t y = 0; y < h; ++y) memcpy(&out[y * w], p + y * IOSurfaceGetBytesPerRow(s), w);
+        IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, nullptr);
+        return out;
+    }
+};
+
+struct Quad { float rect[4], uv[4], tint[4], invHalf[2], radius, mixTint; };
+
+// Pictures and draw list of one frame, shared by all compositor scenarios.
+struct CompositorScene {
+    static constexpr int ATLAS = 1024, CELL = 256, GW = 540, GH = 480;  // GW x GH: half of a 1080 x 960 glass region
+    struct GlassBlur { float step[2], uvOrg[2], uvScale[2]; };
+    SharedSurface wall, atlas;      // linear, as layer contents are
+    id<MTLTexture> glass[2];        // private
+    id<MTLTexture> plain;           // private, the reference picture is drawn here and read back
+    id<MTLBuffer> readback;
+    std::vector<uint8_t> reference;
+
+    static float lattice(int x, int y, int seed) { return (float)(hash32((uint32_t)(y * 8191 + x) + (uint32_t)seed * 0x9e3779b9u) & 1023u) / 1023.f; }
+    static float noise(float x, float y, int seed) {
+        const int xi = (int)x, yi = (int)y;
+        float fx = x - (float)xi, fy = y - (float)yi;
+        fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+        const float a = lattice(xi, yi, seed), b = lattice(xi + 1, yi, seed);
+        const float d = lattice(xi, yi + 1, seed), e = lattice(xi + 1, yi + 1, seed);
+        return (a + (b - a) * fx) * (1 - fy) + (d + (e - d) * fx) * fy;
+    }
+    // A stand-in for a photo: a gradient, soft shapes, texture down to 3 pixels and +-2 steps of sensor grain.
+    static void photo(int x, int y, uint8_t *px) {
+        const float g = (float)y / kScreenH;
+        float v = 0, amp = 0.5f, period = 420;
+        for (int o = 0; o < 6; ++o, amp *= 0.55f, period *= 0.4f) v += amp * (noise((float)x / period, (float)y / period, o) - 0.5f);
+        const uint32_t h = hash32((uint32_t)(y * kScreenW + x));
+        const float base[3] = {0.75f - 0.45f * g, 0.45f + 0.1f * g, 0.35f + 0.35f * g};  // b, g, r
+        for (int ch = 0; ch < 3; ++ch) {
+            const int grain = (int)((h >> (8 * ch)) % 5u) - 2;
+            px[ch] = (uint8_t)std::clamp((int)((base[ch] + v * (0.7f + 0.2f * (float)ch)) * 255.f) + grain, 0, 255);
+        }
+        px[3] = 255;
+    }
+    static void icon(int x, int y, uint8_t *px) {
+        const int cx = x / CELL, cy = y / CELL;
+        const uint32_t h = hash32((uint32_t)(cy * 4 + cx) + 77u);
+        const float u = (float)(x % CELL) / CELL, v = (float)(y % CELL) / CELL;
+        const bool glyph = std::hypot(u - 0.5f, v - 0.5f) < 0.28f && ((x % CELL) / 24 + (y % CELL) / 40) % 3 != 0;
+        for (int ch = 0; ch < 3; ++ch) {
+            const float top = (float)((h >> (8 * ch)) & 255u) / 255.f;
+            px[ch] = glyph ? (uint8_t)(245 - 20 * v) : (uint8_t)(255.f * (top * (1 - v) + (0.25f + 0.5f * top) * v));
+        }
+        px[3] = 255;
+    }
+    void setup(Ctx &c) {
+        if (plain) return;
+        wall.create(c, kScreenW, kScreenH, kScreenBpr, MTLTextureUsageShaderRead);
+        atlas.create(c, ATLAS, ATLAS, ATLAS * 4, MTLTextureUsageShaderRead);
+        wall.write([](uint8_t *p, size_t bpr) {
+            std::vector<uint8_t> row(kScreenW * 4);  // write-combined memory: write whole rows
+            for (int y = 0; y < kScreenH; ++y) {
+                for (int x = 0; x < kScreenW; ++x) photo(x, y, &row[(size_t)x * 4]);
+                memcpy(p + (size_t)y * bpr, row.data(), row.size());
+            }
+        });
+        atlas.write([](uint8_t *p, size_t bpr) {
+            std::vector<uint8_t> row(ATLAS * 4);
+            for (int y = 0; y < ATLAS; ++y) {
+                for (int x = 0; x < ATLAS; ++x) icon(x, y, &row[(size_t)x * 4]);
+                memcpy(p + (size_t)y * bpr, row.data(), row.size());
+            }
+        });
+        const MTLTextureUsage rw = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        for (auto &t : glass) t = makeTexture(c, MTLPixelFormatBGRA8Unorm, GW, GH, rw);
+        plain = makeTexture(c, MTLPixelFormatBGRA8Unorm, kScreenW, kScreenH, rw);
+        readback = makeBuffer(c, (size_t)kScreenW * kScreenH * 4);
+    }
+    void quad(id<MTLRenderCommandEncoder> e, id<MTLTexture> t, float x, float y, float w, float h, float radius,
+              float u, float v, float uw, float vh, RGBA tint, float mixTint = 0) {
+        Quad q = {{x, y, w, h}, {u, v, uw, vh}, {tint.r, tint.g, tint.b, tint.a}, {2.f / kScreenW, 2.f / kScreenH}, radius, mixTint};
+        [e setFragmentTexture:t atIndex:0];
+        [e setVertexBytes:&q length:sizeof q atIndex:0];
+        [e setFragmentBytes:&q length:sizeof q atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    }
+    void icons(id<MTLRenderCommandEncoder> e, int first, int count, float y0) {
+        const RGBA one{1, 1, 1, 1}, label{0.9f, 0.9f, 0.9f, 0.9f};
+        for (int i = 0; i < count; ++i) {
+            const int k = first + i;
+            const float x = 72.f + 252.f * (float)(i % 4), y = y0 + 290.f * (float)(i / 4);
+            quad(e, atlas.tex, x, y, 180, 180, 40, (float)(k % 4) / 4, (float)(k / 4 % 4) / 4, 0.25f, 0.25f, one);
+            quad(e, atlas.tex, x + 30, y + 200, 120, 26, 3, 0, 0, 0.02f, 0.02f, label, 1);
+        }
+    }
+    id<MTLRenderCommandEncoder> screenPass(Ctx &c, id<MTLCommandBuffer> cb, id<MTLTexture> target, MTLLoadAction load) {
+        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:colorPass(target, load, MTLStoreActionStore)];
+        [e setRenderPipelineState:c.pQuad];
+        return e;
+    }
+    // Reads 1080 x 960 pixels of the screen buffer from row y0 into glass[1], half size and blurred both ways.
+    void capture(Ctx &c, id<MTLCommandBuffer> cb, id<MTLTexture> target, float y0) {
+        const GlassBlur p[2] = {{{2.f / kScreenW, 0}, {0, y0 / kScreenH}, {2.f / kScreenW, 2.f / kScreenH}},
+                                {{0, 1.5f / GH}, {0, 0}, {1.f / GW, 1.f / GH}}};
+        for (int i = 0; i < 2; ++i) {
+            id<MTLRenderCommandEncoder> e =
+                [cb renderCommandEncoderWithDescriptor:colorPass(glass[i], MTLLoadActionDontCare, MTLStoreActionStore)];
+            [e setRenderPipelineState:c.pGlassBlur];
+            [e setFragmentTexture:(i == 0 ? target : glass[0]) atIndex:0];
+            [e setFragmentBytes:&p[i] length:sizeof p[i] atIndex:0];
+            drawFullScreen(e);
+            [e endEncoding];
+        }
+    }
+    // 5 passes into the screen buffer and 4 small ones, about 100 draws: the shape measured for one backboardd job.
+    void encode(Ctx &c, id<MTLCommandBuffer> cb, id<MTLTexture> target) {
+        const RGBA one{1, 1, 1, 1};
+        id<MTLRenderCommandEncoder> e = screenPass(c, cb, target, MTLLoadActionDontCare);
+        quad(e, wall.tex, 0, 0, kScreenW, kScreenH, 0, 0, 0, 1, 1, one);
+        icons(e, 0, 24, 200);
+        [e endEncoding];
+        capture(c, cb, target, 1400);
+        e = screenPass(c, cb, target, MTLLoadActionLoad);
+        quad(e, glass[1], 0, 1400, kScreenW, 960, 80, 0, 0, 1, 1, RGBA{0.85f, 0.85f, 0.85f, 1});
+        icons(e, 5, 12, 1460);
+        [e endEncoding];
+        e = screenPass(c, cb, target, MTLLoadActionLoad);  // a second picture sliding in, half transparent
+        quad(e, wall.tex, 0, 300, kScreenW, 1500, 60, 0, 0.2f, 1, 0.627f, RGBA{0.5f, 0.5f, 0.5f, 0.5f});
+        icons(e, 9, 8, 420);
+        [e endEncoding];
+        capture(c, cb, target, 0);
+        e = screenPass(c, cb, target, MTLLoadActionLoad);
+        quad(e, glass[1], 0, 0, kScreenW, 960, 80, 0, 0, 1, 1, RGBA{0.9f, 0.9f, 0.9f, 1});
+        icons(e, 2, 4, 120);
+        [e endEncoding];
+        e = screenPass(c, cb, target, MTLLoadActionLoad);  // full-screen dimming, then the status row
+        quad(e, wall.tex, 0, 0, kScreenW, kScreenH, 0, 0, 0, 0.01f, 0.01f, RGBA{0, 0, 0, 0.25f}, 1);
+        for (int i = 0; i < 6; ++i) quad(e, atlas.tex, 60.f + 160.f * (float)i, 50, 90, 40, 8, 0, 0, 0.02f, 0.02f, one, 1);
+        [e endEncoding];
+    }
+    std::vector<uint8_t> readTexture(Ctx &c, id<MTLTexture> t) {
+        id<MTLCommandBuffer> cb = [c.q commandBuffer];
+        blitTextureToBuffer(cb, t, MTLOriginMake(0, 0, 0), MTLSizeMake(kScreenW, kScreenH, 1), readback, 0, kScreenW * 4);
+        submitWait(cb, "readback");
+        const uint8_t *p = (const uint8_t *)readback.contents;
+        return std::vector<uint8_t>(p, p + (size_t)kScreenW * kScreenH * 4);
+    }
+    const std::vector<uint8_t> &ref(Ctx &c) {
+        if (reference.empty()) {
+            id<MTLCommandBuffer> cb = [c.q commandBuffer];
+            encode(c, cb, plain);
+            submitWait(cb, "reference frame");
+            reference = readTexture(c, plain);
+        }
+        return reference;
+    }
+};
+
+CompositorScene g_scene;
+SharedSurface g_screen;  // the linear screen buffer, one for all scenarios
+
+// Compares whole screens; also fails on a nearly empty picture, which two equally broken paths could agree on.
+void compareScreens(Result &r, const std::vector<uint8_t> &got, const std::vector<uint8_t> &want, int tol) {
+    Cmp cmp;
+    std::vector<bool> seen(1u << 15);
+    for (size_t i = 0; i < want.size(); i += 4) {
+        int g[4], w[4];
+        loadBGRA(&got[i], g);
+        loadBGRA(&want[i], w);
+        cmp.add(g, w, tol);
+        seen[(size_t)((g[0] >> 3) << 10 | (g[1] >> 3) << 5 | g[2] >> 3)] = true;
+    }
+    const long long colours = std::count(seen.begin(), seen.end(), true);
+    r.pass = cmp.wrong == 0 && colours > 200;
+    r.correctness.set("checked_pixels", JV::integer(cmp.checked)).set("wrong_pixels", JV::integer(cmp.wrong))
+        .set("exact_mismatch_pixels", JV::integer(cmp.exactMismatch)).set("max_abs_err", JV::integer(cmp.maxErr))
+        .set("tolerance", JV::integer(tol)).set("coarse_colours", JV::integer(colours));
+    r.verdict = "wrong " + fmtCount(cmp.wrong, cmp.checked) + " px, max_err " + std::to_string(cmp.maxErr) + ", " +
+                std::to_string(colours) + " colours";
+}
+
+struct Compositor : Scenario {
+    enum Mode { Linear, Compressed, CompressedCopy, CopyFull, CopyPart };
+    static constexpr int PART_Y = 1600, PART_H = 600;  // a quarter of the screen
+    const Mode mode;
+    id<MTLTexture> own;  // private, so compressed when the driver compresses render targets
+    explicit Compositor(Mode m) : mode(m) {}
+    const char *name() const override {
+        switch (mode) {
+        case Linear: return "compositor_linear";
+        case Compressed: return "compositor_ubwc";
+        case CompressedCopy: return "compositor_ubwc_copy";
+        case CopyFull: return "compositor_copy_full";
+        default: return "compositor_copy_part";
+        }
+    }
+    const char *desc() const override {
+        switch (mode) {
+        case Linear: return "home-screen-like frame, 1080x2392: 5 load/store passes, 2 blurred captures, ~110 draws, drawn "
+                            "directly into a linear shared IOSurface";
+        case Compressed: return "the same frame drawn into a private (compressed) texture";
+        case CompressedCopy: return "the same frame drawn into a private texture, then copied whole to the linear IOSurface";
+        case CopyFull: return "only the copy: private 1080x2392 texture to the linear IOSurface";
+        default: return "only the copy, 1080x600 of the 1080x2392 pixels";
+        }
+    }
+    void setup(Ctx &c) override {
+        g_scene.setup(c);
+        g_screen.create(c, kScreenW, kScreenH, kScreenBpr, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        if (mode != Linear)
+            own = makeTexture(c, MTLPixelFormatBGRA8Unorm, kScreenW, kScreenH,
+                              MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    }
+    void copy(id<MTLCommandBuffer> cb, int y, int h) {
+        id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        [b copyFromTexture:own sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, (NSUInteger)y, 0)
+                sourceSize:MTLSizeMake(kScreenW, (NSUInteger)h, 1) toTexture:g_screen.tex destinationSlice:0
+          destinationLevel:0 destinationOrigin:MTLOriginMake(0, (NSUInteger)y, 0)];
+        [b endEncoding];
+    }
+    void run(Ctx &c, const Config &cfg, Result &r) override {
+        const std::vector<uint8_t> &want = g_scene.ref(c);
+        if (mode == CopyFull || mode == CopyPart) {
+            id<MTLCommandBuffer> cb = [c.q commandBuffer];
+            g_scene.encode(c, cb, own);
+            copy(cb, 0, kScreenH);
+            submitWait(cb, "frame to copy");
+        }
+        r.timed = true;
+        r.samples = runTimed(c, cfg, [&](id<MTLCommandBuffer> cb) {
+            if (mode == CopyFull) return copy(cb, 0, kScreenH);
+            if (mode == CopyPart) return copy(cb, PART_Y, PART_H);
+            g_scene.encode(c, cb, mode == Linear ? g_screen.tex : own);
+            if (mode == CompressedCopy) copy(cb, 0, kScreenH);
+        });
+        compareScreens(r, mode == Compressed ? g_scene.readTexture(c, own) : g_screen.read(), want, 1);
+    }
+};
+
+// Not timed: what every reader of a shared screen buffer relies on, whatever the driver does with it in between.
+struct SharedSurfaceRules : Scenario {
+    const char *name() const override { return "shared_surface_rules"; }
+    const char *desc() const override {
+        return "1080x2392 shared IOSurface: partial redraws with a scissor, a CPU write between frames, a blit into it, a "
+               "second texture on the same surface and a signalled event; the CPU reads the surface after each step";
+    }
+    SharedSurface surf;
+    id<MTLTexture> reader;
+    id<MTLBuffer> pixels;
+    id<MTLSharedEvent> event;
+    void setup(Ctx &c) override {
+        g_scene.setup(c);
+        surf.create(c, kScreenW, kScreenH, kScreenBpr, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        reader = surf.wrap(c, MTLTextureUsageShaderRead);
+        pixels = makeBuffer(c, 200 * 100 * 4);
+        event = [c.dev newSharedEvent];
+        if (!event) fail("newSharedEvent");
+    }
+    void fill(std::vector<uint8_t> &img, int x, int y, int w, int h, const uint8_t bgra[4]) {
+        for (int j = y; j < y + h; ++j)
+            for (int i = x; i < x + w; ++i) memcpy(&img[((size_t)j * kScreenW + (size_t)i) * 4], bgra, 4);
+    }
+    void rect(Ctx &c, id<MTLCommandBuffer> cb, int x, int y, int w, int h, RGBA col) {
+        id<MTLRenderCommandEncoder> e =
+            [cb renderCommandEncoderWithDescriptor:colorPass(surf.tex, MTLLoadActionLoad, MTLStoreActionStore)];
+        [e setRenderPipelineState:c.pOpaque];
+        [e setScissorRect:MTLScissorRect{(NSUInteger)x, (NSUInteger)y, (NSUInteger)w, (NSUInteger)h}];
+        [e setFragmentBytes:&col length:sizeof col atIndex:0];
+        drawFullScreen(e);
+        [e endEncoding];
+    }
+    void run(Ctx &c, const Config &, Result &r) override {
+        JV steps = JV::array();
+        std::string bad;
+        long long wrongAll = 0;
+        std::vector<uint8_t> want((size_t)kScreenW * kScreenH * 4);
+        auto check = [&](const char *step) {
+            const std::vector<uint8_t> got = surf.read();
+            long long wrong = 0;
+            for (size_t i = 0; i < want.size(); i += 4) wrong += memcmp(&got[i], &want[i], 4) != 0;
+            steps.push(JV::object().set("step", JV::str(step)).set("wrong_pixels", JV::integer(wrong)));
+            wrongAll += wrong;
+            if (wrong && bad.empty()) bad = step;
+        };
+        const uint8_t red[4] = {0, 0, 255, 255}, green[4] = {0, 255, 0, 255}, blue[4] = {255, 0, 0, 255}, white[4] = {255, 255, 255, 255};
+        // 1. The CPU paints a picture, the GPU changes an odd-sized rectangle: the rest must survive.
+        surf.write([&](uint8_t *p, size_t bpr) {
+            for (int y = 0; y < kScreenH; ++y)
+                for (int x = 0; x < kScreenW; ++x) CompositorScene::photo(x, y, &want[((size_t)y * kScreenW + (size_t)x) * 4]);
+            for (int y = 0; y < kScreenH; ++y) memcpy(p + (size_t)y * bpr, &want[(size_t)y * kScreenW * 4], kScreenW * 4);
+        });
+        id<MTLCommandBuffer> cb = [c.q commandBuffer];
+        rect(c, cb, 333, 777, 101, 57, RGBA{1, 0, 0, 1});
+        submitWait(cb, "partial redraw");
+        fill(want, 333, 777, 101, 57, red);
+        check("partial redraw over a CPU picture");
+        // 2. Two command buffers, three passes, rectangles far apart and at the last row and column.
+        id<MTLCommandBuffer> a = [c.q commandBuffer], b = [c.q commandBuffer];
+        rect(c, a, 0, 0, 3, 5, RGBA{0, 1, 0, 1});
+        rect(c, a, kScreenW - 7, kScreenH - 9, 7, 9, RGBA{0, 0, 1, 1});
+        rect(c, b, 500, 1200, 64, 64, RGBA{0, 1, 0, 1});
+        [a commit];
+        submitWait(b, "second command buffer");
+        checkCompleted(a, "first command buffer");
+        fill(want, 0, 0, 3, 5, green);
+        fill(want, kScreenW - 7, kScreenH - 9, 7, 9, blue);
+        fill(want, 500, 1200, 64, 64, green);
+        check("distant rectangles in two command buffers");
+        // 3. The CPU writes again; the next partial redraw must not bring back the older picture.
+        surf.write([&](uint8_t *p, size_t bpr) {
+            for (int y = 100; y < 160; ++y)
+                for (int x = 40; x < 440; ++x) memcpy(p + (size_t)y * bpr + (size_t)x * 4, white, 4);
+        });
+        fill(want, 40, 100, 400, 60, white);
+        cb = [c.q commandBuffer];
+        rect(c, cb, 40, 130, 100, 100, RGBA{0, 0, 1, 1});
+        submitWait(cb, "redraw after CPU write");
+        fill(want, 40, 130, 100, 100, blue);
+        check("partial redraw after a CPU write");
+        // 4. A blit into the surface, then a draw that samples it through a second texture in the same command buffer.
+        uint8_t *px = (uint8_t *)pixels.contents;
+        for (int i = 0; i < 200 * 100; ++i) memcpy(px + (size_t)i * 4, green, 4);
+        cb = [c.q commandBuffer];
+        blitBufferToTexture(cb, pixels, 200 * 4, surf.tex, MTLOriginMake(601, 303, 0), MTLSizeMake(200, 100, 1));
+        id<MTLRenderCommandEncoder> e =
+            [cb renderCommandEncoderWithDescriptor:colorPass(g_scene.glass[0], MTLLoadActionDontCare, MTLStoreActionStore)];
+        const CompositorScene::GlassBlur one = {{0, 0}, {650.f / kScreenW, 350.f / kScreenH}, {0, 0}};
+        [e setRenderPipelineState:c.pGlassBlur];
+        [e setFragmentTexture:reader atIndex:0];
+        [e setFragmentBytes:&one length:sizeof one atIndex:0];
+        drawFullScreen(e);
+        [e endEncoding];
+        id<MTLBuffer> out = g_scene.readback;
+        blitTextureToBuffer(cb, g_scene.glass[0], MTLOriginMake(0, 0, 0), MTLSizeMake(1, 1, 1), out, 0, 256);
+        submitWait(cb, "blit and sample");
+        fill(want, 601, 303, 200, 100, green);
+        check("blit into the surface");
+        const uint8_t *s = (const uint8_t *)out.contents;
+        const bool sampled = s[0] < 8 && s[1] > 240 && s[2] < 8;
+        if (!sampled) { ++wrongAll; if (bad.empty()) bad = "second texture reads this command buffer's picture"; }
+        // 5. An event signalled inside the command buffer: the picture must be there when it arrives, not only at the end.
+        cb = [c.q commandBuffer];
+        rect(c, cb, 700, 2000, 300, 300, RGBA{1, 0, 0, 1});
+        const uint64_t value = event.signaledValue + 1;
+        [cb encodeSignalEvent:event value:value];
+        for (int i = 0; i < 12; ++i) g_scene.capture(c, cb, g_scene.plain, 0);  // work that keeps the command buffer running
+        [cb commit];
+        const uint64_t t0 = mach_absolute_time();
+        while (event.signaledValue < value && (double)(mach_absolute_time() - t0) * g_tick_ms < 2000) {}
+        const bool early = cb.status != MTLCommandBufferStatusCompleted;
+        fill(want, 700, 2000, 300, 300, red);
+        check("picture complete at the signalled event");
+        [cb waitUntilCompleted];
+        checkCompleted(cb, "signalled command buffer");
+        r.pass = wrongAll == 0;
+        r.correctness.set("steps", steps).set("second_texture_ok", JV::boolean(sampled))
+            .set("event_before_completion", JV::boolean(early)).set("wrong_pixels", JV::integer(wrongAll));
+        r.verdict = r.pass ? "all 6 rules hold" : "first broken rule: " + bad;
+    }
+};
 
 JV resultJson(const Result &r) {
     JV j = JV::object();
@@ -1334,7 +1887,9 @@ void usage(FILE *f) {
             "  --only LIST  comma-separated scenario names\n"
             "  --json PATH  write the JSON document to PATH instead of stdout\n"
             "scenarios: pass_fusion_plain_1k fetch_blend_heavy blur_chain_offscreen pass_fusion_matrix\n"
-            "           optc_boundary_sentinel optc_rt_sentinel fetch_blend_order\n"
+            "           optc_boundary_sentinel optc_rt_sentinel fetch_blend_order fetch_order_mixed\n"
+            "           compositor_linear compositor_ubwc compositor_ubwc_copy compositor_copy_full compositor_copy_part\n"
+            "           shared_surface_rules\n"
             "Human summary goes to stderr. Exit status: 0 all pass, 1 a check failed/errored, 2 usage, 3 no device.\n");
 }
 
@@ -1382,6 +1937,11 @@ int main(int argc, char **argv) {
         all.emplace_back(new OptcSentinel(false));
         all.emplace_back(new OptcSentinel(true));
         all.emplace_back(new FetchBlendOrder);
+        all.emplace_back(new FetchOrderMixed);
+        for (auto m : {Compositor::Linear, Compositor::Compressed, Compositor::CompressedCopy, Compositor::CopyFull,
+                       Compositor::CopyPart})
+            all.emplace_back(new Compositor(m));
+        all.emplace_back(new SharedSurfaceRules);
         for (const std::string &n : cfg.only) {
             bool known = std::any_of(all.begin(), all.end(), [&](const auto &s) { return n == s->name(); });
             if (!known) { fprintf(stderr, "unknown scenario %s\n", n.c_str()); usage(stderr); return 2; }

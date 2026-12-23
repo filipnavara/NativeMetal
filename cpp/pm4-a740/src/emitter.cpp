@@ -83,6 +83,11 @@ std::atomic<uint64_t> g_pm4_sysmem_emitted{0};
 std::atomic<uint64_t> g_pm4_a740_high_tile_demoted{0};
 std::atomic<uint64_t> g_pm4_msaa_gmem_emitted{0};
 std::atomic<uint64_t> g_pm4_empty_pass_elided{0};
+std::atomic<uint64_t> g_pm4_removed_draw_flips{0};
+
+bool is_removed_draw(const NmCommandRecord &c) {
+    return c.opcode == NM_CMD_NOP && c.inline_args[0] == NM_NOP_REMOVED_DRAW;
+}
 
 void atomic_update_max(std::atomic<uint64_t> &slot, uint64_t val) {
     uint64_t cur = slot.load(std::memory_order_relaxed);
@@ -288,6 +293,27 @@ static uint8_t pass_color_mask(const RenderPass &rp) {
     return mask;
 }
 
+// nm_pm4_a740_set_base0_handler.
+std::atomic<NmPm4Base0Handler> g_base0{nullptr};
+
+// The color outputs a bound pipeline turns on, as emit_render_pipeline_state decides it (SP_PS_OUTPUT_MASK). *dual: output 1 is on as the
+// second source of color 0's blending.
+static uint8_t pipeline_outputs(const NmRenderPipelinePayload &pl, const NmRenderPipelineMrtExtPayload *mrt,
+                                const NmRenderPipelineLinkageExtPayload *link, const NmRenderPipelineExt2Payload *ext2, bool *dual) {
+    const uint32_t constant = ext2 ? ext2->reserved0 : 0u;
+    uint8_t on = 0u;
+    *dual = false;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const bool written = (mrt ? mrt->mrts[i].ps_output_regid : i ? 0xFCu : pl.ps_output_regid & 0xFFu) != 0xFCu || ((constant >> (i * 4u)) & 0xFu) != 0u;
+        const bool active = mrt ? i < mrt->mrt_count && mrt->mrts[i].pixel_format != NM_FMT_NONE : i == 0u && pl.mrt0_format != NM_FMT_NONE;
+        const bool second = i == 1u && !active && link && (link->flags & NM_LINK_FLAG_DUAL_SRC_BLEND) != 0u;
+        if (!written || (!active && !second)) continue;
+        on |= static_cast<uint8_t>(1u << i);
+        if (second) *dual = true;
+    }
+    return on;
+}
+
 NmEmitStatus emit_fb_probe_ts(IbWriter &writer, uint32_t &slot_out) {
     slot_out = UINT32_MAX;
     if (prof_is_armed() ||
@@ -316,6 +342,35 @@ NmEmitStatus emit_fb_probe_ts(IbWriter &writer, uint32_t &slot_out) {
     slot_out = slot;
     return NM_EMIT_OK;
 }
+
+// gen8 (Adreno 810): order the overlapping primitives of every draw that reads the framebuffer, in SYSMEM and in GMEM.
+// NATIVE_METAL_A810_FB_ORDER=0 goes back to the A740 rule (FLUSH_PER_OVERLAP, UBWC SYSMEM passes only).
+bool gen8_fb_order() {
+    if constexpr (!IbWriter::kGen8) return false;
+    static const bool on = []() {
+        const char *e = getenv("NATIVE_METAL_A810_FB_ORDER");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
+// gen8: let GRAS order the framebuffer-fetch draws of a pass instead of draining the GPU before each of them. The first
+// barrier of a pass stays (the draws before it ran unordered); from then on the pass keeps FLUSH_PER_OVERLAP_AND_OVERWRITE,
+// which waits only where primitives overlap, as Mesa does for rasterization-order attachment access (tu_pipeline.cc
+// tu6_emit_prim_mode_sysmem: no barrier between such draws). NATIVE_METAL_A810_FB_BARRIERS=1 emits every barrier again.
+bool gen8_fb_skip_barriers() {
+    if constexpr (!IbWriter::kGen8) return false;
+    static const bool every = []() {
+        const char *e = getenv("NATIVE_METAL_A810_FB_BARRIERS");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return !every && gen8_fb_order();
+}
+
+// gen8: draws of this many vertices and more that do not read the framebuffer run without that ordering, 0: none. Set by
+// nm_pm4_a740_set_loose_shapes. A shape of many triangles that overlap each other waits for each of them otherwise.
+std::atomic<uint32_t> g_loose_shapes{0u};
+std::atomic<uint64_t> g_loosened_shapes{0u};
 
 // NATIVE_METAL_PROFILE_CTRS=1: snapshot A7xx SP/TP/UCHE perf counters next to every pass
 // profiling timestamp (same raw countables as Qualcomm's AGI/gpudataproducer derived metrics,
@@ -1046,7 +1101,7 @@ struct B2tA2dPlan {
     uint32_t eff_origin_x = 0u;
     uint32_t eff_copy_w = 0u;
     uint32_t start_offset_texels = 0u;
-    uint64_t src_va_aligned = 0ULL;
+    uint64_t src_va = 0ULL;
     enum a6xx_format copy_hw_fmt = FMT6_NONE;
     enum a6xx_2d_ifmt raw_ifmt = R2D_UNORM8;
     enum a6xx_format sp_fmt = FMT6_NONE;
@@ -1054,6 +1109,18 @@ struct B2tA2dPlan {
     bool sp_half_precision = false;
     enum a3xx_color_swap fmt_swap = WZYX;
 };
+
+// Where an A6XX_TEX_IMG_BUFFER source starts. A7XX takes a 64-byte aligned base and an offset in texels; gen8 has no such offset and takes the
+// address as it is (Mesa Turnip, r2d_src_buffer_unaligned).
+void set_unaligned_src(B2tA2dPlan &out, uint64_t va, uint32_t texel_bytes) {
+    if constexpr (NM_PM4_CHIP >= A8XX) {
+        out.src_va = va;
+        out.start_offset_texels = 0u;
+    } else {
+        out.src_va = va & ~0x3FULL;
+        out.start_offset_texels = static_cast<uint32_t>((va & 0x3FULL) / texel_bytes);
+    }
+}
 
 // Decide whether a validated (post-BC-alias) Buffer <-> Texture copy uses A2D hardware
 // (including Mesa Turnip A7XX r2d_src_buffer_unaligned via A6XX_TEX_IMG_BUFFER +
@@ -1084,7 +1151,7 @@ bool plan_b2t_t2b_a2d(bool b2t,
         out.use_a2d = true;
         out.eff_origin_x = cp.origin_x;
         out.eff_copy_w = cp.copy_width;
-        out.src_va_aligned = cp.buf_va;
+        out.src_va = cp.buf_va;
         out.copy_hw_fmt = default_copy_fmt;
         out.raw_ifmt = default_raw_ifmt;
         out.sp_fmt = map_a2d_sp_fmt(default_copy_fmt);
@@ -1109,14 +1176,12 @@ bool plan_b2t_t2b_a2d(bool b2t,
         (row_bytes / 16ULL) >= 1ULL && (row_bytes / 16ULL) <= 0x7FFFu &&
         cp.copy_height <= 0x7FFFu &&
         (x_off_bytes + row_bytes) <= static_cast<uint64_t>(cp.tex_bytes_per_row)) {
-        const uint32_t off_tex = static_cast<uint32_t>((cp.buf_va & 0x3FULL) / 16ULL);
         out.use_a2d = true;
         out.widened = true;
         out.eff_origin_x = static_cast<uint32_t>(x_off_bytes / 16ULL);
         out.eff_copy_w = static_cast<uint32_t>(row_bytes / 16ULL);
-        out.src_va_aligned = cp.buf_va & ~0x3FULL;
-        out.start_offset_texels = off_tex;
-        out.unaligned_src = (off_tex != 0u) || ((cp.buf_bytes_per_row & 0x3Fu) != 0u);
+        set_unaligned_src(out, cp.buf_va, 16u);
+        out.unaligned_src = ((cp.buf_va & 0x3FULL) != 0ULL) || ((cp.buf_bytes_per_row & 0x3Fu) != 0u);
         out.copy_hw_fmt = FMT6_32_32_32_32_UINT;
         out.raw_ifmt = R2D_INT32;
         out.sp_fmt = FMT6_32_32_32_32_UINT;
@@ -1135,14 +1200,12 @@ bool plan_b2t_t2b_a2d(bool b2t,
         (row_bytes / 4ULL) >= 1ULL && (row_bytes / 4ULL) <= 0x7FFFu &&
         cp.copy_height <= 0x7FFFu &&
         (x_off_bytes + row_bytes) <= static_cast<uint64_t>(cp.tex_bytes_per_row)) {
-        const uint32_t off_tex = static_cast<uint32_t>((cp.buf_va & 0x3FULL) / 4ULL);
         out.use_a2d = true;
         out.widened = true;
         out.eff_origin_x = static_cast<uint32_t>(x_off_bytes / 4ULL);
         out.eff_copy_w = static_cast<uint32_t>(row_bytes / 4ULL);
-        out.src_va_aligned = cp.buf_va & ~0x3FULL;
-        out.start_offset_texels = off_tex;
-        out.unaligned_src = (off_tex != 0u) || ((cp.buf_bytes_per_row & 0x3Fu) != 0u);
+        set_unaligned_src(out, cp.buf_va, 4u);
+        out.unaligned_src = ((cp.buf_va & 0x3FULL) != 0ULL) || ((cp.buf_bytes_per_row & 0x3Fu) != 0u);
         out.copy_hw_fmt = FMT6_32_UINT;
         out.raw_ifmt = R2D_INT32;
         out.sp_fmt = FMT6_32_UINT;
@@ -1157,7 +1220,7 @@ bool plan_b2t_t2b_a2d(bool b2t,
         out.use_a2d = true;
         out.eff_origin_x = cp.origin_x;
         out.eff_copy_w = cp.copy_width;
-        out.src_va_aligned = cp.buf_va;
+        out.src_va = cp.buf_va;
         out.copy_hw_fmt = default_copy_fmt;
         out.raw_ifmt = default_raw_ifmt;
         out.sp_fmt = map_a2d_sp_fmt(default_copy_fmt);
@@ -1180,13 +1243,11 @@ bool plan_b2t_t2b_a2d(bool b2t,
         cp.buf_bytes_per_row <= 0x1FFFFFu &&
         cp.copy_width <= 0x7FFFu && cp.copy_height <= 0x7FFFu &&
         (cp.tex_layout != NM_LAYOUT_LINEAR || total_bytes >= unaligned_min_bytes || !cp_m2m_possible)) {
-        const uint32_t off_tex = static_cast<uint32_t>((cp.buf_va & 0x3FULL) / static_cast<uint64_t>(bpp));
         out.use_a2d = true;
         out.unaligned_src = true;
         out.eff_origin_x = cp.origin_x;
         out.eff_copy_w = cp.copy_width;
-        out.src_va_aligned = cp.buf_va & ~0x3FULL;
-        out.start_offset_texels = off_tex;
+        set_unaligned_src(out, cp.buf_va, bpp);
         out.copy_hw_fmt = default_copy_fmt;
         out.raw_ifmt = default_raw_ifmt;
         out.sp_fmt = map_a2d_sp_fmt(default_copy_fmt);
@@ -1368,21 +1429,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         for (const auto &rel : rspan) {
             if ((rel.access_flags & 2u) != 0u &&
                 rel.resource_index < hdr.resource_count &&
-                (resources[rel.resource_index].layout == NM_LAYOUT_UBWC_4 ||
-                 (limits.chip_id == NM_ADRENO750_CHIP_ID &&
-                  resources[rel.resource_index].token.kind != NM_RES_BUFFER &&
-                  resources[rel.resource_index].token.kind != NM_RES_SHADER_BINARY))) {
-                return true;
-            }
-        }
-        return false;
-    };
-    auto cs_cmd_reads_or_writes_tex = [&](uint32_t idx) -> bool {
-        const auto rspan = relocs_by_cmd[idx];
-        for (const auto &rel : rspan) {
-            if (rel.resource_index < hdr.resource_count &&
-                resources[rel.resource_index].token.kind != NM_RES_BUFFER &&
-                resources[rel.resource_index].token.kind != NM_RES_SHADER_BINARY) {
+                resources[rel.resource_index].layout == NM_LAYOUT_UBWC_4) {
                 return true;
             }
         }
@@ -1406,7 +1453,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     const uint32_t rh = static_cast<uint32_t>(nc.inline_args[2] & 0xFFFFFFFFu);
                     if ((rh & 64u) != 0u) return false;
                     if (!a740_ubwc_uche_ok && (rh & 2u) != 0u) return false;
-                    if (limits.chip_id == NM_ADRENO750_CHIP_ID && (rh & 1u) != 0u) return false;
+                    if (limits.chip_id == NM_ADRENO750_CHIP_ID && (rh & 8u) != 0u) return false;
                     continue;
                 }
                 case NM_CMD_SIGNAL_FENCE:
@@ -1416,9 +1463,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     }
                     return false;
                 case NM_CMD_DISPATCH_COMPUTE:
-                    return a740_ubwc_uche_ok ||
-                           (!cs_cmd_touches_ubwc(j) &&
-                            (limits.chip_id != NM_ADRENO750_CHIP_ID || !cs_cmd_reads_or_writes_tex(j)));
+                    return a740_ubwc_uche_ok || !cs_cmd_touches_ubwc(j);
                 default:
                     return false;
             }
@@ -1516,7 +1561,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         bool pass_has_ubwc_color = false;
         bool pass_raster_order_feedback = false;
         bool single_prim_flush_active = false;
+        // gen8_fb_skip_barriers(): every draw since the last framebuffer-fetch barrier (or the pass start) ran, or will
+        // run, with single_prim_flush_active.
+        bool fb_draws_ordered = true;
+        bool gmem_fb_barrier_done = false;
         bool cur_pipe_reads_fb = false;
+        // gen8, direct passes that do not sample their own target: the vertex limit of g_loose_shapes, else 0.
+        uint32_t loose_shapes = 0u;
         struct ProfDrawStat {
             uint32_t draws = 0u;
             uint32_t pipe_emitted = 0u;
@@ -2000,7 +2051,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     auto estimate_inner_cmd_dwords = [&](uint32_t idx) -> uint32_t {
         const auto &c = commands[idx];
         switch (c.opcode) {
-            case NM_CMD_NOP: return 2u;
+            case NM_CMD_NOP: return is_removed_draw(c) ? 49u : 2u;  // as the draw that was here
             case NM_CMD_BIND_RENDER_PIPELINE:
                 // + SYSMEM SB6_FS_TEX load (9 dwords) after a framebuffer-fetch pipeline
                 // + optional SYSMEM GRAS_SC_CNTL single_prim_mode toggle (2 dwords)
@@ -2025,8 +2076,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             case NM_CMD_SET_GRAPHICS_BINDLESS: return 8u;
             case NM_CMD_SET_SHADER_UBO: return 8u;
             case NM_CMD_SET_FS_PREFETCH: return 16u;
-            case NM_CMD_DRAW_PRIMITIVES: return 38u;
-            case NM_CMD_DRAW_INDEXED_PRIMITIVES: return 46u;
+            case NM_CMD_DRAW_PRIMITIVES: return 41u;
+            case NM_CMD_DRAW_INDEXED_PRIMITIVES: return 49u;
             case NM_CMD_DRAW_PRIMITIVES_INDIRECT: return 32u;
             case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: return 38u;
             case NM_CMD_WAIT_FENCE:
@@ -2040,7 +2091,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     // GMEM -> SYSMEM demotion. Fused passes must re-evaluate framebuffer
     // reads across the removed seams, not reuse the first pass's flags.
     struct PassFacts {
-        uint32_t end, first_work, last_work, draws, fb_mask, fb_barriers;
+        uint32_t end, first_work, last_work, draws, removed, fb_mask, fb_barriers;  // draws: with the removed ones
         uint64_t sys_words;
         bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind;
     };
@@ -2080,6 +2131,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     ++f.draws;
                     break;
                 case NM_CMD_WRITE_TIMESTAMP: break;
+                case NM_CMD_NOP:
+                    if (!is_removed_draw(c)) continue;
+                    ++f.draws;
+                    ++f.removed;
+                    break;
                 default: continue;
             }
             if (!f.first_work) f.first_work = j;
@@ -2113,10 +2169,89 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             static_cast<unsigned long long>(ds.total_inst));
     };
 
+    // The GPU's time at this point of the stream, with cycles_va its core clock's cycles, and with samples_va the samples drawn so far
+    // (gen8; bit 0: the second of a pair, written 16 bytes further).
+    auto emit_timestamp = [](IbWriter &w, uint64_t dst_va, uint64_t cycles_va, uint64_t samples_va) -> NmEmitStatus {
+        const auto r2m0 = CP_REG_TO_MEM_0(
+            .reg = __CP_ALWAYS_ON_COUNTER<NM_PM4_CHIP>({}).reg,  // 0x8e7 on gen8 (Mesa tu_query_pool.cc)
+            .cnt = 2,
+            ._64b = true,
+        );
+        const uint32_t pkt[3] = {
+            static_cast<uint32_t>(r2m0.value),
+            static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
+            static_cast<uint32_t>((dst_va >> 32) & 0xFFFFFFFFu),
+        };
+        const NmEmitStatus ts = w.emit_pkt7(CP_REG_TO_MEM, pkt, 3);
+        if (ts != NM_EMIT_OK) return ts;
+        if constexpr (IbWriter::kGen8) {
+            if (samples_va != 0) {
+                const bool end = (samples_va & 1u) != 0;
+                NmEmitStatus ss = w.emit_reg32(A6XX_RB_SAMPLE_COUNTER_CNTL(.copy = true));
+                if (ss != NM_EMIT_OK) return ss;
+                const auto ev = CP_EVENT_WRITE7_0(.event = ZPASS_DONE, .write_sample_count = true, .sample_count_end_offset = end);
+                const uint32_t count[3] = {
+                    static_cast<uint32_t>(ev.value),
+                    static_cast<uint32_t>(samples_va & 0xFFFFFFE0u),
+                    static_cast<uint32_t>(samples_va >> 32),
+                };
+                ss = w.emit_pkt7(CP_EVENT_WRITE7, count, 3);
+                if (ss != NM_EMIT_OK) return ss;
+            }
+            // Core clock cycles: the kernel sets CP counter 0 to A8XX_PERF_CP_ALWAYS_COUNT. The counters can be read
+            // from here; their select registers cannot be written (CP_PROTECT), so there is only this one.
+            if (cycles_va != 0) {
+                const auto cyc0 = CP_REG_TO_MEM_0(.reg = REG_A8XX_RBBM_PERFCTR_CP(0), .cnt = 2, ._64b = true);
+                const uint32_t cyc[3] = {
+                    static_cast<uint32_t>(cyc0.value),
+                    static_cast<uint32_t>(cycles_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((cycles_va >> 32) & 0xFFFFFFFFu),
+                };
+                return w.emit_pkt7(CP_REG_TO_MEM, cyc, 3);
+            }
+        }
+        return NM_EMIT_OK;
+    };
+
     // Shared render-pass inner command emitter used for both direct Sysmem emission
     // and single-pass GMEM draw-body recording (replayed across tiles without duplication).
     auto emit_render_pass_inner_cmd = [&](IbWriter &dst_writer, uint32_t idx, bool record_only,
                                           PassInnerState &pstate) -> NmEmitStatus {
+        // GRAS_SC_CNTL: whether overlapping primitives wait for each other from here on.
+        auto set_prim_order = [&](bool on) -> NmEmitStatus {
+            const auto fb_prim_mode = (dst_writer.is_a750() || gen8_fb_order())
+                                          ? FLUSH_PER_OVERLAP_AND_OVERWRITE
+                                          : FLUSH_PER_OVERLAP;
+            const auto gras_sc = GRAS_SC_CNTL(
+                NM_PM4_CHIP,
+                .single_prim_mode = on ? fb_prim_mode : NO_FLUSH,
+                .raster_mode = TYPE_TILED,
+                .raster_direction = LR_TB,
+                .sequenced_thread_distribution = DIST_SCREEN_COORD,
+                .ccusinglecachelinesize = 2,
+            );
+            const NmEmitStatus es = dst_writer.emit_reg32(gras_sc);
+            if (es != NM_EMIT_OK) return es;
+            dst_writer.set_sysmem_fast_gras_sc(static_cast<uint32_t>(gras_sc.value));
+            pstate.single_prim_flush_active = on;
+            return NM_EMIT_OK;
+        };
+        // Before a direct draw, 3 dwords: turns the ordering off for a large shape that does not read the framebuffer. The reading draws before
+        // it must be done first: they may still read pixels of a compressed block that it changes. The next reading pipeline turns the
+        // ordering on again, and its barrier is emitted because fb_draws_ordered is false.
+        auto loosen_shape = [&](uint64_t vertices) -> NmEmitStatus {
+            if (pstate.loose_shapes == 0u || pstate.cur_pipe_reads_fb) return NM_EMIT_OK;
+            if (pstate.single_prim_flush_active) {
+                if (vertices < pstate.loose_shapes) return NM_EMIT_OK;
+                const NmEmitStatus es = dst_writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+                if (es != NM_EMIT_OK) return es;
+                const NmEmitStatus os = set_prim_order(false);
+                if (os != NM_EMIT_OK) return os;
+                g_loosened_shapes.fetch_add(1u, std::memory_order_relaxed);
+            }
+            pstate.fb_draws_ordered = false;
+            return NM_EMIT_OK;
+        };
         const auto &c = commands[idx];
         const auto &c_relocs = relocs_by_cmd[idx];
         const uint32_t n_rel = static_cast<uint32_t>(c_relocs.size());
@@ -2238,6 +2373,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
         switch (c.opcode) {
             case NM_CMD_NOP: {
+                if (is_removed_draw(c)) return NM_EMIT_OK;
                 if (!record_only) {
                     rs = dst_writer.ensure_budget(2, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
@@ -2349,6 +2485,37 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         mask_unbound = true;
                     }
                     if (mask_unbound && prof_is_armed()) pstate.dstat.unbound_mrt_binds++;
+                }
+                if (const auto told = g_base0.load(std::memory_order_acquire); __builtin_expect(told != nullptr, 0) && !pstate.binning_only) {
+                    uint32_t begin = idx, pass = 0u;
+                    while (begin > 0u && commands[begin].opcode != NM_CMD_BEGIN_PASS) --begin;
+                    for (uint32_t j = 0u; j < begin; ++j) pass += commands[j].opcode == NM_CMD_BEGIN_PASS;
+                    const auto tell = [&](uint32_t kind, uint32_t index) {
+                        const NmPm4Base0Case found{kind, index, pass, pstate.color_mask, rp_pl.fs_va};
+                        told(&found);
+                    };
+                    bool dual = false;
+                    const uint8_t on = pipeline_outputs(rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr, &dual);
+                    for (uint32_t i = 0u; i < 8u; ++i) {
+                        if ((on & (1u << i)) == 0u) continue;
+                        if (dual && i == 1u) {
+                            if ((pstate.color_mask & 1u) == 0u) tell(NM_PM4_BASE0_DUAL, i);
+                        } else if ((pstate.color_mask & (1u << i)) == 0u) tell(NM_PM4_BASE0_OUTPUT, i);
+                    }
+                    // The pipeline announces descriptors up to its highest color; the pass loads them up to the highest one that a pipeline of
+                    // it reads and that it has (pack_fb_fetch_descriptors).
+                    uint32_t reads = (rp_pl.fs_flags >> 8u) & 0xFFu, all = 0u;
+                    if (reads != 0u) {
+                        for (uint32_t j = begin + 1u; j < hdr.command_count && commands[j].opcode != NM_CMD_END_PASS; ++j) {
+                            if (commands[j].opcode != NM_CMD_BIND_RENDER_PIPELINE || commands[j].payload_bytes < sizeof(NmRenderPipelinePayload)) continue;
+                            uint32_t flags = 0u;
+                            std::memcpy(&flags, batch_bytes + hdr.payload_offset + commands[j].payload_offset + offsetof(NmRenderPipelinePayload, fs_flags), sizeof(flags));
+                            all |= (flags >> 8u) & 0xFFu;
+                        }
+                        const uint32_t loaded = 32u - static_cast<uint32_t>(std::countl_zero(all & pstate.color_mask));
+                        for (reads = loaded < 8u ? reads >> loaded << loaded : 0u; reads != 0u; reads &= reads - 1u)
+                            tell(NM_PM4_BASE0_FETCH, static_cast<uint32_t>(std::countr_zero(reads)));
+                    }
                 }
                 const bool reads_fb = ((rp_pl.fs_flags >> 8u) & 0xFFu) != 0u;
                 if (!record_only) {
@@ -2532,23 +2699,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     // FLUSH_PER_OVERLAP_AND_OVERWRITE is only needed for explicit raster-order
                     // feedback or UBWC flag-cache coherence during FB-fetch draws (LINEAR targets
                     // have no UBWC flag buffer, and non-FB-fetch quads never self-read).
+                    // gen8 (Adreno 810): every framebuffer-fetch draw, UBWC or not. Overlapping primitives of one
+                    // draw must see each other's writes (RenderBox adds up path coverage that way), and the barrier
+                    // before the draw does not order them.
                     const bool want_flush =
-                        pstate.pass_raster_order_feedback || (reads_fb && pstate.pass_has_ubwc_color);
+                        pstate.pass_raster_order_feedback ||
+                        (reads_fb && (pstate.pass_has_ubwc_color || gen8_fb_order())) ||
+                        (pstate.single_prim_flush_active && gen8_fb_skip_barriers());
+                    if (!want_flush) pstate.fb_draws_ordered = false;
                     if (want_flush != pstate.single_prim_flush_active) {
-                        const auto fb_prim_mode =
-                            dst_writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
-                        const auto gras_sc = GRAS_SC_CNTL(
-                            NM_PM4_CHIP,
-                            .single_prim_mode = want_flush ? fb_prim_mode : NO_FLUSH,
-                            .raster_mode = TYPE_TILED,
-                            .raster_direction = LR_TB,
-                            .sequenced_thread_distribution = DIST_SCREEN_COORD,
-                            .ccusinglecachelinesize = 2,
-                        );
-                        rs = dst_writer.emit_reg32(gras_sc);
+                        rs = set_prim_order(want_flush);
                         if (rs != NM_EMIT_OK) return rs;
-                        dst_writer.set_sysmem_fast_gras_sc(static_cast<uint32_t>(gras_sc.value));
-                        pstate.single_prim_flush_active = want_flush;
                     }
                 }
                 pstate.pipe_bound = true;
@@ -3194,9 +3355,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const uint32_t binst = static_cast<uint32_t>(c.inline_args[2] >> 32);
                 if (!record_only) {
                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
-                    rs = dst_writer.ensure_budget(38u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(41u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
+                    if (rs != NM_EMIT_OK) return rs;
+                    rs = loosen_shape(static_cast<uint64_t>(vcount) * (icount ? icount : 1u));
                     if (rs != NM_EMIT_OK) return rs;
                 }
                 if (pstate.gfx_bindless_dirty_mask != 0u) {
@@ -3269,9 +3432,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
                 if (!record_only) {
                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
-                    rs = dst_writer.ensure_budget(46u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(49u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
+                    if (rs != NM_EMIT_OK) return rs;
+                    rs = loosen_shape(static_cast<uint64_t>(icount) * (inst_cnt ? inst_cnt : 1u));
                     if (rs != NM_EMIT_OK) return rs;
                 }
                 if (pstate.gfx_bindless_dirty_mask != 0u) {
@@ -3537,8 +3702,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const bool fb_fetch_only = (c.inline_args[0] == 1ULL && c.inline_args[1] == 0ULL);
                 if (!record_only) {
                     if (fb_fetch_only) {
+                        if (gen8_fb_skip_barriers() && pstate.single_prim_flush_active && pstate.fb_draws_ordered) {
+                            return NM_EMIT_OK;
+                        }
+                        pstate.fb_draws_ordered = true;
                         rs = dst_writer.ensure_budget(80, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
                         if (rs != NM_EMIT_OK) return rs;
+                        // measuring build: the fence counter (always 0 in the compositor) counts framebuffer-fetch barriers
+                        count_emit(NM_PM4_CNT_FENCE_BARRIERS);
                         return dst_writer.emit_a740_fb_fetch_barrier();
                     }
                     rs = dst_writer.ensure_budget(80, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
@@ -3565,6 +3736,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (pstate.binning_only) {
                         return NM_EMIT_OK;
                     }
+                    // The GMEM preamble orders the whole pass (gmem_fb_order); the first barrier also makes the tile's
+                    // loaded and cleared pixels readable (defer_fb_tile_begin_sync).
+                    if (gen8_fb_skip_barriers()) {
+                        if (pstate.gmem_fb_barrier_done) return NM_EMIT_OK;
+                        pstate.gmem_fb_barrier_done = true;
+                    }
+                    count_emit(NM_PM4_CNT_FENCE_BARRIERS);
                     return dst_writer.emit_a740_gmem_fb_fetch_barrier();
                 }
                 if (!sDisableScopedFenceSync && c.inline_args[0] != 0ULL && c.inline_args[1] != 0ULL) {
@@ -3575,6 +3753,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
                 // Inside a GMEM tile replay: sync UCHE/WFI without flushing CCU to SYSMEM mid-tile.
                 { const uint64_t b0 = dst_writer.barriers_emitted_; const NmEmitStatus bs = dst_writer.emit_a740_barrier(flush, inv, false); if (dst_writer.barriers_emitted_ != b0) count_emit(NM_PM4_CNT_EXPLICIT_BARRIERS); return bs; }
+            }
+            case NM_CMD_WRITE_TIMESTAMP: {
+                // Only a one-tile GMEM pass gets here (pass_body_unsafe_for_multitile_gmem), so it is written once.
+                const uint64_t dst_va = c.inline_args[0], cycles_va = c.inline_args[1];
+                if (dst_va == 0 || ((dst_va | cycles_va) & 7u) != 0 || (c.inline_args[2] & 30u) != 0) return NM_EMIT_ERR_INVALID_ALIGNMENT;
+                if (!record_only) {
+                    rs = dst_writer.ensure_budget(16u, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    if (rs != NM_EMIT_OK) return rs;
+                    rs = attach_refs_for(idx);
+                    if (rs != NM_EMIT_OK) return rs;
+                }
+                return emit_timestamp(dst_writer, dst_va, cycles_va, c.inline_args[2]);
             }
             default:
                 return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -3778,6 +3968,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
         switch (cmd.opcode) {
             case NM_CMD_NOP: {
+                if (is_removed_draw(cmd)) break;
                 st = writer.ensure_budget(2, 0, 0, 0);
                 if (st != NM_EMIT_OK) return st;
                 const uint32_t nop_word = 0;
@@ -3846,6 +4037,28 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     }
                     const NmRenderPassAttachmentDesc *sep_stencil_ptr =
                         has_sep_stencil ? &sep_stencil : nullptr;
+                    if (const auto told = g_base0.load(std::memory_order_acquire); __builtin_expect(told != nullptr, 0)) {
+                        uint32_t pass = 0u;
+                        for (uint32_t j = 0u; j < ci; ++j) pass += commands[j].opcode == NM_CMD_BEGIN_PASS;
+                        const auto tell = [&](uint32_t kind, uint32_t index) {
+                            const NmPm4Base0Case found{kind, index, pass, pass_color_mask(rp), 0ULL};
+                            told(&found);
+                        };
+                        // In tiles a memoryless attachment has no address and needs none; drawn directly even that one is written.
+                        const auto used = [&](const NmRenderPassAttachmentDesc &a) {
+                            return a.pixel_format != NM_FMT_NONE && a.va == 0ULL &&
+                                   (rp.render_mode == NM_RENDER_MODE_SYSMEM || a.load_action == NM_LOAD_ACTION_LOAD || a.store_action == NM_STORE_ACTION_STORE ||
+                                    a.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+                        };
+                        for (uint32_t i = 0u; i < rp.color_count; ++i) {
+                            if (used(rp.colors[i])) tell(NM_PM4_BASE0_ATTACHMENT, i);
+                            if ((resolve_mask & (1u << i)) != 0u && resolve_colors[i].va == 0ULL &&
+                                (rp.colors[i].store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+                                 rp.colors[i].store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE)) tell(NM_PM4_BASE0_RESOLVE, i);
+                        }
+                        if (rp.has_depth_stencil && used(rp.depth_stencil)) tell(NM_PM4_BASE0_ATTACHMENT, 8u);
+                        if (sep_stencil_ptr && used(sep_stencil)) tell(NM_PM4_BASE0_ATTACHMENT, 9u);
+                    }
 
                     // Pre-scan active occlusion query offsets ONLY when visibilityResultBuffer is bound
                     // (`oq_vis_va != 0`); passes without OQ skip this loop completely (zero overhead).
@@ -4646,6 +4859,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     }
                                 }
                             }
+                        }
+                        // The body is recorded before emit_sysmem_lrz_begin() runs: do not enable LRZ in it when begin will
+                        // set up no buffer (gen8, or a pass whose LRZ does not fit the slot).
+                        if (gmem_lrz_eligible &&
+                            !sysmem_lrz_supported(rp, limits.lrz_tracker->slot_bytes, gmem_lrz_is_reuse)) {
+                            gmem_lrz_eligible = false;
+                            gmem_lrz_is_reuse = false;
+                            gmem_lrz_reuse_slot = -1;
+                            gmem_lrz_init_prev_dir = 0u;
                         }
                         std::vector<NmOqSlotDesc> gmem_oq_slots = cur_pass_oq.slots;
                         // Hoist leading WAIT_FENCE (before first draw/barrier) and trailing SIGNAL_FENCE
@@ -5550,9 +5772,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             bool active = false;
                             NmA740GmemClipRect rect{};
                             uint32_t tiles = 0u;
+                            uint32_t tiles_left = 0u;  // the same without the removed draws, also if not active
                         };
                         auto compute_gmem_scissor_clip = [&]() -> GmemScissorClip {
                             GmemScissorClip out{};
+                            out.tiles_left = plan.total_tiles;
                             if (resolve_mask != 0u || rp.reserved > 1u ||
                                 rp.render_width == 0u || rp.render_height == 0u) {
                                 return out;
@@ -5600,7 +5824,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 }
                             }
                             uint32_t ux0 = rp.render_width, uy0 = rp.render_height, ux1 = 0u, uy1 = 0u;
+                            NmA740GmemClipRect left{ux0, uy0, 0u, 0u};
                             uint32_t draws = 0u;
+                            bool removed_everywhere = false;
                             for (const auto &sp : fused_spans) {
                                 if (pass_body_unsafe_for_multitile_gmem(sp.first, sp.second)) return out;
                                 bool sc_valid = false;
@@ -5639,16 +5865,25 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         case NM_CMD_DRAW_INDEXED_PRIMITIVES:
                                         case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
                                         case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT:
-                                            if (!sc_valid) return out;
+                                        case NM_CMD_NOP:
+                                            if (c.opcode == NM_CMD_NOP && !is_removed_draw(c)) break;
+                                            if (!sc_valid) {
+                                                if (c.opcode != NM_CMD_NOP) return out;
+                                                removed_everywhere = true;  // go on only for tiles_left
+                                                break;
+                                            }
                                             draws += 1u;
                                             if (sx0 < sx1 && sy0 < sy1) {
+                                                if (c.opcode != NM_CMD_NOP) {
+                                                    left = {std::min(left.x0, sx0), std::min(left.y0, sy0),
+                                                            std::max(left.x1, sx1), std::max(left.y1, sy1)};
+                                                }
                                                 ux0 = std::min(ux0, sx0);
                                                 uy0 = std::min(uy0, sy0);
                                                 ux1 = std::max(ux1, sx1);
                                                 uy1 = std::max(uy1, sy1);
                                             }
                                             break;
-                                        case NM_CMD_NOP:
                                         case NM_CMD_SET_VERTEX_BUFFERS:
                                         case NM_CMD_SET_DEPTH_STENCIL_STATE:
                                         case NM_CMD_SET_DEPTH_BIAS:
@@ -5668,7 +5903,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 }
                             }
                             if (draws == 0u || ux0 >= ux1 || uy0 >= uy1) return out;
-                            out.active = true;
+                            out.active = !removed_everywhere;
+                            out.tiles_left = 0u;
                             out.rect.x0 = ux0 & ~(align_w - 1u);
                             out.rect.y0 = uy0 & ~(align_h - 1u);
                             out.rect.x1 = std::min((ux1 + align_w - 1u) & ~(align_w - 1u), plan.resolve_w_aligned);
@@ -5676,6 +5912,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             for (uint32_t ty = 0; ty < plan.tile_count_y; ++ty) {
                                 for (uint32_t tx = 0; tx < plan.tile_count_x; ++tx) {
                                     if (gmem_tile_hits_clip(plan, out.rect, tx, ty)) out.tiles += 1u;
+                                    if (gmem_tile_hits_clip(plan, left, tx, ty)) out.tiles_left += 1u;
                                 }
                             }
                             return out;
@@ -5700,6 +5937,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         const bool pass_has_indirect_draw = merged.indirect;
                         const uint32_t fb_fetch_barrier_count = merged.fb_barriers;
                         const uint32_t pass_draw_count = merged.draws;
+                        const uint32_t drawn_count = merged.draws - merged.removed;
                         const uint32_t gmem_fb_fetch_mask = merged.fb_mask;
                         const bool is_fb_fetch_pass = (gmem_fb_fetch_mask != 0u || has_fb_fetch_barrier);
 
@@ -5744,6 +5982,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // passes replay every draw & WFI across every tile. With HW VSC active on A750,
                         // keep multi-MRT / depth / cleared 3D deferred subpasses in on-chip 3 MiB GMEM!
                         bool fb_fetch_pre_vsc_demote = false;
+                        auto fetches_too_much_for_tiles = [&](uint32_t tiles, uint32_t draws) -> bool {
+                            return tiles > 4u && (draws >= 4u || fb_fetch_barrier_count >= 2u ||
+                                                  static_cast<uint64_t>(fb_fetch_barrier_count) * tiles > 12ULL);
+                        };
                         if (is_fb_fetch_pass) {
                             atomic_update_max(g_fb_guard_max_tiles, gmem_active_tiles);
                             atomic_update_max(g_fb_guard_max_draws, pass_draw_count);
@@ -5869,10 +6111,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 !a750_vsc_fb_keep_gmem &&
                                 (fb_persistent_1x_ok ||
                                  a750_large_loaded_fb_demote ||
-                                 (gmem_active_tiles > 4u &&
-                                  (pass_draw_count >= 4u ||
-                                   fb_fetch_barrier_count >= 2u ||
-                                   static_cast<uint64_t>(fb_fetch_barrier_count) * gmem_active_tiles > 12ULL)))) {
+                                 fetches_too_much_for_tiles(gmem_active_tiles, pass_draw_count))) {
                                 fb_fetch_pre_vsc_demote = true;
                             }
                         }
@@ -6508,6 +6747,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // draw body once per tile, which would duplicate VS/FS UAV writes/atomics or
                         // intra-pass syncs. Cleanly fall back to Sysmem (or fail honestly if Sysmem
                         // cannot execute e.g. MSAA clear).
+                        if (merged.removed != 0u && (fb_fetch_pre_vsc_demote || high_tile_pre_vsc_demote) &&
+                            !has_general_midpass_barrier && !fb_fetch_gmem_unsupported && can_fallback_to_sysmem(rp)) {
+                            // Fills are only taken out of passes with one color target, one sample and no depth: these rules are left.
+                            const uint32_t tiles = scissor_clip.tiles_left;
+                            const bool still = fb_fetch_pre_vsc_demote
+                                ? fetches_too_much_for_tiles(tiles, drawn_count)
+                                : (all_persistent_tiled63_1x && tiles > 1u) ||
+                                  (a740_high_tile_color_demote && tiles > post_color_tile_limit);
+                            if (!still) g_pm4_removed_draw_flips.fetch_add(1u, std::memory_order_relaxed);
+                        }
                         if (fb_fetch_pre_vsc_demote && can_fallback_to_sysmem(rp)) {
                             fallback_sysmem = true;
                             g_fb_guard_sysmem_demoted.fetch_add(1u, std::memory_order_relaxed);
@@ -6660,7 +6909,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             // NOT for subpass FB-fetch separated by explicit emit_a740_gmem_fb_fetch_barrier()!
                             // Setting it globally on GMEM FB-fetch passes serializes overlapping triangles
                             // across every tile (+138 ms on WLE 6-MRT G-buffer, +12 ms on transparents).
-                            const bool gmem_fb_order = raster_order_feedback;
+                            // gen8 orders them here as well: the barrier only separates draws, not the overlapping
+                            // primitives of one draw.
+                            const bool gmem_fb_order =
+                                raster_order_feedback || (gmem_fb_fetch_mask != 0u && gen8_fb_order());
                             st = emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active,
                                                          sep_stencil_ptr, cb_pass);
                             if (st != NM_EMIT_OK) return st;
@@ -6933,7 +7185,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         bpe.kind = 6u; // VSC-BIN phase
                                         bpe.width = rp.render_width;
                                         bpe.height = rp.render_height;
-                                        bpe.draws = static_cast<uint16_t>(std::min<uint32_t>(pass_draw_count, 65535u));
+                                        bpe.draws = static_cast<uint16_t>(std::min<uint32_t>(drawn_count, 65535u));
                                         bpe.mrt = static_cast<uint16_t>(rp.color_count);
                                         bpe.tiles = static_cast<uint16_t>(std::min<uint32_t>(gmem_active_tiles, 65535u));
                                         bpe.flags = pack_rp_prof_flags(rp, true, gmem_lrz_state.active);
@@ -7015,7 +7267,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                                             cc.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
                                                             ++run_draws;
                                                             ++tot_draws;
-                                                            if (tot_draws >= pass_draw_count - 4u || tot_draws <= 3u) {
+                                                            if (tot_draws >= drawn_count - 4u || tot_draws <= 3u) {
                                                                 std::fprintf(stderr, "    draw#%u op=%u a0=0x%llx a1=0x%llx a2=0x%llx\n",
                                                                              tot_draws, cc.opcode,
                                                                              (unsigned long long)cc.inline_args[0],
@@ -7036,7 +7288,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                                                 std::memcpy(&be0, batch_bytes + hdr.payload_offset + cc.payload_offset + off_bin_d, sizeof(be0));
                                                             }
                                                             ++pso_binds;
-                                                            if (fb_m != 0u || pso_binds <= 4u || tot_draws >= pass_draw_count - 6u) {
+                                                            if (fb_m != 0u || pso_binds <= 4u || tot_draws >= drawn_count - 6u) {
                                                                 std::fprintf(stderr, "    pso#%u after %u draws (tot=%u): fb_m=0x%x fs_fl=0x%x vs_out=%u bin_sds=%d bin_vfd=%u mrt0_wm=0x%x\n",
                                                                              pso_binds, run_draws, tot_draws, fb_m, p0.fs_flags,
                                                                              p0.vs_out_count, be0.binning_sds_va != 0ULL ? 1 : 0,
@@ -7044,7 +7296,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                                             }
                                                             run_draws = 0u;
                                                         } else if (cc.opcode == NM_CMD_BARRIER || cc.opcode == NM_CMD_SET_DEPTH_STENCIL_STATE) {
-                                                            if (tot_draws >= pass_draw_count - 6u || cc.opcode == NM_CMD_BARRIER) {
+                                                            if (tot_draws >= drawn_count - 6u || cc.opcode == NM_CMD_BARRIER) {
                                                                 std::fprintf(stderr, "    cmd op=%u after %u draws (tot=%u) a0=%llu fl=0x%x\n",
                                                                              cc.opcode, run_draws, tot_draws,
                                                                              (unsigned long long)cc.inline_args[0], cc.flags);
@@ -7397,7 +7649,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 pe.kind = 1u;
                                 pe.width = rp.render_width;
                                 pe.height = rp.render_height;
-                                pe.draws = static_cast<uint16_t>(std::min<uint32_t>(pass_draw_count, 65535u));
+                                pe.draws = static_cast<uint16_t>(std::min<uint32_t>(drawn_count, 65535u));
                                 pe.mrt = static_cast<uint16_t>(rp.color_count);
                                 pe.tiles = static_cast<uint16_t>(std::min<uint32_t>(gmem_active_tiles, 65535u));
                                 pe.flags = pack_rp_prof_flags(rp, run_hw_vsc, gmem_lrz_was_active);
@@ -7433,11 +7685,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     // depth, or stencil attachment, emit an empty-body GMEM Clear+Store pre-pass
                     // (using hardware BLIT_EVENT_CLEAR + BLIT_EVENT_STORE to DDR) and switch the
                     // cleared attachments to LOAD for the Sysmem pass.
-                    NmMsaaSysmemClearPrepassPlan pre_plan{};
-                    g_pm4_last_tag = "clear_prepass_plan";
-                    st = plan_msaa_sysmem_clear_prepass(rp, &pre_plan);
-                    if (st != NM_EMIT_OK) {
-                        return st;
+                    NmMsaaSysmemClearPrepassPlan pre_plan;
+                    pre_plan.needed = false;
+                    pre_plan.est_dwords = 0u;
+                    if ((rp.sample_count ? rp.sample_count : 1u) > 1u) {
+                        g_pm4_last_tag = "clear_prepass_plan";
+                        st = plan_msaa_sysmem_clear_prepass(rp, &pre_plan);
+                        if (st != NM_EMIT_OK) {
+                            return st;
+                        }
                     }
                     const bool need_msaa_gmem_clear_prepass = pre_plan.needed;
                     const NmRenderPassBeginPayload &clear_prepass_rp = pre_plan.rp;
@@ -7824,6 +8080,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     cur_pass_state.pass_has_ubwc_color = pass_has_ubwc_color;
                     cur_pass_state.pass_raster_order_feedback = raster_order_feedback;
                     cur_pass_state.single_prim_flush_active = raster_order_feedback;
+                    cur_pass_state.loose_shapes = gen8_fb_skip_barriers() && !raster_order_feedback
+                                                      ? g_loose_shapes.load(std::memory_order_relaxed) : 0u;
                     active_sysmem_samples = rp.sample_count ? rp.sample_count : 1u;
                     for (uint32_t i = 0; i < rp.color_count; ++i) {
                         if ((resolve_mask & (1u << i)) != 0u &&
@@ -9933,7 +10191,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const enum a6xx_tile_mode dst_tile = b2t ? tex_tile : TILE6_LINEAR;
                 const enum a3xx_color_swap src_swap = b2t ? plan_swap : tex_eff_swap;
                 const enum a3xx_color_swap dst_swap = b2t ? tex_eff_swap : plan_swap;
-                const uint64_t src_pixel_va = b2t ? b2t_plan.src_va_aligned : tex_pixel_va;
+                const uint64_t src_pixel_va = b2t ? b2t_plan.src_va : tex_pixel_va;
                 const uint64_t dst_pixel_va = b2t ? tex_pixel_va : cp.buf_va;
                 const uint32_t eff_copy_w = b2t_plan.eff_copy_w;
                 const uint32_t src_w = b2t ? eff_copy_w : cp.tex_width;
@@ -10087,6 +10345,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 uint16_t dst_fmt = static_cast<uint16_t>((cmd.inline_args[4] >> 16) & 0xFFFFu);
                 const uint16_t src_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 32) & 0xFFFFu);
                 const uint16_t dst_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 48) & 0xFFFFu);
+                const uint32_t rot_mode =
+                    (static_cast<uint32_t>(cmd.flags) >> NM_CMD_FLAG_BLIT_ROTATE_SHIFT) & 3u;
+                enum a6xx_rotation hw_rot = ROTATE_0;
+                switch (rot_mode) {
+                    case 1u: hw_rot = ROTATE_90; break;
+                    case 2u: hw_rot = ROTATE_180; break;
+                    case 3u: hw_rot = ROTATE_270; break;
+                    default: hw_rot = ROTATE_0; break;
+                }
 
                 if ((src_layout != NM_LAYOUT_LINEAR && src_layout != NM_LAYOUT_TILED_6_3 &&
                      src_layout != NM_LAYOUT_UBWC_4) ||
@@ -10106,6 +10373,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (src_bc_alias == NM_FMT_NONE || dst_bc_alias == NM_FMT_NONE ||
                         src_bc_alias != dst_bc_alias ||
                         src_bc_bw != dst_bc_bw || src_bc_bh != dst_bc_bh ||
+                        rot_mode != 0u ||
                         src_layout == NM_LAYOUT_UBWC_4 || dst_layout == NM_LAYOUT_UBWC_4) {
                         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                     }
@@ -10131,6 +10399,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         return NM_EMIT_ERR_INVALID_ARGUMENT;
                     }
                 }
+                const uint32_t dst_w = (rot_mode == 1u || rot_mode == 3u) ? height : width;
+                const uint32_t dst_h = (rot_mode == 1u || rot_mode == 3u) ? width : height;
                 enum a3xx_color_swap src_swap{}, dst_swap{};
                 enum a6xx_2d_ifmt src_ifmt{}, dst_ifmt{};
                 bool src_srgb = false, dst_srgb = false;
@@ -10216,7 +10486,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                                             .array_pitch = ex_cu.dst_flag_layer_size >> 2u).value);
                     } else {
                         st = nm_a740_validate_ubwc4_surface(
-                            dst_va, 0u, 0u, width, height, dst_stride, dst_fmt, 1u, 1u, 1u, &dst_ubwc_layout);
+                            dst_va, 0u, 0u, dst_w, dst_h, dst_stride, dst_fmt, 1u, 1u, 1u, &dst_ubwc_layout);
                         if (st != NM_EMIT_OK) return st;
                         for (uint32_t r = 0; r < cmd.resource_count; ++r) {
                             const auto &res = resources[cmd.resource_start + r];
@@ -10249,7 +10519,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (st != NM_EMIT_OK) return st;
 
                 const auto rb_blt = A6XX_RB_A2D_BLT_CNTL(
-                    .rotate = ROTATE_0,
+                    .rotate = hw_rot,
                     .color_format = hw_dst_fmt,
                     .mask = 0xFu,
                     .ifmt = dst_ifmt,
@@ -10260,7 +10530,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
                 const auto gras_blt = GRAS_A2D_BLT_CNTL(
                     NM_PM4_CHIP,
-                    .rotate = ROTATE_0,
+                    .rotate = hw_rot,
                     .color_format = hw_dst_fmt,
                     .mask = 0xFu,
                     .ifmt = dst_ifmt,
@@ -10352,7 +10622,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (st != NM_EMIT_OK) return st;
 
                 const auto tl = GRAS_A2D_DEST_TL(NM_PM4_CHIP, .x = 0, .y = 0);
-                const auto br = GRAS_A2D_DEST_BR(NM_PM4_CHIP, .x = width - 1, .y = height - 1);
+                const auto br = GRAS_A2D_DEST_BR(NM_PM4_CHIP, .x = dst_w - 1, .y = dst_h - 1);
                 const uint32_t rect[2] = {
                     static_cast<uint32_t>(tl.value),
                     static_cast<uint32_t>(br.value),
@@ -10371,7 +10641,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (st != NM_EMIT_OK) return st;
 
                 const auto sc_tl = GRAS_A2D_SCISSOR_TL(NM_PM4_CHIP, .x = 0, .y = 0);
-                const auto sc_br = GRAS_A2D_SCISSOR_BR(NM_PM4_CHIP, .x = width - 1, .y = height - 1);
+                const auto sc_br = GRAS_A2D_SCISSOR_BR(NM_PM4_CHIP, .x = dst_w - 1, .y = dst_h - 1);
                 const uint32_t scissor[2] = {
                     static_cast<uint32_t>(sc_tl.value),
                     static_cast<uint32_t>(sc_br.value),
@@ -10643,7 +10913,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         !writer.in_pass() &&
                         dst_is_sp_only_or_generic &&
                         (res_hints & 64u) == 0u &&
-                        (!writer.is_a750() || (res_hints & 1u) == 0u) &&
+                        (!writer.is_a750() || (res_hints & 8u) == 0u) &&
                         (a740_ubwc_uche_ok || (res_hints & 2u) == 0u) &&
                         (a740_ubwc_uche_ok ? writer.is_pure_uche_or_image_dirty() : writer.is_pure_uche_dirty()) &&
                         next_work_is_direct_compute(ci)) {
@@ -10659,25 +10929,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
             case NM_CMD_WRITE_TIMESTAMP: {
                 const uint64_t dst_va = cmd.inline_args[0];
-                if (dst_va == 0 || (dst_va & 7u) != 0) {
+                const uint64_t cycles_va = cmd.inline_args[1];
+                if (dst_va == 0 || (dst_va & 7u) != 0 || (cycles_va & 7u) != 0 || (cmd.inline_args[2] & 30u) != 0) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
                 }
-                st = writer.ensure_budget(6, n_bos + 1, n_relocs, 0);
+                st = writer.ensure_budget(16, n_bos + 1, n_relocs, 0);
                 if (st != NM_EMIT_OK) return st;
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;
 
-                const auto r2m0 = CP_REG_TO_MEM_0(
-                    .reg = __CP_ALWAYS_ON_COUNTER<NM_PM4_CHIP>({}).reg,  // 0x8e7 on gen8 (Mesa tu_query_pool.cc)
-                    .cnt = 2,
-                    ._64b = true,
-                );
-                const uint32_t pkt[3] = {
-                    static_cast<uint32_t>(r2m0.value),
-                    static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
-                    static_cast<uint32_t>((dst_va >> 32) & 0xFFFFFFFFu),
-                };
-                st = writer.emit_pkt7(CP_REG_TO_MEM, pkt, 3);
+                st = emit_timestamp(writer, dst_va, cycles_va, cmd.inline_args[2]);
                 if (st != NM_EMIT_OK) return st;
                 break;
             }
@@ -11473,6 +11734,15 @@ void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats) {
     out_stats->gmem_emitted = nm::pm4::g_pm4_gmem_emitted.load(std::memory_order_relaxed);
     out_stats->sysmem_emitted = nm::pm4::g_pm4_sysmem_emitted.load(std::memory_order_relaxed);
     out_stats->a740_high_tile_demoted = nm::pm4::g_pm4_a740_high_tile_demoted.load(std::memory_order_relaxed);
+}
+
+void nm_pm4_a740_set_base0_handler(NmPm4Base0Handler handler) { nm::pm4::g_base0.store(handler, std::memory_order_release); }
+
+void nm_pm4_a740_set_loose_shapes(uint32_t vertices) { nm::pm4::g_loose_shapes.store(vertices, std::memory_order_relaxed); }
+uint64_t nm_pm4_a740_get_loosened_shapes(void) { return nm::pm4::g_loosened_shapes.load(std::memory_order_relaxed); }
+
+uint64_t nm_pm4_a740_take_removed_draw_flips(void) {
+    return nm::pm4::g_pm4_removed_draw_flips.exchange(0u, std::memory_order_relaxed);
 }
 
 uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void) {

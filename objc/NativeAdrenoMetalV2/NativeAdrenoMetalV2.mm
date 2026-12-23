@@ -4,6 +4,9 @@
 // and C++ `pm4-a740` + `compiler-shim`. Strictly ZERO Vulkan / Turnip / legacy translation linkage.
 
 #include <TargetConditionals.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #if __has_include(<IOSurface/IOSurface.h>)
@@ -121,6 +124,7 @@ static inline kern_return_t mach_vm_region_recurse(vm_map_t task, mach_vm_addres
 #include <pthread/qos.h>
 #include <pwd.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -153,6 +157,8 @@ static inline void nm_v2_msg_send_void(id obj, SEL sel) { ((void (*)(id, SEL))ob
 
 #include "NativeMetalV2FFI.h"
 #include "NativeMetalXR10.h"
+#include "NMV2Xr10.h"
+#include "NMV2ScreenRules.h"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
@@ -1200,7 +1206,7 @@ static inline int nm_v2_scheduled_present_env_override(void) {
     }
     return -1;
 }
-static inline BOOL nm_v2_scheduled_present_enabled(uint32_t chipId) {
+static inline BOOL nm_v2_scheduled_present_enabled_for_device(uint32_t chipId, NmV2Device *dev) {
 #ifdef NM_V2_HOST_TEST
     const int ov = nm_v2_scheduled_present_env_override();
     if (ov >= 0) return (ov != 0) ? YES : NO;
@@ -1212,7 +1218,16 @@ static inline BOOL nm_v2_scheduled_present_enabled(uint32_t chipId) {
     });
     if (sScheduledPresentOverride >= 0) return (sScheduledPresentOverride != 0) ? YES : NO;
 #endif
+    // When kernel dual-ring preemption is active (NativeAdrenoStatusPreemption == 1 << 2),
+    // disable scheduled-time presentation so high-priority Ring 0 (WindowServer) can never
+    // present a Ring 1 client drawable before its Ring 1 render commands retire.
+    if (dev && (nm_v2_device_status_flags(dev) & (1u << 2)) != 0u) {
+        return NO;
+    }
     return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
+}
+static inline BOOL nm_v2_scheduled_present_enabled(uint32_t chipId) {
+    return nm_v2_scheduled_present_enabled_for_device(chipId, nullptr);
 }
 
 // Chip/platform-aware iOS GPUFamily 1..3 feature-set policy (enum 0..10, 12..14):
@@ -1646,6 +1661,29 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
     return YES;
 }
 
+// Which build this process really runs. The Mach-O UUID goes to the driver's log, and, if the process was started with
+// NATIVE_METAL_LOADED=<32 zeros>, over those zeros in the process's own environment, where `ps -E` shows it from outside.
+extern "C" const struct mach_header_64 nm_v2_own_header __asm("___dso_handle");
+static void nm_v2_tell_build(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        char text[33] = {};
+        const uint8_t *at = (const uint8_t *)(&nm_v2_own_header + 1);
+        for (uint32_t i = 0; i < nm_v2_own_header.ncmds; ++i) {
+            const struct load_command *lc = (const struct load_command *)at;
+            if (lc->cmd == LC_UUID) {
+                const uint8_t *uuid = ((const struct uuid_command *)at)->uuid;
+                for (unsigned k = 0; k < 16u; ++k) snprintf(text + 2u * k, 3u, "%02X", uuid[k]);
+                break;
+            }
+            at += lc->cmdsize;
+        }
+        nm_v2_diag_logf("driver %s", text);
+        char *room = getenv("NATIVE_METAL_LOADED");
+        if (room && strlen(room) == 32u && text[0]) memcpy(room, text, 32u);
+    });
+}
+
 // D1-P0.4: Lightweight ref-counted owner of the Rust `NmV2Device *` and IOKit service port.
 // Held strongly by NMV2DeviceState AND by all GPU resource / PSO / event objects so surviving
 // resources NEVER UAF if MTLDevice deallocates first — without creating any retain cycle with
@@ -1668,6 +1706,10 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
 - (void)_deferIoSurfaceReleaseUntilDeviceClose:(IOSurfaceRef)surf;
 @end
 
+static uint32_t nm_v2_drop_exact(void);
+static void nm_v2_set_loose_shapes(bool compositor);
+static void nm_v2_base0_start(void);
+static int32_t nm_v2_base0_commit(const void *batch, int32_t (^commit)(void));
 @implementation NMV2BackendBox
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
     self = [super init];
@@ -1679,6 +1721,7 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
     IOObjectRetain(port);
 #endif
     _acceleratorPort = port;
+    nm_v2_tell_build();
     if (port) {
         uint32_t none = 0u;
         if (gNmV2TablePort.compare_exchange_strong(none, (uint32_t)port)) {
@@ -1714,6 +1757,9 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
     const bool isCompositor =
         (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0));
     (void)nm_v2_device_set_priority(_dev, isCompositor ? 0u : 1u, isCompositor ? 0u : 2u);
+    if (nm_v2_drop_exact()) nm_v2_device_watch_writes(_dev);
+    nm_v2_set_loose_shapes(isCompositor);
+    nm_v2_base0_start();
     return self;
 }
 - (void)_deferIoSurfaceReleaseUntilDeviceClose:(IOSurfaceRef)surf {
@@ -1875,6 +1921,8 @@ typedef NS_ENUM(uint8_t, NMV2IoSurfaceRootState) {
     uint32_t _gpuAccessMask; // 1 = RO (import ro coherent), 3 = RW (import rw)
     uint32_t _lastSyncedSeed; // IOSurfaceGetSeed() snapshot at last CPU-dirty sync for RW idle LRU reuse
     uint32_t _refCount;
+    std::atomic<uint8_t> _screen; // kNMV2Shown...: whether the display shows this surface; NotYet: ask again
+    std::atomic<bool> _captureNoted;
     NMV2IoSurfaceRootState _state;
     BOOL _chargedToIdleBudget;
     BOOL _destroyInFlight;
@@ -2393,14 +2441,15 @@ static inline BOOL nm_v2_is_replayd_proc(void) {
     return sIsReplayd;
 }
 
-static inline int nm_v2_dpu_ubwc_scanout_mode(void) {
+static inline int nm_v2_dpu_ubwc_scanout_mode(NmV2Device *dev) {
     static const BOOL sEnvDisabled = []() {
         const char *dis = getenv("NM_DISABLE_UBWC_SCANOUT");
         return (dis && dis[0] != '\0' && dis[0] != '0') ? YES : NO;
     }();
     if (sEnvDisabled) return 0;
-    // v437: Cache sysctlbyname for 2s to avoid per-IOSurface-bind kernel syscalls while
-    // still honoring runtime toggles.
+    // v437: Cache for 2s to avoid per-IOSurface-bind kernel calls while still honoring
+    // runtime toggles. Prefer NativeAdreno IOKit QUERY capability bits (works inside iOS
+    // Sandbox without sysctl-read), falling back to sysctlbyname for macOS/caihong.
     static std::atomic<uint64_t> sLastCheckNs{0ULL};
     static std::atomic<int> sCachedMode{0};
     const uint64_t nowNs = nm_v2_uptime_ns();
@@ -2409,11 +2458,19 @@ static inline int nm_v2_dpu_ubwc_scanout_mode(void) {
         return sCachedMode.load(std::memory_order_relaxed);
     }
     int val = 0;
-    size_t len = sizeof(val);
-    if (sysctlbyname("hw.unixnu_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
-        len = sizeof(val);
-        if (sysctlbyname("hw.opd2404_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
-            val = 0;
+    if (dev) {
+        const int32_t kmode = nm_v2_device_dpu_ubwc_scanout_mode(dev);
+        if (kmode >= 1 && kmode <= 2) {
+            val = (int)kmode;
+        }
+    }
+    if (val == 0) {
+        size_t len = sizeof(val);
+        if (sysctlbyname("hw.unixnu_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
+            len = sizeof(val);
+            if (sysctlbyname("hw.opd2404_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
+                val = 0;
+            }
         }
     }
     const int clamped = (val >= 0 && val <= 2) ? val : 0;
@@ -2454,6 +2511,8 @@ enum NMV2CpuProfBucket : uint32_t {
     kNmProfCommit,
     kNmProfWaitSched,
     kNmProfWaitComp,
+    kNmProfDeallocTex,
+    kNmProfDeallocBuf,
     kNmProfBucketCount
 };
 
@@ -2461,7 +2520,8 @@ static const char *const kNmProfBucketNames[kNmProfBucketCount] = {
     "newTex", "newTexIOS", "newTexView", "newBuf", "newPSO",
     "renderEnc", "blitEnc", "compEnc", "setPSO", "setBytes",
     "setTex", "setBuf", "setState", "heapTex",
-    "draw", "endEnc", "commit", "waitSched", "waitComp"
+    "draw", "endEnc", "commit", "waitSched", "waitComp",
+    "deallocTex", "deallocBuf"
 };
 
 struct NMV2CpuProfState {
@@ -2485,6 +2545,14 @@ struct NMV2CpuProfState {
     std::atomic<uint64_t> wsCommitAndWait{0};
     std::atomic<uint64_t> wsFinishDrainNs{0};
     std::atomic<uint64_t> wsFinishCalls{0};
+    std::atomic<uint64_t> capWaitCount{0};
+    std::atomic<uint64_t> capWaitNs{0};
+    std::atomic<uint32_t> lastCapW{0};
+    std::atomic<uint32_t> lastCapH{0};
+    std::atomic<uint32_t> lastCapFourcc{0};
+    std::atomic<uint32_t> lastCapUseCount{0};
+    std::atomic<uint32_t> lastCapBtLen{0};
+    std::atomic<uintptr_t> lastCapBt[6];
     // Last wait caller backtrace (up to 6 frames above waitUntil*)
     std::atomic<uintptr_t> lastWaitBt[6];
     std::atomic<uint32_t> lastWaitBtLen{0};
@@ -2528,11 +2596,204 @@ struct NMV2CpuProfScope {
 
 #define NM_CPUPROF_SCOPE(b) NMV2CpuProfScope _nmCpuProfScope_##__LINE__(b)
 
+static std::atomic<bool> gNmSampleActive{false};
+static std::atomic<int64_t> gNmSampleLastMtimeSec{0};
+static std::atomic<int64_t> gNmSampleLastMtimeNsec{0};
+
+struct NMV2SampleArgs {
+    thread_act_t mainMach;
+    uintptr_t stackLo;
+    uintptr_t stackHi;
+    pid_t pid;
+};
+
+static inline uintptr_t nm_v2_strip_pac(uintptr_t ptr) noexcept {
+#if defined(__arm64__)
+    // Pure bitmask strip (zero `xpaci` instructions, 47-bit macOS user VA).
+    return ptr & 0x0000007fffffffffULL;
+#else
+    return ptr;
+#endif
+}
+
+static void *nm_v2_sample_thread_main(void *ctx) {
+    NMV2SampleArgs args = *static_cast<NMV2SampleArgs *>(ctx);
+    delete static_cast<NMV2SampleArgs *>(ctx);
+#if defined(__arm64__)
+    constexpr uint32_t kMaxSamples = 1200u;
+    constexpr uint32_t kMaxDepth = 12u;
+    struct Rec {
+        uint8_t runState;
+        uint8_t depth;
+        uintptr_t pcs[kMaxDepth];
+    };
+    std::vector<Rec> recs;
+    recs.reserve(kMaxSamples);
+    for (uint32_t i = 0; i < kMaxSamples; ++i) {
+        usleep(1000);
+        Rec r{};
+        // Sample thread run_state BEFORE thread_suspend (which transitions it to stopped/waiting!).
+        thread_basic_info_data_t bi{};
+        mach_msg_type_number_t biCnt = THREAD_BASIC_INFO_COUNT;
+        if (thread_info(args.mainMach, THREAD_BASIC_INFO, (thread_info_t)&bi, &biCnt) == KERN_SUCCESS) {
+            r.runState = (uint8_t)bi.run_state;
+        }
+        if (thread_suspend(args.mainMach) != KERN_SUCCESS) continue;
+        arm_thread_state64_t ts{};
+        mach_msg_type_number_t tsCnt = ARM_THREAD_STATE64_COUNT;
+        if (thread_get_state(args.mainMach, ARM_THREAD_STATE64, (thread_state_t)&ts, &tsCnt) == KERN_SUCCESS) {
+            uint64_t rawRegs[34] = {};
+            memcpy(rawRegs, &ts, std::min(sizeof(rawRegs), sizeof(ts)));
+            // arm_thread_state64_t layout: x[0..28] (0..28), fp (29), lr (30), sp (31), pc (32)
+            uintptr_t fp = (uintptr_t)nm_v2_strip_pac((uintptr_t)rawRegs[29]);
+            const uintptr_t lr = nm_v2_strip_pac((uintptr_t)rawRegs[30]);
+            const uintptr_t pc = nm_v2_strip_pac((uintptr_t)rawRegs[32]);
+            if (pc) r.pcs[r.depth++] = pc;
+            if (lr && lr != pc && r.depth < kMaxDepth) r.pcs[r.depth++] = lr;
+            for (uint32_t d = 0; d < kMaxDepth && r.depth < kMaxDepth; ++d) {
+                if (fp < args.stackLo || fp + 16u > args.stackHi || (fp & 7u) != 0u) break;
+                const uintptr_t nextFp = *(const uintptr_t *)fp;
+                const uintptr_t retAddr = nm_v2_strip_pac(*(const uintptr_t *)(fp + 8u));
+                if (retAddr && (r.depth == 0 || retAddr != r.pcs[r.depth - 1])) {
+                    r.pcs[r.depth++] = retAddr;
+                }
+                if (nextFp <= fp || nextFp + 16u > args.stackHi) break;
+                fp = nextFp;
+            }
+        }
+        thread_resume(args.mainMach);
+        recs.push_back(r);
+    }
+    mach_port_deallocate(mach_task_self(), args.mainMach);
+
+    std::unordered_map<std::string, uint32_t> runLeaf, runIncl, waitLeaf, waitIncl;
+    std::unordered_map<std::string, uint32_t> runLib, runChains, trapChains;
+    uint32_t nRun = 0, nWait = 0;
+    auto resolveSym = [](uintptr_t addr, std::string *outLib) -> std::string {
+        Dl_info dli{};
+        if (dladdr((const void *)addr, &dli) && dli.dli_fname) {
+            const char *base = strrchr(dli.dli_fname, '/');
+            const char *lib = base ? (base + 1) : dli.dli_fname;
+            if (outLib) *outLib = lib;
+            if (dli.dli_sname) {
+                char buf[256];
+                snprintf(buf, sizeof(buf), "%s::%s", lib, dli.dli_sname);
+                return std::string(buf);
+            }
+            const uintptr_t off = addr - (uintptr_t)dli.dli_fbase;
+            char buf[256];
+            snprintf(buf, sizeof(buf), "%s+0x%lx", lib, (unsigned long)(off & ~0xfffUL));
+            return std::string(buf);
+        }
+        if (outLib) *outLib = "?";
+        char buf[64];
+        snprintf(buf, sizeof(buf), "0x%lx", (unsigned long)(addr & ~0xfffUL));
+        return std::string(buf);
+    };
+    for (const Rec &r : recs) {
+        const bool isRun = (r.runState == TH_STATE_RUNNING);
+        if (isRun) ++nRun; else ++nWait;
+        if (r.depth == 0) continue;
+        std::string leafLib;
+        std::string leafSym = resolveSym(r.pcs[0], &leafLib);
+        if (isRun) {
+            ++runLeaf[leafSym];
+            ++runLib[leafLib];
+        } else {
+            ++waitLeaf[leafSym];
+        }
+        std::unordered_map<std::string, bool> seen;
+        std::string chain;
+        bool isTrapChain = (leafSym.find("mach_msg2_trap") != std::string::npos ||
+                            leafSym.find("vm_protect") != std::string::npos ||
+                            leafSym.find("psynch_cvwait") != std::string::npos);
+        for (uint32_t k = 0; k < r.depth; ++k) {
+            std::string sym = resolveSym(r.pcs[k], nullptr);
+            if (k < 9u) {
+                if (k > 0) chain += " <- ";
+                chain += sym;
+            }
+            if (seen.emplace(sym, true).second) {
+                if (isRun) ++runIncl[sym]; else ++waitIncl[sym];
+            }
+        }
+        if (isRun) ++runChains[chain];
+        if (isTrapChain) ++trapChains[chain];
+    }
+    auto dumpTop = [](FILE *fp, const char *title, const std::unordered_map<std::string, uint32_t> &m, uint32_t denom, size_t maxN) {
+        std::vector<std::pair<uint32_t, std::string>> v;
+        v.reserve(m.size());
+        for (const auto &kv : m) v.emplace_back(kv.second, kv.first);
+        std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+        fprintf(fp, "=== %s (denom=%u) ===\n", title, denom);
+        const size_t n = std::min(maxN, v.size());
+        for (size_t i = 0; i < n; ++i) {
+            fprintf(fp, "  %5u (%5.1f%%)  %s\n", v[i].first,
+                    denom ? (100.0 * (double)v[i].first / (double)denom) : 0.0,
+                    v[i].second.c_str());
+        }
+    };
+    char trig[128], dump[128];
+    snprintf(trig, sizeof(trig), "/tmp/nm_sample_trigger_%d", (int)args.pid);
+    snprintf(dump, sizeof(dump), "/tmp/nm_sample_dump_%d.txt", (int)args.pid);
+    FILE *fp = fopen(dump, "w");
+    if (fp) {
+        fprintf(fp, "pid=%d total=%zu running=%u waiting=%u\n",
+                (int)args.pid, recs.size(), nRun, nWait);
+        dumpTop(fp, "RUNNING BY LIBRARY (LEAF)", runLib, nRun, 15);
+        dumpTop(fp, "RUNNING LEAF SYMBOLS", runLeaf, nRun, 25);
+        dumpTop(fp, "RUNNING INCLUSIVE STACK SYMBOLS", runIncl, nRun, 30);
+        dumpTop(fp, "TOP RUNNING CALL CHAINS", runChains, nRun, 20);
+        dumpTop(fp, "TOP TRAP/WAIT CALL CHAINS (mach_msg2/vm_protect/cvwait)", trapChains, (uint32_t)recs.size(), 25);
+        dumpTop(fp, "WAITING LEAF SYMBOLS", waitLeaf, nWait, 15);
+        fclose(fp);
+    }
+    unlink(trig);
+#else
+    mach_port_deallocate(mach_task_self(), args.mainMach);
+#endif
+    gNmSampleActive.store(false, std::memory_order_release);
+    return nullptr;
+}
+
+static void nm_v2_sample_maybe_start(void) {
+    if (gNmSampleActive.load(std::memory_order_relaxed)) return;
+    char trig[128];
+    snprintf(trig, sizeof(trig), "/tmp/nm_sample_trigger_%d", (int)getpid());
+    struct stat st{};
+    if (stat(trig, &st) != 0) return;
+    if (st.st_mtimespec.tv_sec == gNmSampleLastMtimeSec.load(std::memory_order_relaxed) &&
+        st.st_mtimespec.tv_nsec == gNmSampleLastMtimeNsec.load(std::memory_order_relaxed)) {
+        return;
+    }
+    bool expected = false;
+    if (!gNmSampleActive.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
+    gNmSampleLastMtimeSec.store(st.st_mtimespec.tv_sec, std::memory_order_relaxed);
+    gNmSampleLastMtimeNsec.store(st.st_mtimespec.tv_nsec, std::memory_order_relaxed);
+    pthread_t selfPth = pthread_self();
+    const uintptr_t stackHi = (uintptr_t)pthread_get_stackaddr_np(selfPth);
+    const size_t stackSz = pthread_get_stacksize_np(selfPth);
+    const uintptr_t stackLo = (stackHi > stackSz) ? (stackHi - stackSz) : 0u;
+    thread_act_t mainMach = mach_thread_self();
+    auto *args = new NMV2SampleArgs{mainMach, stackLo, stackHi, getpid()};
+    pthread_t thr{};
+    pthread_attr_t attr{};
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&thr, &attr, nm_v2_sample_thread_main, args) != 0) {
+        mach_port_deallocate(mach_task_self(), mainMach);
+        delete args;
+        gNmSampleActive.store(false, std::memory_order_release);
+    }
+    pthread_attr_destroy(&attr);
+}
+
 static void nm_v2_cpuprof_on_commit(void) {
     if (!nm_v2_is_window_server_proc()) return;
     if (!gNmCpuProf.active.load(std::memory_order_relaxed)) {
         const uint64_t n = gNmCpuProf.pollCounter.fetch_add(1u, std::memory_order_relaxed);
         if ((n & 7u) != 0u) return;
+        nm_v2_sample_maybe_start();
         char trig[128];
         snprintf(trig, sizeof(trig), "/tmp/nm_cpuprof_trigger_%d", (int)getpid());
         struct stat st{};
@@ -2556,6 +2817,10 @@ static void nm_v2_cpuprof_on_commit(void) {
             gNmCpuProf.wsCommitAndWait.store(0, std::memory_order_relaxed);
             gNmCpuProf.wsFinishDrainNs.store(0, std::memory_order_relaxed);
             gNmCpuProf.wsFinishCalls.store(0, std::memory_order_relaxed);
+            gNmCpuProf.capWaitCount.store(0, std::memory_order_relaxed);
+            gNmCpuProf.capWaitNs.store(0, std::memory_order_relaxed);
+            gNmCpuProf.lastCapBtLen.store(0, std::memory_order_relaxed);
+            for (uint32_t k = 0; k < 6; ++k) gNmCpuProf.lastCapBt[k].store(0, std::memory_order_relaxed);
             for (uint32_t k = 0; k < 6; ++k) gNmCpuProf.lastWaitBt[k].store(0, std::memory_order_relaxed);
             gNmCpuProf.lastWaitBtLen.store(0, std::memory_order_relaxed);
             gNmCpuProf.lastWaitKind.store(0, std::memory_order_relaxed);
@@ -2611,12 +2876,30 @@ static void nm_v2_cpuprof_on_commit(void) {
         const uint64_t ffiNs = gNmCpuProf.commitFfiNs.load(std::memory_order_relaxed);
         fprintf(fp, "  COMMIT_SUB: seeds_us/f=%.1f (avg_seeds/cb=%.1f) ffi_us/f=%.1f\n",
                 (seedsNs / 1e3) / denom, c > 0 ? (double)seedsTot / (double)c : 0.0, (ffiNs / 1e3) / denom);
-        fprintf(fp, "  WS_SUBMIT: async=%llu inline=%llu commitAndWait=%llu finishCalls=%llu finishDrain_us/f=%.1f\n",
+        fprintf(fp, "  WS_SUBMIT: async=%llu inline=%llu commitAndWait=%llu finishCalls=%llu finishDrain_us/f=%.1f capWait=%llu(%.1fus/f)\n",
                 (unsigned long long)gNmCpuProf.wsCommitAsync.load(std::memory_order_relaxed),
                 (unsigned long long)gNmCpuProf.wsCommitInline.load(std::memory_order_relaxed),
                 (unsigned long long)gNmCpuProf.wsCommitAndWait.load(std::memory_order_relaxed),
                 (unsigned long long)gNmCpuProf.wsFinishCalls.load(std::memory_order_relaxed),
-                (gNmCpuProf.wsFinishDrainNs.load(std::memory_order_relaxed) / 1e3) / denom);
+                (gNmCpuProf.wsFinishDrainNs.load(std::memory_order_relaxed) / 1e3) / denom,
+                (unsigned long long)gNmCpuProf.capWaitCount.load(std::memory_order_relaxed),
+                (gNmCpuProf.capWaitNs.load(std::memory_order_relaxed) / 1e3) / denom);
+        const uint32_t capBtLen = gNmCpuProf.lastCapBtLen.load(std::memory_order_relaxed);
+        if (capBtLen > 0) {
+            fprintf(fp, "  CAP_INFO: %ux%u fourcc=0x%08x useCount=%u\n",
+                    gNmCpuProf.lastCapW.load(std::memory_order_relaxed),
+                    gNmCpuProf.lastCapH.load(std::memory_order_relaxed),
+                    gNmCpuProf.lastCapFourcc.load(std::memory_order_relaxed),
+                    gNmCpuProf.lastCapUseCount.load(std::memory_order_relaxed));
+            for (uint32_t k = 0; k < capBtLen && k < 6; ++k) {
+                const uintptr_t addr = gNmCpuProf.lastCapBt[k].load(std::memory_order_relaxed);
+                Dl_info dli{};
+                dladdr((const void *)addr, &dli);
+                fprintf(fp, "    cap_bt[%u]: 0x%lx %s (%s)\n", k, (unsigned long)addr,
+                        dli.dli_sname ? dli.dli_sname : "?",
+                        dli.dli_fname ? dli.dli_fname : "?");
+            }
+        }
         const uint32_t btLen = gNmCpuProf.lastWaitBtLen.load(std::memory_order_relaxed);
         if (btLen > 0) {
             fprintf(fp, "  WAIT_INFO: kind=%u(1=sched,2=comp) draws=%u flags=0x%x\n",
@@ -2714,8 +2997,25 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
 static std::atomic<bool> gNmWsFinishHooked{false};
 static std::atomic<bool> gNmWsInExternalUpdate{false};
 static std::atomic<uint64_t> gNmWsExternalUpdateStartNs{0};
+static inline BOOL nm_v2_is_ws_in_external_update(void) {
+    if (pthread_main_np() == 0 ||
+        !gNmWsFinishHooked.load(std::memory_order_acquire) ||
+        !gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
+        return NO;
+    }
+    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
+    return (nowNs >= startNs && (nowNs - startNs) < 150000000ULL);
+}
 static void nm_v2_ws_register_queue(id queue);
 static void nm_v2_ws_drain_pending_submits(void);
+
+// On an Apple GPU VectorKit (Maps) blends in its shaders, by reading the framebuffer. On the A810 such a pass goes directly to memory, and from
+// its first reading draw on the GPU orders all overlapping triangles until the pass ends. GGL_DISABLE_FBF is VectorKit's own switch to fixed
+// blending, read once when it opens the device. GGL_DISABLE_FBF=0 in the environment keeps the reading shaders.
+__attribute__((constructor)) static void nm_v2_vectorkit_fixed_blending(void) {
+    setenv("GGL_DISABLE_FBF", "1", 0);
+}
 
 __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
     if (!nm_v2_is_compositor_name(getprogname())) return;
@@ -2814,17 +3114,20 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
             gNmCaLastAskNs.store(nowNs, std::memory_order_relaxed);
             nm_v2_ca_refresh_live_toggles(nowNs);
             if (gNmCaFreeWakeupDisabled.load(std::memory_order_relaxed)) return grid;
-            // The early-wakeup phase is calibrated only for the boot
-            // timing. Follow CA's hardware grid on a live mode change.
+            // Dynamically track live panel refresh rate (e.g. 144 Hz / 90 Hz / 60 Hz when boot-args
+            // specifies vsync=120) instead of disabling ca-free-wakeup on non-120 Hz modes. During
+            // ProMotion idle dips (< 60 Hz, e.g. 30/48/50 Hz), keep nominal `hz` so waking into a
+            // high-refresh animation never paces at 30 Hz during the 100 ms sysctl cache window.
             const uint32_t panelHz = nm_v2_ca_panel_hz(nowNs);
-            if (panelHz && panelHz != hz) return grid;
+            const uint32_t effHz = (panelHz >= 60u && panelHz <= 240u) ? panelHz : hz;
+            const double effRefresh = 1.0 / (double)effHz;
             const uint64_t beganNs = gNmCaUpdateBeganNs.load(std::memory_order_relaxed);
             if (grid <= 0.0 || !beganNs) return grid;
             const double now = (double)nowNs * 1e-9;
             const double start = (double)beganNs * 1e-9;
             if (now - start > 1.0) return grid;
-            const double due = start + refresh - 0.0005;
-            const double ahead = start + 1.25 * refresh + 0.001;
+            const double due = start + effRefresh - 0.0005;
+            const double ahead = start + 1.25 * effRefresh + 0.001;
             if (now < due) return due < grid ? due : grid;
             return now > ahead ? now : ahead;
         }));
@@ -2959,8 +3262,9 @@ static inline uint64_t nm_v2_owned_pool_bucket_bytes(uint64_t reqBytes) {
 static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytes = 32ULL * 1024ULL * 1024ULL;
 static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
     if (nm_v2_is_window_server_proc()) {
-        if (nm_v2_is_xlarge_uma_macos()) return 160ULL * 1024ULL * 1024ULL;
-        return 128ULL * 1024ULL * 1024ULL;
+        // Stage Manager + Liquid Glass hold 50-100+ transient render textures across multiple
+        // visible app groups; 192 MiB / 128 entries prevents pool thrashing on 16+ GiB macOS.
+        return 192ULL * 1024ULL * 1024ULL;
     }
     return 64ULL * 1024ULL * 1024ULL;
 }
@@ -2976,7 +3280,7 @@ static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
     return (single < maxPool) ? single : maxPool;
 }
 static inline size_t nm_v2_owned_tex_pool_max_count(void) {
-    if (nm_v2_is_window_server_proc() && nm_v2_is_xlarge_uma_macos()) return 128u;
+    if (nm_v2_is_window_server_proc()) return 128u;
     return 64u;
 }
 static inline uint64_t nm_v2_owned_tex_pool_idle_ttl_ns(void) {
@@ -3224,6 +3528,259 @@ struct NMV2DirectRootCpuScope {
 
 static char kNMV2PresentQueueKey = 0;
 
+static inline NSUInteger nm_v2_desc_rotation(MTLTextureDescriptor *desc) {
+    if (!desc) return 0;
+    static SEL sRotSel = nullptr;
+    if (!sRotSel) sRotSel = sel_registerName("rotation");
+    if (![desc respondsToSelector:sRotSel]) return 0;
+    return ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, sRotSel);
+}
+
+static inline uint8_t nm_v2_resolve_iosurface_rot_mode(NSUInteger rawRot,
+                                                       size_t descW, size_t descH,
+                                                       size_t surfW, size_t surfH) {
+    if (descW == 0 || descH == 0 || surfW == 0 || surfH == 0) return 0u;
+    if (descW == surfH && descH == surfW && surfW != surfH) {
+        if (rawRot == 3u || rawRot == 270u || rawRot == 4u) return 3u;
+        return 1u;
+    }
+    if (descW == surfW && descH == surfH) {
+        if (rawRot == 2u || rawRot == 180u) return 2u;
+        if (surfW == surfH) {
+            if (rawRot == 1u || rawRot == 90u) return 1u;
+            if (rawRot == 3u || rawRot == 270u) return 3u;
+        }
+    }
+    return 0u;
+}
+
+static inline void nm_v2_rot_map_log_to_phys(size_t lx, size_t ly,
+                                             size_t physW, size_t physH,
+                                             uint8_t rotMode,
+                                             size_t *outPx, size_t *outPy) {
+    switch (rotMode) {
+        case 1u: // 90 deg CCW landscape-left: P[lx, physW - 1 - ly] <-> L[ly, lx]
+            *outPx = physW - 1u - ly;
+            *outPy = lx;
+            break;
+        case 2u: // 180 deg: P[physH - 1 - ly, physW - 1 - lx] <-> L[ly, lx]
+            *outPx = physW - 1u - lx;
+            *outPy = physH - 1u - ly;
+            break;
+        case 3u: // 270 deg CCW / 90 deg CW landscape-right: P[physH - 1 - lx, ly] <-> L[ly, lx]
+            *outPx = ly;
+            *outPy = physH - 1u - lx;
+            break;
+        default:
+            *outPx = lx;
+            *outPy = ly;
+            break;
+    }
+}
+
+#if defined(__aarch64__)
+static inline uint32x4_t nm_v2_neon_rev4_u32(uint32x4_t v) {
+    uint32x4_t r = vrev64q_u32(v);
+    return vextq_u32(r, r, 2);
+}
+
+static inline void nm_v2_neon_transpose4x4_u32(uint32x4_t r0, uint32x4_t r1,
+                                               uint32x4_t r2, uint32x4_t r3,
+                                               uint32x4_t *c0, uint32x4_t *c1,
+                                               uint32x4_t *c2, uint32x4_t *c3) {
+    uint32x4_t t0 = vtrn1q_u32(r0, r1);
+    uint32x4_t t1 = vtrn2q_u32(r0, r1);
+    uint32x4_t t2 = vtrn1q_u32(r2, r3);
+    uint32x4_t t3 = vtrn2q_u32(r2, r3);
+    *c0 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+    *c1 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+    *c2 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+    *c3 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+}
+#endif
+
+static void nm_v2_rotate_upload_plane(uint8_t *dstLog, size_t logBpr, size_t logW, size_t logH,
+                                      const uint8_t *srcPhys, size_t physBpr, size_t physW, size_t physH,
+                                      uint32_t bpp, uint8_t rotMode) {
+    if (!dstLog || !srcPhys || logW == 0 || logH == 0 || physW == 0 || physH == 0 || bpp == 0) return;
+    if (bpp == 4u && (rotMode == 1u || rotMode == 3u)) {
+        constexpr size_t kTile = 32u;
+        for (size_t by = 0; by < logH; by += kTile) {
+            const size_t yEnd = std::min(by + kTile, logH);
+            for (size_t bx = 0; bx < logW; bx += kTile) {
+                const size_t xEnd = std::min(bx + kTile, logW);
+                size_t ly = by;
+#if defined(__aarch64__)
+                for (; ly + 4u <= yEnd; ly += 4u) {
+                    size_t lx = bx;
+                    for (; lx + 4u <= xEnd; lx += 4u) {
+                        uint32x4_t p0, p1, p2, p3;
+                        if (rotMode == 1u) {
+                            const size_t pxStart = physW - 4u - ly;
+                            p0 = nm_v2_neon_rev4_u32(vld1q_u32((const uint32_t *)(srcPhys + (lx + 0u) * physBpr) + pxStart));
+                            p1 = nm_v2_neon_rev4_u32(vld1q_u32((const uint32_t *)(srcPhys + (lx + 1u) * physBpr) + pxStart));
+                            p2 = nm_v2_neon_rev4_u32(vld1q_u32((const uint32_t *)(srcPhys + (lx + 2u) * physBpr) + pxStart));
+                            p3 = nm_v2_neon_rev4_u32(vld1q_u32((const uint32_t *)(srcPhys + (lx + 3u) * physBpr) + pxStart));
+                        } else {
+                            p0 = vld1q_u32((const uint32_t *)(srcPhys + (physH - 1u - (lx + 0u)) * physBpr) + ly);
+                            p1 = vld1q_u32((const uint32_t *)(srcPhys + (physH - 1u - (lx + 1u)) * physBpr) + ly);
+                            p2 = vld1q_u32((const uint32_t *)(srcPhys + (physH - 1u - (lx + 2u)) * physBpr) + ly);
+                            p3 = vld1q_u32((const uint32_t *)(srcPhys + (physH - 1u - (lx + 3u)) * physBpr) + ly);
+                        }
+                        uint32x4_t c0, c1, c2, c3;
+                        nm_v2_neon_transpose4x4_u32(p0, p1, p2, p3, &c0, &c1, &c2, &c3);
+                        vst1q_u32((uint32_t *)(dstLog + (ly + 0u) * logBpr) + lx, c0);
+                        vst1q_u32((uint32_t *)(dstLog + (ly + 1u) * logBpr) + lx, c1);
+                        vst1q_u32((uint32_t *)(dstLog + (ly + 2u) * logBpr) + lx, c2);
+                        vst1q_u32((uint32_t *)(dstLog + (ly + 3u) * logBpr) + lx, c3);
+                    }
+                    for (; lx < xEnd; ++lx) {
+                        for (size_t dy = 0; dy < 4u; ++dy) {
+                            size_t px = 0, py = 0;
+                            nm_v2_rot_map_log_to_phys(lx, ly + dy, physW, physH, rotMode, &px, &py);
+                            ((uint32_t *)(dstLog + (ly + dy) * logBpr))[lx] =
+                                ((const uint32_t *)(srcPhys + py * physBpr))[px];
+                        }
+                    }
+                }
+#endif
+                for (; ly < yEnd; ++ly) {
+                    uint32_t *dstRow = (uint32_t *)(dstLog + ly * logBpr);
+                    for (size_t lx = bx; lx < xEnd; ++lx) {
+                        size_t px = 0, py = 0;
+                        nm_v2_rot_map_log_to_phys(lx, ly, physW, physH, rotMode, &px, &py);
+                        dstRow[lx] = ((const uint32_t *)(srcPhys + py * physBpr))[px];
+                    }
+                }
+            }
+        }
+    } else if (bpp == 4u && rotMode == 2u) {
+        for (size_t ly = 0; ly < logH; ++ly) {
+            uint32_t *dstRow = (uint32_t *)(dstLog + ly * logBpr);
+            const uint32_t *srcRow = (const uint32_t *)(srcPhys + (physH - 1u - ly) * physBpr);
+            size_t lx = 0;
+#if defined(__aarch64__)
+            for (; lx + 4u <= logW; lx += 4u) {
+                vst1q_u32(dstRow + lx, nm_v2_neon_rev4_u32(vld1q_u32(srcRow + (physW - 4u - lx))));
+            }
+#endif
+            for (; lx < logW; ++lx) {
+                dstRow[lx] = srcRow[physW - 1u - lx];
+            }
+        }
+    } else {
+        constexpr size_t kTile = 16u;
+        for (size_t by = 0; by < logH; by += kTile) {
+            const size_t yEnd = std::min(by + kTile, logH);
+            for (size_t bx = 0; bx < logW; bx += kTile) {
+                const size_t xEnd = std::min(bx + kTile, logW);
+                for (size_t ly = by; ly < yEnd; ++ly) {
+                    uint8_t *dstRow = dstLog + ly * logBpr;
+                    for (size_t lx = bx; lx < xEnd; ++lx) {
+                        size_t px = 0, py = 0;
+                        nm_v2_rot_map_log_to_phys(lx, ly, physW, physH, rotMode, &px, &py);
+                        memcpy(dstRow + lx * bpp, srcPhys + py * physBpr + px * bpp, bpp);
+                    }
+                }
+            }
+        }
+    }
+    const size_t usedRowBytes = logW * (size_t)bpp;
+    if (logBpr > usedRowBytes) {
+        const size_t padBytes = logBpr - usedRowBytes;
+        for (size_t ly = 0; ly < logH; ++ly) {
+            memset(dstLog + ly * logBpr + usedRowBytes, 0, padBytes);
+        }
+    }
+}
+
+static void nm_v2_rotate_writeback_plane(uint8_t *dstPhys, size_t physBpr, size_t physW, size_t physH,
+                                         const uint8_t *srcLog, size_t logBpr, size_t logW, size_t logH,
+                                         uint32_t bpp, uint8_t rotMode) {
+    if (!dstPhys || !srcLog || logW == 0 || logH == 0 || physW == 0 || physH == 0 || bpp == 0) return;
+    if (bpp == 4u && (rotMode == 1u || rotMode == 3u)) {
+        constexpr size_t kTile = 32u;
+        for (size_t by = 0; by < logH; by += kTile) {
+            const size_t yEnd = std::min(by + kTile, logH);
+            for (size_t bx = 0; bx < logW; bx += kTile) {
+                const size_t xEnd = std::min(bx + kTile, logW);
+                size_t ly = by;
+#if defined(__aarch64__)
+                for (; ly + 4u <= yEnd; ly += 4u) {
+                    size_t lx = bx;
+                    for (; lx + 4u <= xEnd; lx += 4u) {
+                        uint32x4_t r0 = vld1q_u32((const uint32_t *)(srcLog + (ly + 0u) * logBpr) + lx);
+                        uint32x4_t r1 = vld1q_u32((const uint32_t *)(srcLog + (ly + 1u) * logBpr) + lx);
+                        uint32x4_t r2 = vld1q_u32((const uint32_t *)(srcLog + (ly + 2u) * logBpr) + lx);
+                        uint32x4_t r3 = vld1q_u32((const uint32_t *)(srcLog + (ly + 3u) * logBpr) + lx);
+                        uint32x4_t c0, c1, c2, c3;
+                        nm_v2_neon_transpose4x4_u32(r0, r1, r2, r3, &c0, &c1, &c2, &c3);
+                        if (rotMode == 1u) {
+                            const size_t pxStart = physW - 4u - ly;
+                            vst1q_u32((uint32_t *)(dstPhys + (lx + 0u) * physBpr) + pxStart, nm_v2_neon_rev4_u32(c0));
+                            vst1q_u32((uint32_t *)(dstPhys + (lx + 1u) * physBpr) + pxStart, nm_v2_neon_rev4_u32(c1));
+                            vst1q_u32((uint32_t *)(dstPhys + (lx + 2u) * physBpr) + pxStart, nm_v2_neon_rev4_u32(c2));
+                            vst1q_u32((uint32_t *)(dstPhys + (lx + 3u) * physBpr) + pxStart, nm_v2_neon_rev4_u32(c3));
+                        } else {
+                            vst1q_u32((uint32_t *)(dstPhys + (physH - 1u - (lx + 0u)) * physBpr) + ly, c0);
+                            vst1q_u32((uint32_t *)(dstPhys + (physH - 1u - (lx + 1u)) * physBpr) + ly, c1);
+                            vst1q_u32((uint32_t *)(dstPhys + (physH - 1u - (lx + 2u)) * physBpr) + ly, c2);
+                            vst1q_u32((uint32_t *)(dstPhys + (physH - 1u - (lx + 3u)) * physBpr) + ly, c3);
+                        }
+                    }
+                    for (; lx < xEnd; ++lx) {
+                        for (size_t dy = 0; dy < 4u; ++dy) {
+                            size_t px = 0, py = 0;
+                            nm_v2_rot_map_log_to_phys(lx, ly + dy, physW, physH, rotMode, &px, &py);
+                            ((uint32_t *)(dstPhys + py * physBpr))[px] =
+                                ((const uint32_t *)(srcLog + (ly + dy) * logBpr))[lx];
+                        }
+                    }
+                }
+#endif
+                for (; ly < yEnd; ++ly) {
+                    const uint32_t *srcRow = (const uint32_t *)(srcLog + ly * logBpr);
+                    for (size_t lx = bx; lx < xEnd; ++lx) {
+                        size_t px = 0, py = 0;
+                        nm_v2_rot_map_log_to_phys(lx, ly, physW, physH, rotMode, &px, &py);
+                        ((uint32_t *)(dstPhys + py * physBpr))[px] = srcRow[lx];
+                    }
+                }
+            }
+        }
+    } else if (bpp == 4u && rotMode == 2u) {
+        for (size_t ly = 0; ly < logH; ++ly) {
+            const uint32_t *srcRow = (const uint32_t *)(srcLog + ly * logBpr);
+            uint32_t *dstRow = (uint32_t *)(dstPhys + (physH - 1u - ly) * physBpr);
+            size_t lx = 0;
+#if defined(__aarch64__)
+            for (; lx + 4u <= logW; lx += 4u) {
+                vst1q_u32(dstRow + (physW - 4u - lx), nm_v2_neon_rev4_u32(vld1q_u32(srcRow + lx)));
+            }
+#endif
+            for (; lx < logW; ++lx) {
+                dstRow[physW - 1u - lx] = srcRow[lx];
+            }
+        }
+    } else {
+        constexpr size_t kTile = 16u;
+        for (size_t by = 0; by < logH; by += kTile) {
+            const size_t yEnd = std::min(by + kTile, logH);
+            for (size_t bx = 0; bx < logW; bx += kTile) {
+                const size_t xEnd = std::min(bx + kTile, logW);
+                for (size_t ly = by; ly < yEnd; ++ly) {
+                    const uint8_t *srcRow = srcLog + ly * logBpr;
+                    for (size_t lx = bx; lx < xEnd; ++lx) {
+                        size_t px = 0, py = 0;
+                        nm_v2_rot_map_log_to_phys(lx, ly, physW, physH, rotMode, &px, &py);
+                        memcpy(dstPhys + py * physBpr + px * bpp, srcRow + lx * bpp, bpp);
+                    }
+                }
+            }
+        }
+    }
+}
+
 @interface NMV2IoSurfaceShadowRoot : NSObject {
 @public
     __weak id<MTLDevice> _device;
@@ -3237,7 +3794,12 @@ static char kNMV2PresentQueueKey = 0;
     size_t _origBpr;
     size_t _planeHeight;
     size_t _lastRowCopyBytes;     // Verified copyable bytes on final row (<= _origBpr)
-    uint32_t _shadowBpr;          // (origBpr + 63) & ~63
+    size_t _physWidth;            // Physical IOSurface plane width (non-zero when _rotMode != 0)
+    uint32_t _shadowWidth;        // Logical shadow width (pixels, non-zero when _rotMode != 0)
+    uint32_t _shadowHeight;       // Logical shadow height (rows)
+    uint32_t _rotBpp;             // Bytes per pixel for rotated shadow sync
+    uint8_t _rotMode;             // 0=none, 1=90deg, 2=180deg, 3=270deg
+    uint32_t _shadowBpr;          // (origBpr or shadowWidth*bpp + 63) & ~63
     uint64_t _shadowViewBytes;    // shadowBpr * planeHeight (exact, NOT page-rounded!)
     uint64_t _shadowAllocBytes;   // page-rounded BO allocation size
     uint32_t _refCount;           // Top-level wrapper refcount (protected by st->_shadowCond)
@@ -3280,6 +3842,7 @@ struct NMV2CmdPhysAccess {
     NmV2ResourceInfo directToken;        // valid when shadowRoot == nil
     BOOL isWrite;
     BOOL syncDirectWrite = NO;           // wait GPU fence + cache acquire before IPC return (capture)
+    id gpuRotTex = nil;
 };
 
 @interface NMV2ShadowSyncEntry : NSObject {
@@ -3317,14 +3880,33 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
 // which prints them as [gpu passes].
 // Off: with every command buffer writing into the one shared timestamp buffer, frames reached the screen ~50 ms late and the
 // display showed stale frames (nm30/nm31) -- likely false dependencies between command buffers through that buffer.
-static constexpr BOOL kNMV2PassTiming = NO;
-static constexpr uint32_t kNMV2PassTsMarks = 64u;    // timestamps per command buffer
-static constexpr uint32_t kNMV2PassTsBlocks = 256u;  // command buffers in flight (8 B x 64 x 256 = 128 KiB)
+// NATIVE_METAL_PASS_TIMING=1 turns it on for one process, for a measuring run only: the waits it adds make every frame slower.
+// 2 and 3 also sample the core clock's cycles and use the word layout of nm_v2_clock_stats_note: 2 only at the begin and end of a
+// command buffer (one wait at its end), 3 around every encoder. 4 samples like 3 and writes what it found by kind of pass to the unified
+// log five times a second (nm_v2_pass_list_note).
+static uint32_t nm_v2_pass_timing_mode(void) {
+    static const uint32_t sMode = []() -> uint32_t {
+        const char *e = getenv("NATIVE_METAL_PASS_TIMING");
+        return (e && e[0] >= '1' && e[0] <= '4' && !e[1]) ? (uint32_t)(e[0] - '0') : 0u;
+    }();
+    return sMode;
+}
+static BOOL nm_v2_pass_timing_enabled(void) { return nm_v2_pass_timing_mode() != 0u; }
+static constexpr uint32_t kNMV2PassTsMarks = 512u;   // timestamps per command buffer
+static constexpr uint32_t kNMV2PassTsBlocks = 128u;  // command buffers in flight
+// The buffer: the times, then the cycles (8 bytes per mark each), then for mode 4 the drawn pixels (32 bytes per two marks, so per pass).
+static constexpr uint64_t kNMV2PassTsPlane = (uint64_t)kNMV2PassTsBlocks * kNMV2PassTsMarks * 8u;
+struct NMV2PassMarks {
+    uint8_t kind[kNMV2PassTsMarks];
+    uint32_t info[kNMV2PassTsMarks];
+    uint64_t what[kNMV2PassTsMarks];  // mode 4: nm_v2_pass_what and the draws so far where a pass begins, the draws where it ends
+};
 enum : uint8_t {
     kNMV2MarkCbBegin = 1, kNMV2MarkPassBegin, kNMV2MarkPassCleared, kNMV2MarkPassEnd,
     kNMV2MarkComputeBegin, kNMV2MarkComputeEnd, kNMV2MarkBlitBegin, kNMV2MarkBlitEnd, kNMV2MarkCbEnd,
 };
-static constexpr uint32_t kNMV2PassInfoClear = 0x80000000u;  // info: render area in 1000 pixels | this flag
+static constexpr uint32_t kNMV2PassInfoClear = 0x80000000u;   // info: render area in 1000 pixels | these flags
+static constexpr uint32_t kNMV2PassInfoShared = 0x40000000u;  // color(0) is an IOSurface without UBWC (the screen buffer)
 // The emitter's counters (nm_pm4_a740_get_emit_counters: passes, clears, barriers, WFIs, draws, ...) go to the kernel as deltas
 // about once a second (SetMetadata tagged EMIT, 16 words), checked at every commit; CPU-side only, the GPU commands do not change.
 extern "C" void nm_pm4_a740_get_emit_counters(uint64_t out[16]);
@@ -3388,11 +3970,11 @@ static void nm_v2_pass_stats_note(NmV2Device *dev, const volatile uint64_t *t, c
         case kNMV2MarkPassCleared: clearedAt = ts[i]; break;
         case kNMV2MarkPassEnd: {
             if (!passAt) break;
-            const uint32_t d = us(passAt, ts[i]), kpx = passInfo & ~kNMV2PassInfoClear;
+            const uint32_t d = us(passAt, ts[i]), kpx = passInfo & ~(kNMV2PassInfoClear | kNMV2PassInfoShared);
             w[2] += 1u; w[3] += d;
             if ((passInfo & kNMV2PassInfoClear) && clearedAt) { w[4] += 1u; w[5] += us(passAt, clearedAt); }
             if (kpx >= 1000u) { w[6] += 1u; w[7] += d; }
-            if (kpx < 100u) { w[8] += 1u; w[9] += d; }
+            if (kpx >= 1000u && (passInfo & kNMV2PassInfoShared)) { w[8] += 1u; w[9] += d; }
             w[10] += kpx / 10u;
             if (d > w[15]) w[15] = d;
             passAt = 0;
@@ -3419,6 +4001,415 @@ static void nm_v2_pass_stats_note(NmV2Device *dev, const volatile uint64_t *t, c
     os_unfair_lock_unlock(&gNMV2PassStatsLock);
     if (due && dev) (void)nm_v2_device_send_stats(dev, 0x50415353u, send, 16u);  // 'PASS'
 }
+// NATIVE_METAL_PASS_TIMING=2 and 3, in the same 16 words of the kernel, so `bench` has them under "passes" ([0..15] the render server,
+// [16..31] everyone else): [0] command buffers, [1] us, [2] thousand cycles; [3] passes from 1 MP on, [4] us, [5] kcycles; [6] smaller
+// passes, [7] us, [8] kcycles; [9] compute and blit encoders' us, [10] kcycles; [11] us outside all of these; [12] full waits and
+// [13] draws put into command streams; [14] command buffers left out because a sample was missing or there were too many; [15] the
+// slowest us. MHz = 1000 * kcycles / us. Sent ten times a second, so that a gesture gets its own numbers.
+static void nm_v2_clock_stats_note(NmV2Device *dev, const volatile uint64_t *t, const volatile uint64_t *c, const uint8_t *kind,
+                                   const uint32_t *info, uint32_t n) {
+    static uint64_t sWaits, sDraws;
+    uint64_t ts[kNMV2PassTsMarks], cy[kNMV2PassTsMarks];
+    bool good = t && c && n >= 2u && n < kNMV2PassTsMarks && kind[n - 1] == kNMV2MarkCbEnd;
+    for (uint32_t i = 0; good && i < n; ++i) {
+        ts[i] = t[i]; cy[i] = c[i];
+        good = ts[i] != 0ULL && (!i || (ts[i] >= ts[i - 1] && cy[i] >= cy[i - 1]));
+    }
+    if (good && ts[n - 1] - ts[0] > 19200000ULL) good = false;
+    auto us = [&](uint32_t a, uint32_t b) -> uint32_t { return (uint32_t)((ts[b] - ts[a]) * 10ULL / 192ULL); };
+    auto kc = [&](uint32_t a, uint32_t b) -> uint32_t { return (uint32_t)((cy[b] - cy[a]) / 1000ULL); };
+    uint32_t w[16] = {};
+    if (good) {
+        w[0] = 1u; w[1] = w[15] = us(0u, n - 1u); w[2] = kc(0u, n - 1u);
+        uint32_t at = 0u, inside = 0u;
+        for (uint32_t i = 0; i < n; ++i) {
+            switch (kind[i]) {
+            case kNMV2MarkPassBegin: case kNMV2MarkComputeBegin: case kNMV2MarkBlitBegin: at = i; break;
+            case kNMV2MarkPassEnd: {
+                const uint32_t kpx = info[at] & ~(kNMV2PassInfoClear | kNMV2PassInfoShared), g = kpx >= 1000u ? 3u : 6u;
+                w[g] += 1u; w[g + 1u] += us(at, i); w[g + 2u] += kc(at, i); inside += us(at, i);
+                break;
+            }
+            case kNMV2MarkComputeEnd: case kNMV2MarkBlitEnd: w[9] += us(at, i); w[10] += kc(at, i); inside += us(at, i); break;
+            default: break;
+            }
+        }
+        if (nm_v2_pass_timing_mode() >= 3u) w[11] = w[1] > inside ? w[1] - inside : 0u;
+    } else {
+        w[14] = 1u;
+    }
+    uint32_t send[16];
+    BOOL due = NO;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&gNMV2PassStatsLock);
+    for (unsigned i = 0; i < 15; ++i) gNMV2PassStats[i] += w[i];
+    if (w[15] > gNMV2PassStats[15]) gNMV2PassStats[15] = w[15];
+    if (now - gNMV2PassStatsSentAt >= 100000000ULL) {
+        due = YES;
+        gNMV2PassStatsSentAt = now;
+        uint64_t e[16];
+        nm_pm4_a740_get_emit_counters(e);
+        gNMV2PassStats[12] = (uint32_t)(e[8] - sWaits); sWaits = e[8];    // NM_PM4_CNT_WFI
+        gNMV2PassStats[13] = (uint32_t)(e[9] - sDraws); sDraws = e[9];    // NM_PM4_CNT_DRAWS
+        memcpy(send, gNMV2PassStats, sizeof send);
+        memset(gNMV2PassStats, 0, sizeof gNMV2PassStats);
+    }
+    os_unfair_lock_unlock(&gNMV2PassStatsLock);
+    if (due && dev) (void)nm_v2_device_send_stats(dev, 0x50415353u, send, 16u);  // 'PASS'
+}
+
+// NATIVE_METAL_PASS_TIMING=4: one log line "passes <uptime ms> cb <command buffers> <us> lost <n>", then for each kind of pass
+// "|<width>x<height> <pixel format> <flags> d<draws> <count> <us> <1000 pixels drawn>". Pixels are counted as often as they are drawn,
+// so divided by the size they are the overdraw. Flags of the first color target: U compressed or L linear, S an IOSurface,
+// c cleared, l loaded or n neither, z with depth or stencil. Draws are rounded down to a power of two. Computes and copies have no size.
+struct NMV2PassKind { uint64_t what; uint32_t count, us; uint64_t pixels; };
+static inline uint64_t nm_v2_pass_what(uint32_t w, uint32_t h, uint32_t format, bool compressed, bool surface, uint32_t load, bool depth) {
+    return (uint64_t)(w & 0xffffu) | (uint64_t)(h & 0xffffu) << 16 | (uint64_t)(format & 0xffu) << 32 | (uint64_t)compressed << 40 |
+           (uint64_t)surface << 41 | (uint64_t)(load & 3u) << 42 | (uint64_t)depth << 44;
+}
+static void nm_v2_pass_list_note(const volatile uint64_t *t, const volatile uint64_t *drawn, const uint8_t *kind, const uint64_t *what, uint32_t n) {
+    static os_unfair_lock sLock = OS_UNFAIR_LOCK_INIT;
+    static NMV2PassKind sKinds[128];
+    static uint32_t sUsed, sBuffers, sUs, sLost;
+    static uint64_t sSentAt;
+    uint64_t ts[kNMV2PassTsMarks];
+    bool good = t && n >= 2u && n < kNMV2PassTsMarks && kind[n - 1] == kNMV2MarkCbEnd;
+    for (uint32_t i = 0; good && i < n; ++i) { ts[i] = t[i]; good = ts[i] != 0ULL && (!i || ts[i] >= ts[i - 1]); }
+    if (good && ts[n - 1] - ts[0] > 19200000ULL) good = false;
+    NMV2PassKind out[128];
+    uint32_t used = 0, buffers = 0, us = 0, lost = 0;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&sLock);
+    if (good) {
+        sBuffers += 1u; sUs += (uint32_t)((ts[n - 1] - ts[0]) * 10ULL / 192ULL);
+        for (uint32_t i = 0, at = 0; i < n; ++i) {
+            if (kind[i] == kNMV2MarkPassBegin || kind[i] == kNMV2MarkComputeBegin || kind[i] == kNMV2MarkBlitBegin) { at = i; continue; }
+            uint64_t key;
+            if (kind[i] == kNMV2MarkPassEnd) {
+                const uint32_t draws = (uint32_t)(what[i] - (what[at] >> 48)) & 0xffffu;
+                key = (what[at] & 0xffffffffffffULL) | (uint64_t)(draws ? 32u - (uint32_t)__builtin_clz(draws) : 0u) << 48;
+            } else if (kind[i] == kNMV2MarkComputeEnd) key = 1ULL << 62;
+            else if (kind[i] == kNMV2MarkBlitEnd) key = 1ULL << 63;
+            else continue;
+            uint32_t k = 0;
+            while (k < sUsed && sKinds[k].what != key) ++k;
+            if (k == sUsed) { if (sUsed == 128u) { sLost += 1u; continue; } sKinds[sUsed++] = {key, 0u, 0u, 0ULL}; }
+            sKinds[k].count += 1u; sKinds[k].us += (uint32_t)((ts[i] - ts[at]) * 10ULL / 192ULL);
+            if (kind[i] == kNMV2MarkPassEnd && drawn) {
+                const volatile uint64_t *d = drawn + (size_t)(at / 2u) * 4u;  // begin, unused, end
+                if (d[2] >= d[0]) sKinds[k].pixels += d[2] - d[0];
+            }
+        }
+    } else sLost += 1u;
+    if (now - sSentAt >= 200000000ULL) {
+        sSentAt = now;
+        memcpy(out, sKinds, sizeof out); used = sUsed; buffers = sBuffers; us = sUs; lost = sLost;
+        sUsed = sBuffers = sUs = sLost = 0u;
+    }
+    os_unfair_lock_unlock(&sLock);
+    if (!buffers && !lost) return;
+    char row[900];  // the log cuts a message at 1024 bytes: more kinds go into further lines, whose buffer count is 0
+    int len = snprintf(row, sizeof row, "passes %llu cb %u %u lost %u", (unsigned long long)(now / 1000000ULL), buffers, us, lost);
+    for (uint32_t k = 0; k < used; ++k) {
+        const uint64_t q = out[k].what;
+        char one[80];
+        if (q >> 62) snprintf(one, sizeof one, "|%s %u %u", q >> 63 ? "copy" : "compute", out[k].count, out[k].us);
+        else snprintf(one, sizeof one, "|%ux%u %u %c%s%c%s d%u %u %u %llu", (unsigned)(q & 0xffffu), (unsigned)(q >> 16 & 0xffffu), (unsigned)(q >> 32 & 0xffu),
+                      q >> 40 & 1u ? 'U' : 'L', q >> 41 & 1u ? "S" : "", "ncl?"[q >> 42 & 3u], q >> 44 & 1u ? "z" : "",
+                      q >> 48 ? 1u << ((q >> 48 & 31u) - 1u) : 0u, out[k].count, out[k].us, (unsigned long long)(out[k].pixels / 1000ULL));
+        if (len + (int)strlen(one) >= (int)sizeof row) {
+            os_log(OS_LOG_DEFAULT, "nmv2 %{public}s", row);
+            len = snprintf(row, sizeof row, "passes %llu cb 0 0 lost 0", (unsigned long long)(now / 1000000ULL));
+        }
+        len += snprintf(row + len, sizeof row - (size_t)len, "%s", one);
+    }
+    os_log(OS_LOG_DEFAULT, "nmv2 %{public}s", row);
+}
+
+// NATIVE_METAL_DROP_HIDDEN=1, in the render server: a plain opaque fill is taken out of its command buffer when one later opaque draw of
+// the same render pass replaces every pixel of it. QuartzCore paints the background of each layer, also of those that lie on each other.
+// Without it NATIVE_METAL_DROP_HIDDEN_DEFAULT decides, and without both it is off.
+// 3 also takes out pictures that are hidden in the same way: what they read has no other effect, and what they need stays leased. A picture
+// may also blend, because its result is replaced as a whole; only large ones are looked at, as they are many and rarely hidden.
+// 2 is 1 and 4 is 3 with a line in the unified log five times a second, "dropped <uptime ms> cb <n>" and then the counters below by name;
+// 1 and 3 write it once a minute.
+// While a pass is encoded only the draws that matter are noted (_noteDrop:). At the commit, when nobody may change the vertices any more,
+// their rectangles are read and compared (_dropHidden). Whatever is unknown keeps the fill:
+// - the pass has one color target, one layer, one sample, no depth or stencil; both draws are in the same pass of the same batch;
+// - the fill has no texture (or 3: is a picture) and no blending (or 3: may blend), does not read the target, writes no memory, and no visibility is counted;
+// - the later draw is accepted by the batch, does not blend or read the target, writes all channels, no discard, no sample mask of its own,
+//   no alpha to coverage, no culling, and is made of upright rectangles without perspective inside the depth range;
+// - the vertex shader is one of QuartzCore's below, and no GPU write to the buffers with the corners, indices or matrix can still come before the
+//   draw reads them. QuartzCore lets compute shaders write into buffers of the same pool (the brightness behind a layer), and later uses them
+//   for corners. Every command buffer has a number, and a buffer keeps the newest number there was when a write to it was encoded. When all
+//   command buffers up to that number are done, the CPU sees what is in the memory, as it does for everybody who reads `contents` then. What
+//   only a later one writes is after the draw, unless this one still waits for an event, or one that has its place in the queue before this one
+//   is still being encoded: then nothing is taken out. A buffer with a texture in it, in a heap or in foreign memory is never read.
+//   NATIVE_METAL_DROP_EXACT=1: a buffer that was ever written stays so until it is freed, and QuartzCore never frees its pool. =0 asks the
+//   device's filters, which never forget anything;
+// - in between nothing samples the target, writes memory, counts visibility or is drawn indirectly. Blending with the fill and reading its
+//   own pixel is fine: below the later draw the result is replaced as well, and elsewhere there was no fill.
+enum NMV2DropCount : uint32_t {
+    kNMV2DropFills, kNMV2DropRemoved, kNMV2DropKpx,
+    kNMV2DropPictures, kNMV2DropPictureKpx,  // of the removed ones: pictures
+    kNMV2DropUnread,   // fills and covering draws whose place is unknown
+    kNMV2DropWritten,  // of these: the GPU may have written the buffers
+    kNMV2DropAsked,    // draws whose place was looked up; many "written" of these: the rule has stopped working
+    kNMV2DropAged,     // buffers that only the filters take for written
+    kNMV2DropStops,    // draws that keep all fills before them
+    kNMV2DropFlips,    // passes that would be drawn differently, or joined, if the draws taken out did not count any more; one command buffer late
+    kNMV2DropLoose,    // not about hidden draws: those that left the GPU's ordering, nm_v2_set_loose_shapes
+    kNMV2DropNs,       // the CPU time at the commits
+    kNMV2DropFinished, // buffers whose writes are all done: read, or with EXACT=1 one of the "written"
+    kNMV2DropOpen,     // why "written", not with EXACT=0: by a command buffer that is not done
+    kNMV2DropShared,   // a texture lies in the buffer
+    kNMV2DropForeign,  // memory that is not the buffer's own
+    kNMV2DropCopies,   // the CPU still has to copy something
+    kNMV2DropEarly,    // command buffers in which nothing is looked up: others may still write before them
+    kNMV2DropCounts
+};
+static const char *const kNMV2DropNames[kNMV2DropCounts] = {"fills", "removed", "kpx", "pictures", "picturekpx", "unread", "written", "asked", "aged", "stops", "flips", "loose", "ns",
+                                                             "finished", "open", "shared", "foreign", "copies", "early"};
+static uint32_t nm_v2_drop_mode(void) {
+    static const uint32_t sMode = []() -> uint32_t {
+        if (!nm_v2_is_compositor_name(getprogname())) return 0u;
+        // As for the twin: a job's variables win over `launchctl setenv`, so the image's own choice has a name of its own to stay switchable.
+        for (const char *name : {"NATIVE_METAL_DROP_HIDDEN", "NATIVE_METAL_DROP_HIDDEN_DEFAULT"}) {
+            const char *e = getenv(name);
+            if (e && e[0] >= '0' && e[0] <= '4' && !e[1]) return (uint32_t)(e[0] - '0');
+        }
+        return 0u;
+    }();
+    return sMode;
+}
+static inline bool nm_v2_drop_pictures(void) { return nm_v2_drop_mode() >= 3u; }
+static uint32_t nm_v2_drop_exact(void) {
+    static const uint32_t sExact = []() -> uint32_t {
+        const char *e = getenv("NATIVE_METAL_DROP_EXACT");
+        return !nm_v2_drop_mode() ? 0u : e && (e[0] == '0' || e[0] == '1') && !e[1] ? (uint32_t)(e[0] - '0') : 2u;
+    }();
+    return sExact;
+}
+// NATIVE_METAL_LOOSE_SHAPES: from how many vertices on a draw that does not read the framebuffer leaves the GPU's ordering of overlapping
+// triangles (nm_pm4_a740_set_loose_shapes). 0: never. Without it 48 in the render server and 0 elsewhere: Control Center's round shapes have
+// hundreds and spend 0.2 ms waiting for themselves; the many rounded rectangles, up to 54, cost 0.6 ms per frame there. 24 brought no more.
+// 64/3, for a comparison of pictures in one running UI: 64 and 0 in turns of 3 seconds, 64 while the uptime divided by 3 is even. After each
+// turn a line in the unified log: "loose <uptime ms> limit <that of the turn> draws <that left the ordering in it>".
+static void nm_v2_set_loose_shapes(bool compositor) {
+    static std::atomic<bool> sDone;
+    if (sDone.exchange(true)) return;
+    const char *e = getenv("NATIVE_METAL_LOOSE_SHAPES");
+    char *rest = nullptr;
+    const bool given = e && e[0] >= '0' && e[0] <= '9';
+    const uint32_t limit = given ? (uint32_t)MIN(strtoul(e, &rest, 10), 0xFFFFFFFFul) : compositor ? 48u : 0u;
+    nm_pm4_a740_set_loose_shapes(limit);
+    const uint64_t turn = given && *rest == '/' ? strtoul(rest + 1, nullptr, 10) * NSEC_PER_SEC : 0ULL;
+    if (!turn || turn > 3600ULL * NSEC_PER_SEC) return;
+    static dispatch_source_t sTimer;
+    sTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
+    __block uint32_t was = limit;
+    __block uint64_t told = 0ULL;
+    dispatch_source_set_event_handler(sTimer, ^{
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        const uint32_t is = now / turn & 1u ? 0u : limit;
+        if (is == was) return;
+        nm_pm4_a740_set_loose_shapes(is);
+        const uint64_t all = nm_pm4_a740_get_loosened_shapes();
+        os_log(OS_LOG_DEFAULT, "nmv2 loose %llu limit %u draws %llu", (unsigned long long)(now / 1000000ULL), was, (unsigned long long)(all - told));
+        was = is; told = all;
+    });
+    dispatch_source_set_timer(sTimer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 20, NSEC_PER_SEC / 100);
+    dispatch_resume(sTimer);
+}
+// NATIVE_METAL_BASE0=1, in any process: names what a render pass writes to or reads from without a target behind it, so from address 0
+// (nm_pm4_a740_set_base0_handler). Weather and Maps do that. Each case once, at most 64 in a process, in the unified log:
+//   base0 WeatherApp output 1 (second source) pass "Glow" 390x844 colors 0x2 of "..." pipeline "...": <vertex> / <fragment>
+// and once at the start "base0 <process> on", to see that the variable has arrived. The commands to the GPU do not change.
+struct NMV2Base0Pass { std::string label, buffer; uint32_t w, h; };
+static std::mutex gNMV2Base0Lock;
+static std::unordered_map<const void *, std::vector<NMV2Base0Pass>> gNMV2Base0Passes;  // of the batches that are not committed yet
+static std::unordered_map<uint64_t, std::string> gNMV2Base0Pipes;                      // by fragment shader
+static thread_local const void *tNMV2Base0Batch;
+static bool nm_v2_base0_on(void) {
+    static const bool sOn = []() { const char *e = getenv("NATIVE_METAL_BASE0"); return e && e[0] == '1' && !e[1]; }();
+    return sOn;
+}
+static std::string nm_v2_base0_text(NSString *s) {
+    const char *u = s.UTF8String;
+    return std::string(u ?: "").substr(0, 80);
+}
+#if NM_V2_HOST_TEST
+static std::vector<std::string> gNMV2Base0Told;
+#endif
+static void nm_v2_base0_found(const NmPm4Base0Case *c) {
+    static const char *const kWhat[NM_PM4_BASE0_KINDS] = {"output", "output", "fetch", "attachment", "resolve"};
+    if (c->kind >= NM_PM4_BASE0_KINDS) return;
+    std::lock_guard<std::mutex> hold(gNMV2Base0Lock);
+    NMV2Base0Pass pass{"?", "?", 0u, 0u};
+    const auto batch = gNMV2Base0Passes.find(tNMV2Base0Batch);
+    if (batch != gNMV2Base0Passes.end() && c->pass < batch->second.size()) pass = batch->second[c->pass];
+    const auto pipe = gNMV2Base0Pipes.find(c->fs_va);
+    char row[640];
+    snprintf(row, sizeof row, "base0 %s %s %u%s pass \"%s\" %ux%u colors 0x%x of \"%s\"%s%s", getprogname() ?: "?", kWhat[c->kind], c->index,
+             c->kind == NM_PM4_BASE0_DUAL ? " (second source)" : "", pass.label.c_str(), pass.w, pass.h, c->color_mask, pass.buffer.c_str(),
+             c->fs_va ? " pipeline " : "", !c->fs_va ? "" : pipe != gNMV2Base0Pipes.end() ? pipe->second.c_str() : "?");
+    static std::unordered_set<std::string> sTold;
+    if (sTold.size() >= 64u || !sTold.insert(row).second) return;
+#if NM_V2_HOST_TEST
+    gNMV2Base0Told.push_back(row);
+#endif
+    os_log(nm_v2_os_log(), "nmv2 %{public}s", row);
+}
+#if NM_V2_HOST_TEST
+extern "C" size_t nm_v2_test_last_batch(uint8_t *to, size_t room, uint64_t about[2]);
+// A test that plays the GPU gets the command stream of every commit, before anything that waits for it goes on.
+static void (*gNMV2HostGpu)(const uint32_t *words, uint32_t count);
+extern "C" void nm_v2_host_test_set_gpu(void (*gpu)(const uint32_t *words, uint32_t count)) { gNMV2HostGpu = gpu; }
+// It reads descriptors and constants from the memory it is told about here.
+static void (*gNMV2HostTransient)(uint64_t va, void *cpu, uint64_t bytes);
+extern "C" void nm_v2_host_test_set_transient(void (*note)(uint64_t va, void *cpu, uint64_t bytes)) { gNMV2HostTransient = note; }
+static void nm_v2_host_test_emit_last(void) {
+    uint64_t about[2];
+    std::vector<uint8_t> batch(nm_v2_test_last_batch(nullptr, 0, about));
+    nm_v2_test_last_batch(batch.data(), batch.size(), about);
+    NmPm4EmitConfig config = {};
+    config.max_dwords_per_ib = 1000000; config.max_bo_refs_per_ib = 65536; config.max_relocs_per_ib = 1048576; config.max_segments = 128;
+    config.chip_id = (uint32_t)about[1];
+    NmPm4SegmentedResult pm4 = {};
+    const NmEmitStatus rc = nm_pm4_a740_emit_batch_inprocess(batch.data(), batch.size(), about[0], &config, &pm4);
+    if (gNMV2HostGpu) gNMV2HostGpu(rc == NM_EMIT_OK ? pm4.words : nullptr, pm4.word_count);
+    nm_pm4_a740_result_free(&pm4);
+}
+#endif
+static void nm_v2_base0_start(void) {
+    static std::atomic<bool> sDone;
+    if (!nm_v2_base0_on() || sDone.exchange(true)) return;
+    nm_pm4_a740_set_base0_handler(nm_v2_base0_found);
+    os_log(nm_v2_os_log(), "nmv2 base0 %{public}s on", getprogname() ?: "?");
+}
+static int32_t nm_v2_base0_commit(const void *batch, int32_t (^commit)(void)) {
+#if NM_V2_HOST_TEST
+    if (gNMV2HostGpu) {
+        const int32_t played = commit();
+        if (played == NM_V2_OK) nm_v2_host_test_emit_last();
+        return played;
+    }
+#endif
+    if (!nm_v2_base0_on()) return commit();
+    tNMV2Base0Batch = batch;
+    const int32_t rc = commit();
+#if NM_V2_HOST_TEST
+    if (rc == NM_V2_OK) nm_v2_host_test_emit_last();  // the host build's commit does not emit
+#endif
+    tNMV2Base0Batch = nullptr;
+    std::lock_guard<std::mutex> hold(gNMV2Base0Lock);
+    gNMV2Base0Passes.erase(batch);
+    return rc;
+}
+#if NM_V2_HOST_TEST
+extern "C" NSArray<NSString *> *nm_v2_host_test_base0_told(void) {
+    std::lock_guard<std::mutex> hold(gNMV2Base0Lock);
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (const std::string &t : gNMV2Base0Told) [out addObject:@(t.c_str())];
+    gNMV2Base0Told.clear();
+    return out;
+}
+#endif
+static os_unfair_lock gNMV2DropLock = OS_UNFAIR_LOCK_INIT;
+static uint64_t gNMV2Drop[kNMV2DropCounts + 1u];  // the last: command buffers
+static void nm_v2_drop_note(const uint64_t *add) {
+    static uint64_t sSentAt;
+    uint64_t out[kNMV2DropCounts + 1u];
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&gNMV2DropLock);
+    for (uint32_t i = 0; i < kNMV2DropCounts; ++i) gNMV2Drop[i] += add[i];
+    gNMV2Drop[kNMV2DropCounts] += 1u;
+#if NM_V2_HOST_TEST
+    const bool due = false;  // the test reads them
+#else
+    const bool due = now - sSentAt >= (nm_v2_drop_mode() & 1u ? 60000000000ULL : 200000000ULL);
+#endif
+    if (due) { sSentAt = now; memcpy(out, gNMV2Drop, sizeof out); memset(gNMV2Drop, 0, sizeof gNMV2Drop); }
+    os_unfair_lock_unlock(&gNMV2DropLock);
+    if (!due) return;
+    char row[640];
+    int len = snprintf(row, sizeof row, "dropped %llu cb %llu", (unsigned long long)(now / 1000000ULL), (unsigned long long)out[kNMV2DropCounts]);
+    for (uint32_t i = 0; i < kNMV2DropCounts && len < (int)sizeof row; ++i)
+        len += snprintf(row + len, sizeof row - (size_t)len, " %s %llu", kNMV2DropNames[i], (unsigned long long)(i == kNMV2DropKpx || i == kNMV2DropPictureKpx ? out[i] / 1000ULL : out[i]));
+    os_log(OS_LOG_DEFAULT, "nmv2 %{public}s", row);
+}
+enum NMV2DropKind : uint8_t { kNMV2DropUnknown, kNMV2DropOther, kNMV2DropFill, kNMV2DropPicture, kNMV2DropBlended, kNMV2DropStop };  // Blended: a picture, never covers
+struct NMV2Box {
+    int32_t x0, y0, x1, y1;
+    bool empty() const { return x0 >= x1 || y0 >= y1; }
+    uint64_t pixels() const { return empty() ? 0ULL : (uint64_t)(x1 - x0) * (uint64_t)(y1 - y0); }
+    NMV2Box in(const NMV2Box &o) const { return {std::max(x0, o.x0), std::max(y0, o.y0), std::min(x1, o.x1), std::min(y1, o.y1)}; }
+};
+static constexpr uint32_t kNMV2DropQuads = 16u;  // rectangles per draw; more keep the fill
+// One draw's rectangles: `outer` has every pixel it can touch, `inner` only pixels it surely fills.
+struct NMV2DrawPlace { NMV2Box outer[kNMV2DropQuads], inner[kNMV2DropQuads]; uint32_t n; };
+static bool nm_v2_box_covered(const NMV2Box &box, const NMV2DrawPlace &by, uint32_t from) {
+    for (uint32_t i = from; i < by.n; ++i) {
+        const NMV2Box k = box.in(by.inner[i]);
+        if (k.empty()) continue;
+        const NMV2Box parts[4] = {{box.x0, box.y0, box.x1, k.y0}, {box.x0, k.y1, box.x1, box.y1}, {box.x0, k.y0, k.x0, k.y1}, {k.x1, k.y0, box.x1, k.y1}};
+        for (const NMV2Box &q : parts) if (!q.empty() && !nm_v2_box_covered(q, by, i + 1u)) return false;
+        return true;
+    }
+    return false;
+}
+static bool nm_v2_place_covers(const NMV2DrawPlace &under, const NMV2DrawPlace &by) {
+    for (uint32_t i = 0; i < under.n; ++i) if (!nm_v2_box_covered(under.outer[i], by, 0u)) return false;
+    return true;
+}
+static bool nm_v2_place_add(NMV2DrawPlace &to, const float (*v)[2], uint32_t n, bool rectangle, const NMV2Box &clip, const NMV2Box &innerClip) {
+    float lo[2] = {v[0][0], v[0][1]}, hi[2] = {v[0][0], v[0][1]};
+    for (uint32_t i = 1; i < n; ++i) for (uint32_t a = 0; a < 2u; ++a) { lo[a] = std::min(lo[a], v[i][a]); hi[a] = std::max(hi[a], v[i][a]); }
+    // A pixel belongs to a triangle by its center. The 1/64 is for the rounding of the shader and of the rasterizer (1/256).
+    auto edge = [](float at, float slack) { return (int32_t)std::ceil(std::clamp(at, -100000.0f, 100000.0f) - 0.5f + slack); };
+    const float e = 1.0f / 64.0f;
+    const NMV2Box outer = NMV2Box{edge(lo[0], -e), edge(lo[1], -e), edge(hi[0], e), edge(hi[1], e)}.in(clip);
+    if (outer.empty()) return true;
+    if (to.n == kNMV2DropQuads) return false;
+    to.outer[to.n] = outer;
+    to.inner[to.n++] = rectangle ? NMV2Box{edge(lo[0], e), edge(lo[1], e), edge(hi[0], -e), edge(hi[1], -e)}.in(innerClip) : NMV2Box{};
+    return true;
+}
+// Two triangles make a rectangle if each has three different corners of their common box and they leave out opposite ones.
+static bool nm_v2_is_rectangle(const float (*v)[2]) {
+    float lo[2] = {v[0][0], v[0][1]}, hi[2] = {v[0][0], v[0][1]};
+    for (uint32_t i = 1; i < 6u; ++i) for (uint32_t a = 0; a < 2u; ++a) { lo[a] = std::min(lo[a], v[i][a]); hi[a] = std::max(hi[a], v[i][a]); }
+    uint32_t seen[2] = {};
+    for (uint32_t i = 0; i < 6u; ++i) {
+        uint32_t corner = 0;
+        for (uint32_t a = 0; a < 2u; ++a) {
+            const bool low = v[i][a] - lo[a] < 1.0f / 256.0f, high = hi[a] - v[i][a] < 1.0f / 256.0f;
+            if (low == high) return false;
+            corner |= (uint32_t)high << a;
+        }
+        seen[i / 3u] |= 1u << corner;
+    }
+    const uint32_t missing[2] = {15u & ~seen[0], 15u & ~seen[1]};
+    return (missing[0] == 1u && missing[1] == 8u) || (missing[0] == 8u && missing[1] == 1u) || (missing[0] == 2u && missing[1] == 4u) ||
+           (missing[0] == 4u && missing[1] == 2u);
+}
+// QuartzCore's vertex shaders of iOS 27.0.1 (24A446), by the SHA-256 of their code in default.metallib: gl_Position = the float4 `position`
+// times the matrix in buffer 2, whatever the function constants are. 1: position is a vertex attribute. 2: the shader reads buffer 1 itself,
+// 48 bytes per vertex with the position first, if the second byte of buffer 0 is 0.
+static uint8_t nm_v2_known_vertex_shader(const uint8_t hash[32]) {
+    static const struct { uint8_t hash[32], how; } kKnown[] = {
+        {{0x46, 0xc5, 0xdf, 0xec, 0x46, 0xcc, 0x9f, 0x9e, 0xa7, 0x81, 0xc8, 0x6d, 0xd1, 0xbb, 0xbd, 0xfe,
+          0x63, 0x21, 0x7d, 0x01, 0xc2, 0x19, 0x34, 0x49, 0x57, 0x9e, 0xd7, 0x68, 0xbb, 0x05, 0x6d, 0x6b}, 1u},  // fixed_vert_lph_spc
+        {{0xe2, 0x33, 0x2a, 0xc9, 0xde, 0xad, 0x8f, 0xf8, 0x02, 0x25, 0x1e, 0xe6, 0x45, 0xfa, 0x4e, 0x64,
+          0xb8, 0xf9, 0xa2, 0xb3, 0xfb, 0xbd, 0x64, 0x0a, 0xc9, 0xe5, 0x00, 0x79, 0xa9, 0xe5, 0x23, 0xe8}, 2u},  // fixed_vert_lph_gen
+        {{0x6a, 0xbc, 0x12, 0xc4, 0xe3, 0xd9, 0x6f, 0xc4, 0xf1, 0x74, 0xc2, 0x10, 0xed, 0x12, 0x08, 0x75,
+          0x21, 0x0b, 0x1c, 0xff, 0x5e, 0xf6, 0xb3, 0x50, 0xc7, 0x64, 0x9c, 0x96, 0xb1, 0x0d, 0x4c, 0xf2}, 1u},  // fixed_vert_lpf_spc
+        {{0xe3, 0xa7, 0xa1, 0x8b, 0x59, 0x44, 0xb7, 0x5d, 0x32, 0x70, 0x47, 0x0a, 0xc2, 0x62, 0x32, 0x61,
+          0xa9, 0x9d, 0x86, 0x39, 0xf4, 0xf3, 0x38, 0xf4, 0xeb, 0x4d, 0x66, 0x77, 0x68, 0x16, 0x11, 0x66}, 2u},  // fixed_vert_lpf_gen
+    };
+    for (const auto &k : kKnown) if (!memcmp(k.hash, hash, 32)) return k.how;
+    return 0u;
+}
 
 @class NMV2Buffer;
 struct NMV2BufVaEntry {
@@ -3428,13 +4419,35 @@ struct NMV2BufVaEntry {
     __weak NMV2Buffer *owner;
 };
 
+#if NM_V2_HAS_AIR_COMPILER
+struct NMV2AirCacheKeyHash {
+    size_t operator()(const std::array<uint8_t, 32> &k) const noexcept {
+        size_t h = 0;
+        std::memcpy(&h, k.data(), sizeof(h));
+        return h;
+    }
+};
+
+struct NMV2AirInFlightCompile {
+    std::mutex mu;
+    std::condition_variable cv;
+    uint32_t waiters = 0u; // guarded by NMV2DeviceState::_airInFlightMu
+    bool done = false;     // guarded by `mu`
+    NmAirStatus status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+    NmAirCompiledShader result{}; // valid when done && status == NM_AIR_OK; error_detail_utf8 may be set on error
+    ~NMV2AirInFlightCompile() {
+        nm_air_shader_free(&result);
+    }
+};
+#endif
+
 @interface NMV2DeviceState : NSObject {
 @public
     NMV2Lock _lock;
     // NM_GPU_TIMESTAMPS=1: one shared timestamp slot ring per device (allocated on first use).
     NMV2Buffer *_gpuTsBuffer;
     std::atomic<uint32_t> _gpuTsNext;
-    // kNMV2PassTiming: the per-encoder timestamp blocks (allocated on first use).
+    // Pass timing: the per-encoder timestamp blocks (allocated on first use).
     NMV2Buffer *_passTsBuffer;
     std::atomic<uint32_t> _passTsNext;
     NMV2Lock _ioSurfaceTimerUnfairLock;
@@ -3597,23 +4610,31 @@ struct NMV2BufVaEntry {
     // submissions referencing their gpuResourceID may still be executing.
     std::deque<std::pair<uint64_t, uint32_t>> _tier2TexRetireQueue;
     std::deque<std::pair<uint64_t, uint32_t>> _tier2SmpRetireQueue;
-    NMV2Lock _airCompilerLock; // NMV2_AIR_COMPILER_LOCK: held for whole cold compiles, never with `_lock`
+    NMV2Lock _airCompilerLock; // NMV2_AIR_COMPILER_LOCK: guards O(1) compiler lifecycle only (never held across nm_air_compile)
     os_unfair_lock _bufVaMapLock;
     std::multimap<uint64_t, NMV2BufVaEntry> _bufVaMap; // live CPU-mapped NMV2Buffer GPU VA ranges (for unaligned argbuf UBO staging)
 #if NM_V2_HAS_AIR_COMPILER
-    NmAirCompiler *_airCompiler;
+    std::shared_ptr<NmAirCompiler> _airCompiler; // immutable after create (Mesa Turnip ir3_compiler contract); shared lock-free across compiles
+    uint32_t _airCompilerActiveCompiles;  // guarded by NMV2_AIR_COMPILER_LOCK
     uint64_t _airCompilerLastUseNs;       // guarded by NMV2_AIR_COMPILER_LOCK
     BOOL _airCompilerTeardownPending;     // guarded by NMV2_AIR_COMPILER_LOCK
+    std::mutex _airInFlightMu;            // guards _airInFlight single-flight coalescing table (never held while compiling/waiting)
+    std::unordered_map<std::array<uint8_t, 32>, std::shared_ptr<NMV2AirInFlightCompile>,
+                       NMV2AirCacheKeyHash> _airInFlight;
 #endif
 }
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
+#if NM_V2_HAS_AIR_COMPILER
+- (std::shared_ptr<NmAirCompiler>)_acquireAirCompiler;
+- (void)_releaseAirCompiler:(std::shared_ptr<NmAirCompiler>)comp;
+#endif
 - (void)_dispatchCompletion:(dispatch_block_t)block;
 - (NMV2TransientBO *)_ensurePvtMemBOForTotalBytes:(uint64_t)totalBytes perItem:(uint32_t)perItem perWave:(BOOL)perWave;
 - (uint32_t)_allocTier2TexSlotWithDwords:(const uint32_t[16])dwords;
 - (void)_freeTier2TexSlot:(uint32_t)slot;
 - (uint32_t)_allocTier2SmpSlotWithDwords:(const uint32_t[16])dwords;
 - (void)_freeTier2SmpSlot:(uint32_t)slot;
-- (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp;
+- (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp create:(BOOL)create;
 - (NMV2TransientBO *)_popTransientBOForKind:(uint16_t)kind alignedBytes:(uint64_t)alignedBytes;
 - (void)_recycleTransientBO:(NMV2TransientBO *)bo;
 - (NMV2TransientBO *)_allocSharedArenaSliceForDevice:(id<MTLDevice>)device
@@ -3739,6 +4760,8 @@ struct NMV2BufVaEntry {
                               totalPinBytes:(uint64_t)pinBytes
                                  outIsUbwc4:(BOOL *)outIsUbwc4
                              outCompanionId:(uint32_t *)outCompanionId;
+- (IOSurfaceRef)_copyCachedUbwcCompanionSurfaceForAnchorId:(uint32_t)anchorId
+                                               companionId:(uint32_t)compId;
 - (NMV2IoSurfaceShadowRoot *)_acquireShadowRootForDevice:(id<MTLDevice>)device
                                                iosurface:(IOSurfaceRef)iosurface
                                                physRange:(const NMV2PhysRange &)physRange
@@ -3747,6 +4770,20 @@ struct NMV2BufVaEntry {
                                                  origBpr:(size_t)origBpr
                                              planeHeight:(size_t)planeHeight
                                         lastRowCopyBytes:(size_t)lastRowCopyBytes
+                                                   outRc:(int32_t *)outRc;
+- (NMV2IoSurfaceShadowRoot *)_acquireShadowRootForDevice:(id<MTLDevice>)device
+                                               iosurface:(IOSurfaceRef)iosurface
+                                               physRange:(const NMV2PhysRange &)physRange
+                                                   plane:(NSUInteger)plane
+                                                   slice:(NSUInteger)slice
+                                                 origBpr:(size_t)origBpr
+                                             planeHeight:(size_t)planeHeight
+                                        lastRowCopyBytes:(size_t)lastRowCopyBytes
+                                                 rotMode:(uint8_t)rotMode
+                                                  rotBpp:(uint32_t)rotBpp
+                                               physWidth:(size_t)physWidth
+                                             shadowWidth:(uint32_t)shadowWidth
+                                            shadowHeight:(uint32_t)shadowHeight
                                                    outRc:(int32_t *)outRc;
 - (void)_releaseShadowRoot:(NMV2IoSurfaceShadowRoot *)root;
 - (NSArray<NMV2IoSurfaceShadowRoot *> *)_findLiveShadowRootsOverlappingRange:(const NMV2PhysRange &)range;
@@ -3805,9 +4842,9 @@ struct NMV2BufVaEntry {
 - (void)_unregisterBufferVa:(uint64_t)gpuVa tokenId:(uint64_t)tokenId;
 @end
 
-// Serializes nm_air_compile() on the device's single NmAirCompiler. A cold compile takes tens to hundreds of
-// milliseconds, so it holds its own lock rather than the device-state lock (`NMV2_LOCK(st)`), which every
-// submit (`_diagSubmitCount`), pipeline-cache lookup and pooled transient-BO allocation also takes.
+// Guards O(1) NmAirCompiler lifecycle transitions (lazy creation, refcounted lease acquire/release,
+// and idle teardown). Never held across nm_air_compile() or with the device-state lock (`NMV2_LOCK(st)`),
+// matching Mesa Turnip's immutable shared `ir3_compiler` model so concurrent threads compile in parallel.
 #define NMV2_AIR_COMPILER_LOCK(st) NMV2_LOCK_RAW((st)->_airCompilerLock)
 
 static constexpr uint64_t kNMV2TransientPoolMaxBoBytes = 4ULL * 1024ULL * 1024ULL;
@@ -3873,7 +4910,7 @@ static inline uint64_t nm_v2_iosurface_idle_unowned_ttl_ns(void) {
     return nm_v2_is_window_server_proc() ? (1000ULL * 1000ULL * 1000ULL) : 0ULL;
 }
 static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
-    return 32ULL * 1024ULL * 1024ULL;
+    return nm_v2_is_window_server_proc() ? (64ULL * 1024ULL * 1024ULL) : (32ULL * 1024ULL * 1024ULL);
 }
 static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1024ULL;
 static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
@@ -4008,6 +5045,7 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
     _mallocReliefDeadlineNs.store(0ULL, std::memory_order_relaxed);
     _mallocReliefPending.store(false, std::memory_order_relaxed);
 #if NM_V2_HAS_AIR_COMPILER
+    _airCompilerActiveCompiles = 0u;
     _airCompilerLastUseNs = 0ULL;
     _airCompilerTeardownPending = NO;
 #endif
@@ -4238,6 +5276,9 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
             info.token_id == 0 || !info.cpu_ptr) {
             return nil;
         }
+#if NM_V2_HOST_TEST
+        if (gNMV2HostTransient) gNMV2HostTransient(info.gpu_va, info.cpu_ptr, info.size_bytes);
+#endif
         fresh = [[NMV2TransientBO alloc] init];
         fresh->_device = device;
         fresh->_backendBox = _backendBox;
@@ -5028,9 +6069,10 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
     std::vector<NMV2VmSubrange> reqSubranges;
     BOOL reqImmutableRo = NO;
     BOOL reqVerified = nm_v2_query_vm_range_identity(pageBase, pinBytes, &reqSubranges, &reqImmutableRo);
-    // Keep noCopy host imports writable unless caller explicitly requested RO; auto-upgrading RO
-    // pages triggers fail-closed GPU write rejections in WebKit/CoreAnimation shaders.
-    BOOL effectiveWantRo = wantRo && (reqImmutableRo || nm_v2_iosurface_allow_ro_import());
+    // Keep writable noCopy host imports writable unless caller explicitly requested RO, while
+    // mapping OS-verified immutable RO pages (VM max_prot without WRITE, e.g. mmap assets) RO
+    // coherent so userspace skips redundant `dc cvac` cleans on read-only pages.
+    BOOL effectiveWantRo = reqImmutableRo || (wantRo && nm_v2_iosurface_allow_ro_import());
     NMV2NoCopyImportRoot *pending = nil;
 
     [_ioSurfaceRootCond lock];
@@ -5056,19 +6098,21 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
                 [drainingRoots addObject:r];
             }
         };
-        for (NMV2IoSurfaceRoot *ios in _liveIoSurfaceRoots) {
-            if (!ios || ios->_isNoCopyReservation) continue;
-            const uint64_t iEnd = ios->_pageAlignedBase + ios->_totalPinBytes;
-            const BOOL vaOvl = (ios->_pageAlignedBase < reqEnd && pageBase < iEnd);
-            if (reqVerified && ios->_vmObjectId == 0ULL && ios->_pageAlignedBase != 0ULL && ios->_totalPinBytes > 0ULL) {
-                (void)nm_v2_query_vm_object_identity(ios->_pageAlignedBase, ios->_totalPinBytes,
-                                                     &ios->_vmObjectId, &ios->_vmObjectOffset);
-            }
-            const BOOL objOvl = reqVerified &&
-                nm_v2_vm_subranges_overlap_ios_obj(reqSubranges, ios->_vmObjectId, ios->_vmObjectOffset, ios->_totalPinBytes);
-            if (vaOvl || objOvl) {
-                overlapsIoSurface = YES;
-                break;
+        if (isManaged) {
+            for (NMV2IoSurfaceRoot *ios in _liveIoSurfaceRoots) {
+                if (!ios || ios->_isNoCopyReservation) continue;
+                const uint64_t iEnd = ios->_pageAlignedBase + ios->_totalPinBytes;
+                const BOOL vaOvl = (ios->_pageAlignedBase < reqEnd && pageBase < iEnd);
+                if (reqVerified && ios->_vmObjectId == 0ULL && ios->_pageAlignedBase != 0ULL && ios->_totalPinBytes > 0ULL) {
+                    (void)nm_v2_query_vm_object_identity(ios->_pageAlignedBase, ios->_totalPinBytes,
+                                                         &ios->_vmObjectId, &ios->_vmObjectOffset);
+                }
+                const BOOL objOvl = reqVerified &&
+                    nm_v2_vm_subranges_overlap_ios_obj(reqSubranges, ios->_vmObjectId, ios->_vmObjectOffset, ios->_totalPinBytes);
+                if (vaOvl || objOvl) {
+                    overlapsIoSurface = YES;
+                    break;
+                }
             }
         }
         if (reqVerified) {
@@ -5104,7 +6148,7 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
                 reqSubranges.clear();
                 reqImmutableRo = NO;
                 reqVerified = nm_v2_query_vm_range_identity(pageBase, pinBytes, &reqSubranges, &reqImmutableRo);
-                effectiveWantRo = wantRo && (reqImmutableRo || nm_v2_iosurface_allow_ro_import());
+                effectiveWantRo = reqImmutableRo || (wantRo && nm_v2_iosurface_allow_ro_import());
                 [_ioSurfaceRootCond lock];
                 continue;
             }
@@ -5155,7 +6199,7 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
                 reqSubranges.clear();
                 reqImmutableRo = NO;
                 reqVerified = nm_v2_query_vm_range_identity(pageBase, pinBytes, &reqSubranges, &reqImmutableRo);
-                effectiveWantRo = wantRo && (reqImmutableRo || nm_v2_iosurface_allow_ro_import());
+                effectiveWantRo = reqImmutableRo || (wantRo && nm_v2_iosurface_allow_ro_import());
                 [_ioSurfaceRootCond lock];
                 continue;
             }
@@ -5933,6 +6977,9 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
             }
             return NO;
         }
+#if NM_V2_HOST_TEST
+        if (gNMV2HostTransient) gNMV2HostTransient(slabBo.gpu_va, slabBo.cpu_ptr, slabBo.size_bytes);
+#endif
         NMV2StateSegmentSlab *fresh = [[NMV2StateSegmentSlab alloc] init];
         fresh->_backendBox = _backendBox;
         fresh->_res = slabBo;
@@ -6284,23 +7331,24 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
         }
         // Size-bucketed texture BO reuse: animations (Apps.app, Genie, Mission Control, FullScreen)
         // allocate transient textures whose (w, h) vary every frame. Reuse the smallest idle BO
-        // within [allocBytes, min(2*allocBytes, allocBytes + 2 MiB)] and redescribe metadata
+        // within [allocBytes, min(2*allocBytes, allocBytes + slack)] and redescribe metadata
         // outside the lock, avoiding kernel BO_ALLOC/BO_FREE and SMMU TLB shootdowns.
+        // With `ManagedResource::logical_size_bytes` tracking the redescribed single-slice byte
+        // size in `metal-plan`, `NO_CPU_MAP` Private UBWC_4 textures safely participate in
+        // size-bucketed reuse without requiring exact physical BO byte equality.
         if (!found && kind == NM_RES_TEXTURE_2D) {
+            const uint64_t maxSlack = nm_v2_is_window_server_proc() ? (8ULL << 20) : (4ULL << 20);
             const uint64_t maxBucketBytes =
-                (allocBytes <= (UINT64_MAX - (2ULL << 20)))
+                (allocBytes <= (UINT64_MAX - maxSlack))
                     ? std::min<uint64_t>(allocBytes <= (UINT64_MAX / 2ULL) ? (allocBytes * 2ULL) : UINT64_MAX,
-                                         allocBytes + (2ULL << 20))
+                                         allocBytes + maxSlack)
                     : UINT64_MAX;
             auto bestIt = pool.end();
             uint64_t bestBytes = UINT64_MAX;
             BOOL bestSameLayout = NO;
             for (auto it = pool.begin(); it != pool.end(); ++it) {
                 const NMV2PooledOwnedBo &e = *it;
-                // Keep size-bucketed UBWC_4 reuse strictly CPU-mapped or exact-size so
-                // `ubwc_flag_init_target` always matches exact single-slice total_bo_bytes.
-                const BOOL cpuOk = e.res.cpu_ptr != nullptr ||
-                    (!requireCpuPtr && (layout != NM_LAYOUT_UBWC_4 || e.allocBytes == allocBytes));
+                const BOOL cpuOk = e.res.cpu_ptr != nullptr || !requireCpuPtr;
                 if (e.epoch != _ownedBoPoolEpoch || e.kind != NM_RES_TEXTURE_2D || !cpuOk ||
                     e.allocBytes < allocBytes || e.allocBytes > maxBucketBytes) {
                     continue;
@@ -6394,7 +7442,7 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
                 }
             } else {
                 auto &pendVec = isTex ? _pendingOwnedTexBos : _pendingOwnedBos;
-                const size_t pendCap = isTex ? 64u : nm_v2_owned_pool_max_pending();
+                const size_t pendCap = isTex ? (nm_v2_is_window_server_proc() ? 128u : 64u) : nm_v2_owned_pool_max_pending();
                 if (pendVec.size() < pendCap) {
                     pendVec.push_back(stamped);
                     _hasPendingOwnedBos.store(true, std::memory_order_release);
@@ -6594,6 +7642,44 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
     return 10000ULL * 1000ULL * 1000ULL;
 }
 
+- (std::shared_ptr<NmAirCompiler>)_acquireAirCompiler {
+    std::shared_ptr<NmAirCompiler> comp;
+    NMV2_AIR_COMPILER_LOCK(self) {
+        if (!_airCompiler) {
+            const uint32_t airChipId = _devInfo.chip_id ? _devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+            NmAirCompiler *raw = nullptr;
+            if (nm_air_compiler_create(airChipId, &raw) == NM_AIR_OK && raw) {
+                _airCompiler = std::shared_ptr<NmAirCompiler>(raw, nm_air_compiler_destroy);
+            }
+        }
+        if (_airCompiler) {
+            comp = _airCompiler;
+            _airCompilerActiveCompiles += 1u;
+            _airCompilerLastUseNs = nm_v2_uptime_ns();
+        }
+    }
+    return comp;
+}
+
+- (void)_releaseAirCompiler:(std::shared_ptr<NmAirCompiler>)comp {
+    if (!comp) return;
+    BOOL needArmTeardown = NO;
+    NMV2_AIR_COMPILER_LOCK(self) {
+        _airCompilerLastUseNs = nm_v2_uptime_ns();
+        if (_airCompilerActiveCompiles > 0u) {
+            _airCompilerActiveCompiles -= 1u;
+        }
+        if (_airCompiler && !_airCompilerTeardownPending) {
+            _airCompilerTeardownPending = YES;
+            needArmTeardown = YES;
+        }
+    }
+    comp.reset();
+    if (needArmTeardown) {
+        [self _armAirCompilerTeardownWithDelayNs:nm_v2_air_compiler_idle_teardown_ns()];
+    }
+}
+
 - (void)_armAirCompilerTeardownWithDelayNs:(uint64_t)delayNs {
     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
     __weak NMV2DeviceState *weakSelf = self;
@@ -6601,18 +7687,18 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
         NMV2DeviceState *strongSelf = weakSelf;
         if (!strongSelf) return;
         const uint64_t idleNs = nm_v2_air_compiler_idle_teardown_ns();
-        BOOL destroyed = NO;
+        std::shared_ptr<NmAirCompiler> toDestroy;
         uint64_t rearmDelayNs = 0ULL;
         NMV2_AIR_COMPILER_LOCK(strongSelf) {
             const uint64_t curNs = nm_v2_uptime_ns();
             const uint64_t lastNs = strongSelf->_airCompilerLastUseNs;
-            if (strongSelf->_airCompiler && lastNs != 0ULL && curNs >= lastNs && (curNs - lastNs) < idleNs) {
+            if (strongSelf->_airCompiler && strongSelf->_airCompilerActiveCompiles > 0u) {
+                rearmDelayNs = idleNs;
+            } else if (strongSelf->_airCompiler && lastNs != 0ULL && curNs >= lastNs && (curNs - lastNs) < idleNs) {
                 rearmDelayNs = idleNs - (curNs - lastNs);
             } else {
                 if (strongSelf->_airCompiler) {
-                    nm_air_compiler_destroy(strongSelf->_airCompiler);
-                    strongSelf->_airCompiler = nullptr;
-                    destroyed = YES;
+                    toDestroy = std::move(strongSelf->_airCompiler);
                 }
                 strongSelf->_airCompilerTeardownPending = NO;
             }
@@ -6621,7 +7707,8 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
             [strongSelf _armAirCompilerTeardownWithDelayNs:rearmDelayNs];
             return;
         }
-        if (destroyed) {
+        if (toDestroy) {
+            toDestroy.reset();
             malloc_zone_pressure_relief(nullptr, 0);
         }
     });
@@ -7254,6 +8341,31 @@ nmv2_ios_root_unlocked:
         if (outIsUbwc4) *outIsUbwc4 = isUbwc4;
         if (outCompanionId) *outCompanionId = compId;
     }
+    return found;
+}
+
+// Lookup a live/idle UBWC4 companion IOSurface directly in `_liveIoSurfaceRoots` before
+// falling back to `IOSurfaceLookup()`. On iOS (`IOSurface disallowing global lookups`),
+// `IOSurfaceLookup(globalId)` always returns NULL even within the owning compositor process.
+- (IOSurfaceRef)_copyCachedUbwcCompanionSurfaceForAnchorId:(uint32_t)anchorId
+                                               companionId:(uint32_t)compId {
+    if (compId == 0u || !_ioSurfaceRootCond) return nullptr;
+    IOSurfaceRef found = nullptr;
+    [_ioSurfaceRootCond lock];
+    if (!_ioSurfaceCacheClosing && !_ioSurfaceCacheFaulted) {
+        for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
+            if (!r || r->_isNoCopyReservation || !r->_isUbwc4 || !r->_iosurface) continue;
+            if (r->_state != NMV2IoSurfaceRootStateActive && r->_state != NMV2IoSurfaceRootStateIdle) continue;
+            if (r->_cacheEpoch != _ioSurfaceCacheEpoch) continue;
+            if (r->_iosurfaceId == compId &&
+                (anchorId == 0u || r->_ubwcAnchorSurfaceId == 0u || r->_ubwcAnchorSurfaceId == anchorId)) {
+                CFRetain(r->_iosurface);
+                found = r->_iosurface;
+                break;
+            }
+        }
+    }
+    [_ioSurfaceRootCond unlock];
     return found;
 }
 
@@ -7989,6 +9101,36 @@ nmv2_ios_root_unlocked:
                                              planeHeight:(size_t)planeHeight
                                         lastRowCopyBytes:(size_t)lastRowCopyBytes
                                                    outRc:(int32_t *)outRc {
+    return [self _acquireShadowRootForDevice:device
+                                   iosurface:iosurface
+                                   physRange:physRange
+                                       plane:plane
+                                       slice:slice
+                                     origBpr:origBpr
+                                 planeHeight:planeHeight
+                            lastRowCopyBytes:lastRowCopyBytes
+                                     rotMode:0u
+                                      rotBpp:0u
+                                   physWidth:0u
+                                 shadowWidth:0u
+                                shadowHeight:(uint32_t)planeHeight
+                                       outRc:outRc];
+}
+
+- (NMV2IoSurfaceShadowRoot *)_acquireShadowRootForDevice:(id<MTLDevice>)device
+                                               iosurface:(IOSurfaceRef)iosurface
+                                               physRange:(const NMV2PhysRange &)physRange
+                                                   plane:(NSUInteger)plane
+                                                   slice:(NSUInteger)slice
+                                                 origBpr:(size_t)origBpr
+                                             planeHeight:(size_t)planeHeight
+                                        lastRowCopyBytes:(size_t)lastRowCopyBytes
+                                                 rotMode:(uint8_t)rotMode
+                                                  rotBpp:(uint32_t)rotBpp
+                                               physWidth:(size_t)physWidth
+                                             shadowWidth:(uint32_t)shadowWidth
+                                            shadowHeight:(uint32_t)shadowHeight
+                                                   outRc:(int32_t *)outRc {
     if (outRc) *outRc = NM_V2_OK;
     if (!_dev || !iosurface || origBpr == 0 || planeHeight == 0 ||
         lastRowCopyBytes == 0 || lastRowCopyBytes > origBpr ||
@@ -7997,20 +9139,34 @@ nmv2_ios_root_unlocked:
         _diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
         return nil;
     }
-    if ((uint64_t)origBpr > (UINT32_MAX - 63u)) {
-        if (outRc) *outRc = NM_V2_ERR_INVALID_ARG;
-        _diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
-        return nil;
+    uint64_t shadowBpr64 = 0ULL;
+    size_t effShadowH = planeHeight;
+    if (rotMode != 0u) {
+        if (rotBpp == 0u || physWidth == 0u || shadowWidth == 0u || shadowHeight == 0u ||
+            (uint64_t)physWidth * (uint64_t)rotBpp > (uint64_t)origBpr ||
+            (uint64_t)shadowWidth > (UINT32_MAX - 63u) / (uint64_t)rotBpp) {
+            if (outRc) *outRc = NM_V2_ERR_INVALID_ARG;
+            _diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
+            return nil;
+        }
+        shadowBpr64 = ((uint64_t)shadowWidth * (uint64_t)rotBpp + 63ULL) & ~63ULL;
+        effShadowH = (size_t)shadowHeight;
+    } else {
+        if ((uint64_t)origBpr > (UINT32_MAX - 63u)) {
+            if (outRc) *outRc = NM_V2_ERR_INVALID_ARG;
+            _diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
+            return nil;
+        }
+        shadowBpr64 = ((uint64_t)origBpr + 63ULL) & ~63ULL;
     }
-    const uint64_t shadowBpr64 = ((uint64_t)origBpr + 63ULL) & ~63ULL;
     if (shadowBpr64 == 0ULL || shadowBpr64 > UINT32_MAX ||
-        (uint64_t)planeHeight > (UINT64_MAX - 4095ULL) / shadowBpr64) {
+        (uint64_t)effShadowH > (UINT64_MAX - 4095ULL) / shadowBpr64) {
         if (outRc) *outRc = NM_V2_ERR_INVALID_ARG;
         _diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
         return nil;
     }
     const uint32_t shadowBpr = (uint32_t)shadowBpr64;
-    const uint64_t shadowViewBytes = shadowBpr64 * (uint64_t)planeHeight;
+    const uint64_t shadowViewBytes = shadowBpr64 * (uint64_t)effShadowH;
     const uint64_t shadowAllocBytes = (shadowViewBytes + 4095ULL) & ~4095ULL;
     const uint64_t maxBo = _devInfo.max_bo_bytes ? _devInfo.max_bo_bytes : (512ULL * 1024ULL * 1024ULL);
     if (shadowAllocBytes == 0ULL || shadowAllocBytes > maxBo) {
@@ -8048,7 +9204,12 @@ nmv2_ios_root_unlocked:
                 r->_physRange.byteExtent == physRange.byteExtent &&
                 r->_origBpr == origBpr &&
                 r->_planeHeight == planeHeight &&
-                r->_lastRowCopyBytes == lastRowCopyBytes) {
+                r->_lastRowCopyBytes == lastRowCopyBytes &&
+                r->_rotMode == rotMode &&
+                r->_rotBpp == rotBpp &&
+                r->_physWidth == physWidth &&
+                r->_shadowWidth == shadowWidth &&
+                r->_shadowHeight == (uint32_t)effShadowH) {
                 matched = r;
                 break;
             }
@@ -8082,6 +9243,11 @@ nmv2_ios_root_unlocked:
         placeholder->_origBpr = origBpr;
         placeholder->_planeHeight = planeHeight;
         placeholder->_lastRowCopyBytes = lastRowCopyBytes;
+        placeholder->_physWidth = physWidth;
+        placeholder->_shadowWidth = shadowWidth;
+        placeholder->_shadowHeight = (uint32_t)effShadowH;
+        placeholder->_rotBpp = rotBpp;
+        placeholder->_rotMode = rotMode;
         placeholder->_shadowBpr = shadowBpr;
         placeholder->_shadowViewBytes = shadowViewBytes;
         placeholder->_shadowAllocBytes = shadowAllocBytes;
@@ -8609,7 +9775,7 @@ nmv2_ios_root_unlocked:
         }
     };
     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
-        const int32_t crc = nm_v2_batch_commit(_dev, batch, outFence);
+        const int32_t crc = nm_v2_base0_commit(batch, ^{ return nm_v2_batch_commit(self->_dev, batch, outFence); });
         if (crc == NM_V2_OK) {
             logPassEmitPeriodic();
             const uint64_t nowNs = nm_v2_uptime_ns();
@@ -8687,7 +9853,7 @@ nmv2_ios_root_unlocked:
         gNmCpuProf.commitSeedsNs.fetch_add(tFfi0 - tSeeds0, std::memory_order_relaxed);
         gNmCpuProf.commitSeedsTotal.fetch_add(count, std::memory_order_relaxed);
     }
-    const int32_t crc = nm_v2_batch_commit_with_seeds(_dev, batch, ptr, count, outFence);
+    const int32_t crc = nm_v2_base0_commit(batch, ^{ return nm_v2_batch_commit_with_seeds(self->_dev, batch, ptr, count, outFence); });
     if (profCommitSub) {
         gNmCpuProf.commitFfiNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tFfi0, std::memory_order_relaxed);
     }
@@ -8994,12 +10160,20 @@ nmv2_ios_root_unlocked:
                 } else {
                     const uint8_t *srcBase = (const uint8_t *)surfBase + r->_physRange.relOffset;
                     uint8_t *dstBase = (uint8_t *)r->_res.cpu_ptr;
-                    for (size_t y = 0; y < r->_planeHeight; ++y) {
-                        const size_t rowCopy = (y + 1u < r->_planeHeight) ? r->_origBpr : r->_lastRowCopyBytes;
-                        uint8_t *dstRow = dstBase + y * (size_t)r->_shadowBpr;
-                        memcpy(dstRow, srcBase + y * r->_origBpr, rowCopy);
-                        if ((size_t)r->_shadowBpr > rowCopy) {
-                            memset(dstRow + rowCopy, 0, (size_t)r->_shadowBpr - rowCopy);
+                    if (r->_rotMode != 0u) {
+                        nm_v2_rotate_upload_plane(dstBase, (size_t)r->_shadowBpr,
+                                                  (size_t)r->_shadowWidth, (size_t)r->_shadowHeight,
+                                                  srcBase, r->_origBpr,
+                                                  r->_physWidth, r->_planeHeight,
+                                                  r->_rotBpp, r->_rotMode);
+                    } else {
+                        for (size_t y = 0; y < r->_planeHeight; ++y) {
+                            const size_t rowCopy = (y + 1u < r->_planeHeight) ? r->_origBpr : r->_lastRowCopyBytes;
+                            uint8_t *dstRow = dstBase + y * (size_t)r->_shadowBpr;
+                            memcpy(dstRow, srcBase + y * r->_origBpr, rowCopy);
+                            if ((size_t)r->_shadowBpr > rowCopy) {
+                                memset(dstRow + rowCopy, 0, (size_t)r->_shadowBpr - rowCopy);
+                            }
                         }
                     }
                 }
@@ -9189,9 +10363,17 @@ nmv2_ios_root_unlocked:
                 r->_physRange.byteExtent <= (uint64_t)allocSize - r->_physRange.relOffset) {
                 const uint8_t *srcBase = (const uint8_t *)r->_res.cpu_ptr;
                 uint8_t *dstBase = (uint8_t *)surfBase + r->_physRange.relOffset;
-                for (size_t y = 0; y < r->_planeHeight; ++y) {
-                    const size_t rowCopy = (y + 1u < r->_planeHeight) ? r->_origBpr : r->_lastRowCopyBytes;
-                    memcpy(dstBase + y * r->_origBpr, srcBase + y * (size_t)r->_shadowBpr, rowCopy);
+                if (r->_rotMode != 0u) {
+                    nm_v2_rotate_writeback_plane(dstBase, r->_origBpr,
+                                                 r->_physWidth, r->_planeHeight,
+                                                 srcBase, (size_t)r->_shadowBpr,
+                                                 (size_t)r->_shadowWidth, (size_t)r->_shadowHeight,
+                                                 r->_rotBpp, r->_rotMode);
+                } else {
+                    for (size_t y = 0; y < r->_planeHeight; ++y) {
+                        const size_t rowCopy = (y + 1u < r->_planeHeight) ? r->_origBpr : r->_lastRowCopyBytes;
+                        memcpy(dstBase + y * r->_origBpr, srcBase + y * (size_t)r->_shadowBpr, rowCopy);
+                    }
                 }
                 wbCopyOk = YES;
             }
@@ -9406,9 +10588,14 @@ nmv2_ios_root_unlocked:
         }
     }
 }
-- (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp {
+// The heaps exist from the first texture or sampler handle on. A shader that reads them can run before that, when every handle it is given
+// is nil: with `create` they are made then, so that its slot 0 is the null descriptor and not a read through a stale base address.
+- (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp create:(BOOL)create {
     if (!_tier2HeapsReady.load(std::memory_order_acquire)) {
-        return NO;
+        if (!create) return NO;
+        NMV2_LOCK_RAW(_tier2HeapLock) {
+            if (![self _ensureTier2HeapsLocked]) return NO;
+        }
     }
     if (outTex) *outTex = _tier2TexHeap;
     if (outSmp) *outSmp = _tier2SmpHeap;
@@ -9433,10 +10620,7 @@ nmv2_ios_root_unlocked:
         }
     }
 #if NM_V2_HAS_AIR_COMPILER
-    if (_airCompiler) {
-        nm_air_compiler_destroy(_airCompiler);
-        _airCompiler = nullptr;
-    }
+    _airCompiler.reset();
 #endif
     for (int i = 0; i < 8; ++i) {
         _wavePvtMemBOs[i] = nil;
@@ -9962,7 +11146,11 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
 #include "NativeMetalXR10Board.h"
 #endif
 #ifndef NM_V2_ADVERTISE_EXTENDED_XR10
-#define NM_V2_ADVERTISE_EXTENDED_XR10 TARGET_OS_OSX
+#if TARGET_OS_OSX
+#define NM_V2_ADVERTISE_EXTENDED_XR10 YES
+#else
+#define NM_V2_ADVERTISE_EXTENDED_XR10 nm_v2_xr_on()  // 552 to 555, see NMV2XrStore
+#endif
 #endif
 #ifndef NM_V2_XR10_PANEL_LAYOUT
 #define NM_V2_XR10_PANEL_LAYOUT nullptr
@@ -10124,22 +11312,13 @@ static dispatch_queue_t nm_v2_async_compile_queue(void) {
     return dispatch_get_global_queue(qos, 0);
 }
 
-// NS-inspired (ios-on-switch-lmao 32d576be) bounded async shader/PSO compile dispatcher at caller QoS
-// (capped at USER_INITIATED): caps concurrent background compilations to 3 so cold-start / streaming
-// compile storms never starve foreground render/dispatch threads or NativeAdrenoMetalV2.submit.
+// Dispatch asynchronous shader/PSO compile work onto the global concurrent GCD queue at caller QoS
+// (capped at USER_INITIATED), matching Apple Metal's async completionHandler scheduling without an
+// ad-hoc semaphore throttle (which both under-utilizes CPU cores and causes libdispatch worker
+// overcommit when >N async compiles are queued).
 static void nm_v2_dispatch_async_compile(dispatch_block_t block) {
     if (!block) return;
-    static dispatch_semaphore_t sCompileSem = nil;
-    static dispatch_once_t sOnce;
-    dispatch_once(&sOnce, ^{
-        sCompileSem = dispatch_semaphore_create(3);
-    });
-    dispatch_block_t copied = [block copy];
-    dispatch_async(nm_v2_async_compile_queue(), ^{
-        dispatch_semaphore_wait(sCompileSem, DISPATCH_TIME_FOREVER);
-        copied();
-        dispatch_semaphore_signal(sCompileSem);
-    });
+    dispatch_async(nm_v2_async_compile_queue(), [block copy]);
 }
 
 static inline uint64_t nm_v2_next_trace_id(void) {
@@ -10329,6 +11508,8 @@ static void nm_v2_register_spi_protocols(void);
     BOOL _isGpuRo;               // nm04a Pillar 3: YES iff mapped RO (gpu_access_mask == 1)
     std::atomic<bool> _contentsTouched;
     std::atomic<bool> _gpuEverWritten;
+    const uint64_t *_gpuWrites;  // nm_v2_watch_begin's flag for the memory this buffer was made with, or null
+    uint64_t _watchedToken;
     uint64_t _ownedPoolEpoch;    // nm04a Pillar 3: non-zero when eligible for 64K..2M owned BO pool
     uint64_t _ownedPoolBucketBytes;
     NMV2PhysRange _physRange; // #510: populated for IOSurface / bytesNoCopy host buffers
@@ -10344,8 +11525,69 @@ static void nm_v2_register_spi_protocols(void);
 @property(copy, nullable) NSString *label;
 @end
 
+// NATIVE_METAL_SCANOUT_TWIN=1, or a kernel whose display can read compressed buffers (boot argument ubwc-scanout): the process
+// draws its screen buffers in a private compressed texture. The IOSurface that every other reader uses stays linear; before a
+// command buffer ends, signals an event or presents, the rectangle it changed is copied there. The copy is left out while the
+// kernel answers that the display shows the compressed texture itself (nm_v2_scan_twin, asked for every such command buffer);
+// the IOSurface is stale then, and the first copy after that is a full one. NATIVE_METAL_SCANOUT_TWIN=0: linear as ever, also when
+// NATIVE_METAL_SCANOUT_TWIN_DEFAULT=1 makes it the image's default.
+@class NMV2Texture;
+@interface NMV2ScanTwin : NSObject {
+@public
+    NMV2Texture *_comp;    // private, UBWC
+    NMV2Texture *_linear;  // the IOSurface itself
+    uint32_t _surfaceId;
+    uint32_t _seed;        // IOSurface seed when the two last matched: a CPU write changes it
+    BOOL _valid;           // the compressed copy holds the whole picture
+    BOOL _linearStale;     // the display shows _comp: the IOSurface misses what was drawn since
+    BOOL _neverScan;       // the display must not show _comp (any more)
+    BOOL _told;            // the kernel knows the pair
+    uint32_t _layoutWords[6];  // for the display: pixel offset, pixel pitch, flag pitch, bytes, width, height
+}
+@end
+// A fill, a draw that may cover one, or (batch == nullptr) one that keeps everything before it. For _dropHidden.
+struct NMV2DropDraw {
+    NmV2CommandBatch *batch;
+    __unsafe_unretained NMV2Buffer *buffers[4];  // vertices, matrix, configuration, indices; or the memory below. The command buffer keeps both.
+    __unsafe_unretained NMV2TransientBO *small[3];
+    uint64_t offsets[4], sizes[4];
+    float view[4];  // x, y, width, height
+    NMV2Box clip;
+    uint32_t number, pass, type, start, count, stride, first;
+    int32_t base;
+    bool fill, covers, indexed, wide;
+};
+// The wide formats that QuartzCore calls w40a (552, 553) and w30r (554, 555): 10 bits per color, code 384 is 0 and 894 is 1, 553 and 555 with the
+// sRGB curve. The GPU has no such format. The memory that everyone else sees, an IOSurface for example, holds Apple's bits (_packed). A shader or a
+// pass gets half floats, which are true for one command buffer only: a compute shader unpacks them before their first use and packs them before the
+// command buffer ends, signals or presents. So whoever waits for the command buffer finds the bits, as with any other texture. Copies, the CPU and
+// views with another format use the bits themselves. Textures with several samples, levels or slices, and memoryless ones, are half floats alone.
+// NATIVE_METAL_XR10=0: these formats do not exist, as before.
+@interface NMV2XrStore : NSObject {
+@public
+    NMV2Texture *_packed;   // R32Uint, or RGBA16Uint in the order B, G, R, A
+    NMV2Texture *_half[2];  // the values as they are stored (552, 554), and without the curve (553, 555)
+    uint32_t _surface;
+}
+@end
+enum : uint32_t { kNMV2XrBits, kNMV2XrStored, kNMV2XrLinear };  // which texture of a store; the last two are _half[n - 1]
+enum : uint32_t { kNMV2XrRead, kNMV2XrDraw, kNMV2XrShader };     // what is done with it
+struct NMV2XrUse {
+    NMV2XrStore *store;
+    uint8_t fresh;    // bit n: that texture holds what the bits say
+    uint8_t written;  // that texture has the newest pixels, and the bits do not; 0: no
+    bool shader;      // by a shader, which may have written any alpha
+};
+struct NMV2TwinUse {
+    NMV2ScanTwin *twin;
+    uint32_t x0, y0, x1, y1;  // changed and not yet copied to the IOSurface; empty when x0 >= x1
+};
+
 @interface NMV2Texture : NMV2Object <MTLTexture> {
 @public
+    NMV2ScanTwin *_twin;  // this texture draws into the compressed twin of _iosurface
+    NMV2XrStore *_xr;     // a wide format; views find it in their parent
+    uint32_t _xrWhich;
     __weak id<MTLDevice> _device;
     NMV2BackendBox *_backendBox;
     NmV2ResourceInfo _res;
@@ -10356,6 +11598,9 @@ static void nm_v2_register_spi_protocols(void);
     uint64_t _smallSliceOffset;
     uint64_t _smallSliceAllocSize;
     NMV2IoSurfaceRoot *_iosurfaceRoot; // Live refcounted direct IOSurface root BO holder
+    NmV2ResourceInfo _gpuRotPhysView;  // Non-zero when rotated IOSurface uses GPU A2D rotation at present
+    NMV2PhysRange _gpuRotPhysRange;    // Physical IOSurface range for _gpuRotPhysView (written only at present)
+    uint8_t _gpuRotMode;               // 1=90, 2=180, 3=270 when backed by GPU-rotated IOSurface
     NMV2IoSurfaceShadowRoot *_iosurfaceShadowRoot; // #510: non-nil when plane 0 is 64B-pitched shadow BO
     NMV2IoSurfaceShadowRoot *_plane1ShadowRoot;    // #510: non-nil when bi-planar plane 1 is shadow BO
     BOOL _ownsShadowRootRef; // YES only on top-level wrapper; NO on child views (parent keeps root alive)
@@ -10370,6 +11615,7 @@ static void nm_v2_register_spi_protocols(void);
     uint64_t _heapAllocSize;
     IOSurfaceRef _iosurface;
     NSUInteger _iosurfacePlane;
+    NSUInteger _rotation;
     NSUInteger _bytesPerRow;
     NSUInteger _plane1BytesPerRow;
     NSUInteger _bytesPerImage;
@@ -10926,6 +12172,7 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     uint32_t _vsDriverParamDwords;
     BOOL _vsWritesPsize;
     uint32_t _vsClipMask;
+    BOOL _usesTier2Heaps; // NM_AIR_REFL_USES_TIER2_HEAPS
     uint32_t _shaderFlags;
     uint32_t _idivUboCount;
     uint32_t _idivUboSlots[8];
@@ -11012,6 +12259,8 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     BOOL _usesDescSet1;
     BOOL _hasBindingReflection;
     uint8_t _bitCodeHash[32];
+    uint8_t _sourceHash[32];  // of the code in the metallib; _bitCodeHash becomes the compiled shader's
+    uint32_t _reflFlags;      // NM_AIR_REFL_*; 0: not compiled from a metallib
     uint8_t _fcHash[32];
 #if NM_V2_HAS_AIR_COMPILER
     NmAirCompiledShader _airCompiled;
@@ -11198,6 +12447,7 @@ struct NMV2FastSpecEntry {
     uint32_t _sharedSizeBytes;
     uint32_t _threadsizeMode;
     BOOL _usesSimdgroupMatrix;
+    BOOL _usesTier2Heaps;
     uint32_t _reflectFlags;
     uint32_t _localIdRegid;
     uint32_t _wgidConstid;
@@ -11370,6 +12620,7 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
     uint64_t _fsRwTexSlotMaskLo;
     uint64_t _fsRwTexSlotMaskHi;
     uint32_t _fsFbFetchMask;
+    BOOL _usesTier2Heaps;
     uint32_t _fsColorWriteMask;
     uint32_t _maxBindlessSlot;   // max of the VS and FS reflected slots (shared descriptor set 0)
     uint32_t _vsMaxBindlessSlot;
@@ -11414,6 +12665,9 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
     uint32_t _vertexBindingCount;
     NmV2VertexAttrDesc _vertexAttrs[kNMV2MaxVertexAttrs];
     uint32_t _vertexAttrCount;
+    BOOL _plainCoverage;             // it rasterizes, without alpha to coverage
+    uint8_t _knownVertexShader;      // nm_v2_known_vertex_shader
+    std::atomic<uint8_t> _dropKind;  // NMV2DropKind, worked out at the first draw
     NSString *_label;
 }
 @property(readonly, nullable) NSString *label;
@@ -12322,10 +13576,12 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint64_t _fenceValue;
     MTLCommandBufferStatus _status;
     NSError *_error;
+    NSError *_refused;  // a copy the driver could not encode: the other commands run, and the command buffer ends with this error
     NSMutableDictionary *_userDictionary;
     NSMutableArray<MTLCommandBufferHandler> *_scheduledHandlers;
     std::vector<MTLCommandBufferHandler> _completedHandlers;
     NSMutableArray<NMV2PendingPresent *> *_presentedDrawables;
+    NSMutableArray<NMV2Texture *> *_pendingGpuRotPresentTextures;
     NSMutableArray<NMV2PendingEventOp *> *_pendingEventWaits;
     NSMutableArray<NMV2PendingEventOp *> *_pendingEventSignals;
     NSMutableArray<NMV2CmdSegment *> *_segments;
@@ -12369,6 +13625,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     BOOL _submitDone;
     std::atomic<bool> _submitDoneAtomic;
     uint32_t _waitCondWaiters;
+    uint64_t _watchedJob;             // nm_v2_watch_job_made's number, 0 when it has been given back
     BOOL _gpuFenceRetired;            // #510 F1: GPU fence + direct lease retired on _completionQueue
     BOOL _completionStatePublished;
     BOOL _scheduledHandlersDone;
@@ -12396,6 +13653,8 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint32_t _opCountAtCommit;
     uint32_t _drawsAtCommit;
     uint32_t _dispatchesAtCommit;
+    std::vector<NMV2DropDraw> _dropDraws;
+    const void *_base0Batch;  // the batch of the last pass, nm_v2_base0_on only
     BOOL _inRenderPass; // #510: YES while inside an active NMV2RenderCommandEncoder
     std::atomic<uint32_t> _activeEncoderTotalAtomic;
     uint32_t _activeRenderEncCount;
@@ -12449,13 +13708,13 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     NMV2Buffer *_gpuTsBuffer;
     uint32_t _gpuTsSlot;
     uint8_t _gpuTsState;
-    // kNMV2PassTiming: this command buffer's timestamp block and what each sample marks.
+    // Pass timing: this command buffer's timestamp block and what each sample marks.
     NMV2Buffer *_passTsBuffer;
     uint32_t _passTsBlock;
     uint32_t _passTsCount;
     BOOL _passTsOff;
-    uint8_t _passTsKind[kNMV2PassTsMarks];
-    uint32_t _passTsInfo[kNMV2PassTsMarks];
+    std::unique_ptr<NMV2PassMarks> _passTsMarks;
+    uint64_t _passWhat;
     BOOL _fpTracked;
     std::atomic<uint8_t> _directWaitState; // 0=idle, 1=armed, 2=claimed
     uint64_t _directWaitFence;
@@ -12466,11 +13725,24 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint64_t _directWaitDeadlineNs;
     double _profSubmitT0;
     std::vector<NMV2ProfDispatch> _profDispatches;
+    std::vector<NMV2XrUse> _xrUses;
+    std::vector<NMV2TwinUse> _twinUses;  // compressed screen buffers this command buffer writes
 }
+- (void)_twinPrepare:(NMV2ScanTwin *)twin replacesAll:(BOOL)replacesAll;
+- (void)_twinChanged:(NMV2ScanTwin *)twin x0:(uint32_t)x0 y0:(uint32_t)y0 x1:(uint32_t)x1 y1:(uint32_t)y1;
+- (void)_twinBlitInto:(NMV2Texture *)tex origin:(MTLOrigin)origin size:(MTLSize)size;
+- (BOOL)_twinShow:(NMV2ScanTwin *)twin;
+- (void)_twinCopyOut;
+- (BOOL)_xrUse:(NMV2Texture *)tex as:(uint32_t)use all:(BOOL)all;
+- (BOOL)_xrStore:(NMV2XrStore *)store which:(uint32_t)which as:(uint32_t)use all:(BOOL)all;
+- (void)_xrPackAll;
+- (void)_dropHidden;
+- (void)_twinDistrust;
 @property(copy, nullable) NSString *label;
 - (NSMutableDictionary *)userDictionary;
 - (void)configWithCommandBufferDescriptor:(MTLCommandBufferDescriptor *)descriptor;
 - (BOOL)_sealCurrentBatchSegment;
+- (void)_emitPendingGpuRotPresents;
 - (BOOL)_recordCommandAccesses:(const std::vector<NMV2CmdPhysAccess> &)accesses
                     allowSplit:(BOOL)allowSplit
                    outDidSplit:(BOOL *)outDidSplit;
@@ -12509,6 +13781,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
                                fenceRetired:(BOOL)fenceRetired
                                 deviceState:(NMV2DeviceState *)capturedState;
 - (void)_nmPassMark:(uint8_t)kind info:(uint32_t)info drain:(BOOL)drain;
+- (void)_nmMarkEnd;
 @end
 
 static BOOL nm_v2_cb_data_arena_slice_fast(
@@ -12653,6 +13926,8 @@ struct NMV2SingleSampleResolveCopy {
     uint32_t _viewportCount;
     uint32_t _scissorCount;
     BOOL _viewportScissorDirty;
+    NMV2ScanTwin *_twin;  // color(0) is a compressed screen buffer; what the pass changed in it:
+    uint32_t _twinX0, _twinY0, _twinX1, _twinY1;
     uint32_t _renderWidth;
     uint32_t _renderHeight;
     uint32_t _cullMode;
@@ -12718,6 +13993,9 @@ struct NMV2SingleSampleResolveCopy {
     __unsafe_unretained NMV2Buffer *_visibilityResultBuffer; // retained in _cmdBuf->_retainedObjects
     MTLVisibilityResultMode _visibilityMode;
     NSUInteger _visibilityOffset;
+    BOOL _drop;             // NATIVE_METAL_DROP_HIDDEN and a pass it can follow
+    uint32_t _dropPending;  // draws noted since the last draw that keeps them and that may be taken out
+    uint32_t _base0Pass;    // its place in the batch, nm_v2_base0_on only
 }
 @property(copy, nullable) NSString *label;
 - (BOOL)_flushPendingIndexedDraws;
@@ -12790,6 +14068,102 @@ static inline NMV2Texture *nm_v2_as_texture(__unsafe_unretained id obj) {
     if (__builtin_expect(!sCls, 0)) sCls = [NMV2Texture class];
     if (__builtin_expect(object_getClass(obj) == sCls, 1)) return (NMV2Texture *)obj;
     return [obj isKindOfClass:sCls] ? (NMV2Texture *)obj : nil;
+}
+
+#ifdef NM_V2_HOST_TEST
+// The mock kernel has no display: the test says what it answers.
+extern "C" { int32_t nm_v2_host_test_scan_answer = -1; }
+template <class... Args> static int32_t nm_v2_host_test_scan(const Args &...) { return nm_v2_host_test_scan_answer; }
+#define nm_v2_scan_twin nm_v2_host_test_scan
+#endif
+// 1 the display shows the compressed copy (or the message was understood), 0 not now, negative never.
+static int32_t nm_v2_twin_tell(NMV2ScanTwin *twin, uint32_t flags) {
+    NMV2Texture *lin = twin->_linear, *comp = twin->_comp;
+    NmV2Device *dev = nm_v2_dev_ptr(lin->_device, lin->_backendBox);
+    if (!dev || lin->_res.token_id == 0 || comp->_res.token_id == 0) return -1;
+    return nm_v2_scan_twin(dev, lin->_res.token_id, lin->_res.token_generation, lin->_res.token_kind, lin->_res.token_flags,
+                           comp->_res.token_id, comp->_res.token_generation, comp->_res.token_kind, comp->_res.token_flags,
+                           flags, twin->_layoutWords);
+}
+@implementation NMV2ScanTwin
+- (void)dealloc {
+    if (_told) (void)nm_v2_twin_tell(self, NM_V2_SCAN_FORGET);
+}
+@end
+static BOOL nm_v2_scan_twin_enabled(NmV2Device *dev) {
+    static std::atomic<int> sOn{-1};
+    int on = sOn.load(std::memory_order_relaxed);
+    if (__builtin_expect(on >= 0, 1)) return on != 0;
+    const char *e = getenv("NATIVE_METAL_SCANOUT_TWIN");
+    // The image's own choice, in the launchd job. A job's variables win over `launchctl setenv`, so it needs a name of its own to stay switchable.
+    const char *d = getenv("NATIVE_METAL_SCANOUT_TWIN_DEFAULT");
+    if (e && (e[0] == '0' || e[0] == '1')) on = (e[0] == '1');
+    else if (d && d[0] == '1') on = 1;
+    else on = (nm_v2_is_window_server_proc() && dev && nm_v2_scan_twin(dev, 0, 0, 0, 0, 0, 0, 0, 0, 0, nullptr) == 1);
+    sOn.store(on, std::memory_order_relaxed);
+    return on != 0;
+}
+static std::atomic<bool> gNmTwinLive{false};  // a twin exists; keeps the checks below free when the switch is off
+static NMV2Lock gNmTwinLock;                  // guards _valid and _seed of every twin, and the table of twins
+static struct {
+    std::atomic<uint32_t> made, refusedShared, refusedUsage, linearReads, frames, outs, ins, shown, touched;
+    std::atomic<uint64_t> outPixels, inPixels;
+} gNmTwinStats;
+static inline NMV2ScanTwin *nm_v2_twin_of(__unsafe_unretained NMV2Texture *tex) {
+    if (__builtin_expect(!gNmTwinLive.load(std::memory_order_relaxed), 1)) return nil;
+    for (unsigned depth = 0; tex && depth < 8u; ++depth) {
+        if (tex->_twin) return tex->_twin;
+        tex = tex->_parentTexture;
+    }
+    return nil;
+}
+// The texture a shader or a copy may read: the IOSurface itself while the compressed copy does not hold the picture.
+static inline NMV2Texture *nm_v2_twin_readable(__unsafe_unretained NMV2Texture *tex) {
+    if (__builtin_expect(!gNmTwinLive.load(std::memory_order_relaxed), 1) || !tex || !tex->_twin) return tex;
+    __unsafe_unretained NMV2ScanTwin *twin = tex->_twin;
+    BOOL current = NO;
+    NMV2_LOCK_RAW(gNmTwinLock) {
+        current = twin->_linearStale || (twin->_valid && twin->_seed == IOSurfaceGetSeed(tex->_iosurface));
+    }
+    if (current) return tex;
+    gNmTwinStats.linearReads.fetch_add(1u, std::memory_order_relaxed);
+    return twin->_linear;
+}
+
+static void nm_v2_twin_make_linear(NMV2ScanTwin *twin);
+
+@implementation NMV2XrStore
+@end
+static NMV2Texture *nm_v2_xr_texture(NMV2XrStore *store, MTLTextureDescriptor *desc);
+static bool nm_v2_xr_on(void) {
+    static const bool sOn = [] {
+        const char *e = getenv("NATIVE_METAL_XR10");
+        if (e && (e[0] == '0' || e[0] == '1')) return e[0] == '1';
+#if TARGET_OS_IPHONE
+        return true;
+#else
+        return false;
+#endif
+    }();
+    return sOn;
+}
+static inline bool nm_v2_xr_format(MTLPixelFormat f) { return (uint64_t)f - (uint64_t)MTLPixelFormatBGRA10_XR < 4u && nm_v2_xr_on(); }
+static inline bool nm_v2_xr_wide(MTLPixelFormat f) { return (uint64_t)f < (uint64_t)MTLPixelFormatBGR10_XR; }
+static inline uint32_t nm_v2_xr_which(MTLPixelFormat f) { return (uint64_t)f & 1u ? kNMV2XrLinear : kNMV2XrStored; }
+static std::atomic<bool> gNmXrLive{false};  // a store exists; keeps the checks below free without one
+static struct {
+    std::atomic<uint32_t> made[4], shared[4], plain, packs, unpacks, late, handles, refused;
+    std::atomic<uint64_t> packed, unpacked;
+} gNmXrStats;
+// The store behind a texture or a view of it, nil if it has none.
+static inline NMV2XrStore *nm_v2_xr_of(__unsafe_unretained NMV2Texture *tex, uint32_t *which = nullptr) {
+    if (__builtin_expect(!gNmXrLive.load(std::memory_order_relaxed), 1)) return nil;
+    for (unsigned depth = 0; tex && depth < 8u; ++depth, tex = tex->_parentTexture) {
+        if (!tex->_xr) continue;
+        if (which) *which = tex->_xrWhich;
+        return tex->_xr;
+    }
+    return nil;
 }
 
 static inline NMV2SamplerState *nm_v2_as_sampler(__unsafe_unretained id obj) {
@@ -12894,6 +14268,7 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
 
 static inline BOOL nm_v2_texture_effective_phys_range(__unsafe_unretained NMV2Texture *tex, NMV2PhysRange *outRange) {
     if (!tex || !outRange) return NO;
+    if (tex->_gpuRotMode != 0u) return NO;
     if (tex->_iosurfaceShadowRoot) {
         *outRange = tex->_iosurfaceShadowRoot->_physRange;
         return outRange->byteExtent > 0ULL;
@@ -12904,6 +14279,7 @@ static inline BOOL nm_v2_texture_effective_phys_range(__unsafe_unretained NMV2Te
     }
     __unsafe_unretained NMV2Texture *cur = tex;
     for (uint32_t d = 0; cur && d < 16u; ++d) {
+        if (cur->_gpuRotMode != 0u) return NO;
         if (cur->_iosurfaceShadowRoot) {
             *outRange = cur->_iosurfaceShadowRoot->_physRange;
             return outRange->byteExtent > 0ULL;
@@ -12999,13 +14375,30 @@ static inline void nm_v2_sync_buffer_shadow_tex(__unsafe_unretained NMV2Texture 
     }
 }
 
+// Whether the display shows this surface; on iOS the screen buffers are plain BGRA, and only the kernel can tell them from others.
+static uint8_t nm_v2_display_shows(__unsafe_unretained NMV2Texture *base) {
+    __unsafe_unretained NMV2IoSurfaceRoot *root = base->_iosurfaceRoot;
+    uint8_t known = root->_screen.load(std::memory_order_relaxed);
+    if (known == kNMV2ShownNotYet) {
+        static const uint32_t none[6] = {};
+        NmV2Device *dev = nm_v2_dev_ptr(base->_device, base->_backendBox);
+        if (!dev || root->_res.token_id == 0) return kNMV2ShownCannotTell;
+        const int32_t r = nm_v2_scan_twin(dev, root->_res.token_id, root->_res.token_generation, root->_res.token_kind,
+                                          root->_res.token_flags, 0, 0, 0, 0, NM_V2_SCAN_ASK, none);
+        known = r == 1 ? kNMV2ShownYes : r < 0 ? kNMV2ShownCannotTell : kNMV2ShownNotYet;
+        root->_screen.store(known, std::memory_order_relaxed);
+    }
+    return known;
+}
 // WindowServer / replayd return linear capture IOSurfaces (screencapture, ScreenCaptureKit,
 // CGDisplayCreateImage) over IPC after commit/scheduled without waiting for GPU completion,
 // relying on IOGPUFamily's implicit write-fence sync inside IOSurfaceLock (absent on UniXNU).
 // Detect direct writes to non-swapchain linear IOSurfaces so the compositor waits for GPU
-// retirement + cache invalidation before signaling scheduled/returning.
+// retirement + cache invalidation before signaling scheduled/returning. The rule: NMV2ScreenRules.h.
+// NATIVE_METAL_SCREEN_SYNC=1: wait for the display's own surfaces too.
 static inline BOOL nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Texture *tex) {
-    if (__builtin_expect(!nm_v2_is_window_server_proc() && !nm_v2_is_replayd_proc(), 1)) return NO;
+    const BOOL isWs = nm_v2_is_window_server_proc();
+    if (__builtin_expect(!isWs && !nm_v2_is_replayd_proc(), 1)) return NO;
     static const bool sDisableCaptureSync = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_CAPTURE_SYNC");
         return e && e[0] != '\0' && e[0] != '0';
@@ -13017,7 +14410,43 @@ static inline BOOL nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Te
     if (base->_layout == NM_LAYOUT_UBWC_4) return NO;
     const OSType fourcc = IOSurfaceGetPixelFormat(base->_iosurface);
     if (fourcc == 0x26424741u /* '&BGA' */ || fourcc == 0x26773461u /* '&w4a' */) return NO;
+    // Where the kernel cannot tell (macOS): active compositor surfaces retained by SkyLight/CoreAnimation (e.g. menu bar
+    // 3000x90 and fullscreen window transition snapshots) are in use and consumed on the GPU ring, and passes inside
+    // `CAWindowServerDisplay beginExternalUpdate..finishExternalUpdate` are synchronized with GPU/DPU fences.
+    static const bool sScreenSync = []() { const char *e = getenv("NATIVE_METAL_SCREEN_SYNC"); return e && e[0] == '1'; }();
+    uint8_t shown = isWs ? nm_v2_display_shows(base) : (uint8_t)kNMV2ShownCannotTell;
+    if (sScreenSync && shown == kNMV2ShownYes) shown = kNMV2ShownNotYet;
+    if (!nm_v2_surface_write_waits(isWs, shown, isWs && IOSurfaceIsInUse(base->_iosurface),
+                                   isWs && nm_v2_is_ws_in_external_update())) return NO;
+    if (isWs && shown == kNMV2ShownNotYet && !base->_iosurfaceRoot->_captureNoted.exchange(true, std::memory_order_relaxed)) {
+        os_log(nm_v2_os_log(), "nmv2 waits for surface %u %zux%zu in use %d", (unsigned)IOSurfaceGetID(base->_iosurface),
+               IOSurfaceGetWidth(base->_iosurface), IOSurfaceGetHeight(base->_iosurface), (int)IOSurfaceIsInUse(base->_iosurface));
+    }
+    if (__builtin_expect(isWs && gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+        gNmCpuProf.lastCapW.store((uint32_t)IOSurfaceGetWidth(base->_iosurface), std::memory_order_relaxed);
+        gNmCpuProf.lastCapH.store((uint32_t)IOSurfaceGetHeight(base->_iosurface), std::memory_order_relaxed);
+        gNmCpuProf.lastCapFourcc.store((uint32_t)fourcc, std::memory_order_relaxed);
+        gNmCpuProf.lastCapUseCount.store((uint32_t)IOSurfaceIsInUse(base->_iosurface), std::memory_order_relaxed);
+        void *frames[8];
+        int n = backtrace(frames, 8);
+        uint32_t cnt = 0;
+        for (int i = 1; i < n && cnt < 6; ++i) {
+            gNmCpuProf.lastCapBt[cnt++].store((uintptr_t)frames[i], std::memory_order_relaxed);
+        }
+        gNmCpuProf.lastCapBtLen.store(cnt, std::memory_order_relaxed);
+    }
     return YES;
+}
+
+static inline NMV2Texture *nm_v2_texture_gpu_rot_root(__unsafe_unretained NMV2Texture *tex) {
+    __unsafe_unretained NMV2Texture *cur = tex;
+    for (uint32_t d = 0; cur && d < 16u; ++d) {
+        if (cur->_gpuRotMode != 0u && cur->_gpuRotPhysView.token_id != 0) {
+            return cur;
+        }
+        cur = cur->_parentTexture;
+    }
+    return nil;
 }
 
 static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> &out,
@@ -13025,15 +14454,22 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> 
                                                  BOOL isWrite) {
     if (!tex) return;
     // Fast-exit for private owned/heap textures (90%+ of WindowServer texture binds):
-    // no buffer shadow, no IOSurface/CPU physRange, no parent texture/buffer, no plane 1.
+    // no buffer shadow, no IOSurface/CPU physRange, no parent texture/buffer, no plane 1, no GPU rot.
     if (__builtin_expect(!tex->_isBufferShadow && !tex->_iosurfaceShadowRoot &&
                          tex->_physRange.byteExtent == 0ULL && !tex->_parentTexture &&
                          !tex->_parentBuffer && !tex->_plane1ShadowRoot &&
-                         tex->_plane1Res.token_id == 0u, 1)) {
+                         tex->_plane1Res.token_id == 0u && tex->_gpuRotMode == 0u, 1)) {
         return;
     }
     if (tex->_isBufferShadow) {
         nm_v2_sync_buffer_shadow_tex(tex);
+    }
+    if (isWrite) {
+        NMV2Texture *rotRoot = nm_v2_texture_gpu_rot_root(tex);
+        if (rotRoot) {
+            out.push_back(NMV2CmdPhysAccess{nil, NMV2PhysRange{}, NmV2ResourceInfo{}, YES, NO, rotRoot});
+            return;
+        }
     }
     const BOOL syncDirect = isWrite && nm_v2_is_ws_linear_iosurface_write(tex);
     // Plane 0 (shadow OR direct)
@@ -13096,6 +14532,7 @@ static inline void nm_v2_latch_buffer_gpu_written(__unsafe_unretained NMV2Buffer
         buf->_noCopyRoot->_everGpuWritten.store(true, std::memory_order_release);
         if (bb) os_unfair_lock_unlock(&bb->_didModifyFastLock);
     }
+    if (buf->_gpuWrites) nm_v2_watch_note(nm_v2_dev_ptr(buf->_device, buf->_backendBox), buf->_watchedToken);
 }
 
 static inline void nm_v2_append_buffer_subrange_access(std::vector<NMV2CmdPhysAccess> &out,
@@ -14286,6 +15723,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
 }
 static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) {
     if (!buf) return;
+    if (buf->_gpuWrites) __atomic_store_n(const_cast<uint64_t *>(buf->_gpuWrites), UINT64_MAX, __ATOMIC_RELEASE);  // from now on it can be written under another token
     os_unfair_lock_lock(&buf->_childViewLock);
     if (viewTok == 0ULL) {
         buf->_childViewOverflow.store(true, std::memory_order_release);
@@ -14537,6 +15975,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
     return [self newLinearTextureWithDescriptor:desc offset:offset bytesPerRow:bytesPerRow bytesPerImage:0];
 }
 - (void)dealloc {
+    NM_CPUPROF_SCOPE(kNmProfDeallocBuf);
     NMV2DeviceState *st = nm_v2_state(_device);
     if (st && _res.gpu_va != 0ULL && _res.token_id != 0ULL) {
         [st _unregisterBufferVa:_res.gpu_va tokenId:_res.token_id];
@@ -14545,6 +15984,8 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
         [st _invalidateShadowRootsOverlappingRange:_physRange];
     }
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+    if (_gpuWrites && dev) nm_v2_watch_end(dev, _watchedToken);  // before the pool can give the memory to another buffer
+    _gpuWrites = nullptr;
     uint32_t hostDestroyStatus = NM_V2_DESTROY_FREED;
     if (_smallSlab) {
         // nm03 P0-3: Dual-gate small-buffer slab slice teardown (ObjC dealloc + 0-trap status-page retire).
@@ -14776,7 +16217,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
 }
 - (id<MTLDevice>)device { return _device; }
 - (id<MTLBuffer>)buffer { return _parentBuffer; }
-- (id<MTLTexture>)parentTexture { return _parentTexture; }
+- (id<MTLTexture>)parentTexture { return _xr ? nil : _parentTexture; }
 - (id<MTLResource>)rootResource {
     NMV2Texture *cur = self;
     while (cur->_parentTexture) {
@@ -14825,7 +16266,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
 - (NSInteger)compressionFeedback { return 0; }
 - (NSUInteger)compressionFootprint { return 0; }
-- (NSUInteger)rotation { return 0; }
+- (NSUInteger)rotation { return _rotation; }
 - (NSUInteger)numFaces {
     return (_desc && (_desc.textureType == MTLTextureTypeCube || _desc.textureType == MTLTextureTypeCubeArray))
         ? 6 : 1;
@@ -14846,7 +16287,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
 - (IOSurfaceRef)iosurface { return _iosurface; }
 - (NSUInteger)iosurfacePlane { return _iosurfacePlane; }
 - (NSUInteger)bufferOffset { return _bufferOffset; }
-- (NSUInteger)bufferBytesPerRow { return _iosurfaceShadowRoot ? _iosurfaceShadowRoot->_origBpr : (_isBufferShadow ? _bufShadowOrigBpr : _bytesPerRow); }
+- (NSUInteger)bufferBytesPerRow { return _iosurfaceShadowRoot ? ((_iosurfaceShadowRoot->_rotMode != 0u) ? _bytesPerRow : _iosurfaceShadowRoot->_origBpr) : (_isBufferShadow ? _bufShadowOrigBpr : _bytesPerRow); }
 - (uint64_t)gpuAddress {
     NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.gpu_va; }
 }
@@ -14857,6 +16298,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
     return [self gpuResourceID]._impl;
 }
 - (MTLResourceID)gpuResourceID {
+    if (__builtin_expect(nm_v2_xr_of(self) != nil, 0)) gNmXrStats.handles.fetch_add(1u, std::memory_order_relaxed);  // needs useResource: to be up to date
     uint32_t slot = __atomic_load_n(&_tier2TexSlot, __ATOMIC_ACQUIRE);
     if (slot == 0u) {
         NMV2DeviceState *st = nm_v2_state(_device);
@@ -15634,6 +17076,17 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     if (_isImmutableGpuRo || (_desc && _desc.sampleCount > 1)) {
         return;
     }
+    if (nm_v2_xr_format(_desc.pixelFormat)) {
+        [nm_v2_xr_of(self)->_packed replaceRegion:region mipmapLevel:level slice:slice withBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage];
+        return;
+    }
+    if (_twin) {
+        nm_v2_twin_make_linear(_twin);
+        [_twin->_linear replaceRegion:region mipmapLevel:level slice:slice withBytes:pixelBytes bytesPerRow:bytesPerRow
+                        bytesPerImage:bytesPerImage];
+        NMV2_LOCK_RAW(gNmTwinLock) { _twin->_valid = NO; }
+        return;
+    }
     if (_isPvrtcEmulated) {
         if (!_res.cpu_ptr || !pixelBytes || region.size.width == 0 || region.size.height == 0 ||
             region.size.depth == 0) {
@@ -15816,10 +17269,20 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         // in-flight GPU writeback) and invalidate `_shadowHasValidData`.
         NMV2IoSurfaceShadowRoot *sr = _iosurfaceShadowRoot;
         NMV2DeviceState *st = nm_v2_state(_device);
-        if (!st || level != 0 || slice != 0 || region.origin.z != 0 || region.size.depth != 1 ||
-            region.origin.y > sr->_planeHeight || region.size.height > sr->_planeHeight - region.origin.y ||
-            xByteOff > sr->_origBpr || copyRow > sr->_origBpr - xByteOff) {
+        if (!st || level != 0 || slice != 0 || region.origin.z != 0 || region.size.depth != 1) {
             return;
+        }
+        if (sr->_rotMode == 0u) {
+            if (region.origin.y > sr->_planeHeight || region.size.height > sr->_planeHeight - region.origin.y ||
+                xByteOff > sr->_origBpr || copyRow > sr->_origBpr - xByteOff) {
+                return;
+            }
+        } else {
+            if (region.origin.x > sr->_shadowWidth || region.size.width > sr->_shadowWidth - region.origin.x ||
+                region.origin.y > sr->_shadowHeight || region.size.height > sr->_shadowHeight - region.origin.y ||
+                bpp != sr->_rotBpp) {
+                return;
+            }
         }
         BOOL faulted = NO;
         if (![st _acquireSingleShadowReservation:sr outFaulted:&faulted]) {
@@ -15846,14 +17309,28 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
             if (surfBase && sr->_physRange.relOffset <= (uint64_t)allocSize &&
                 sr->_physRange.byteExtent <= (uint64_t)allocSize - sr->_physRange.relOffset) {
                 uint8_t *dstPlane = (uint8_t *)surfBase + sr->_physRange.relOffset;
-                const size_t lastDstY = (size_t)(region.origin.y + region.size.height - 1u);
-                const size_t lastRowLimit = (lastDstY + 1u < sr->_planeHeight) ? sr->_origBpr : sr->_lastRowCopyBytes;
-                if ((size_t)xByteOff <= lastRowLimit && (size_t)copyRow <= lastRowLimit - (size_t)xByteOff) {
-                    const uint64_t dstStartOff = (uint64_t)region.origin.y * (uint64_t)sr->_origBpr + (uint64_t)xByteOff;
-                    (void)nm_v2_copy_2d_rows_safe(
-                        dstPlane, sr->_physRange.byteExtent, dstStartOff, (uint64_t)sr->_origBpr, 0ULL, 0ULL,
-                        (const uint8_t *)pixelBytes, UINT64_MAX, 0ULL, (uint64_t)srcStride, 0ULL, 0ULL,
-                        NO, (size_t)copyRow, (size_t)region.size.height, 1u);
+                if (sr->_rotMode != 0u) {
+                    const uint8_t *srcBytes = (const uint8_t *)pixelBytes;
+                    for (size_t dy = 0; dy < (size_t)region.size.height; ++dy) {
+                        const size_t ly = (size_t)region.origin.y + dy;
+                        const uint8_t *srcRow = srcBytes + dy * (size_t)srcStride;
+                        for (size_t dx = 0; dx < (size_t)region.size.width; ++dx) {
+                            const size_t lx = (size_t)region.origin.x + dx;
+                            size_t px = 0, py = 0;
+                            nm_v2_rot_map_log_to_phys(lx, ly, sr->_physWidth, sr->_planeHeight, sr->_rotMode, &px, &py);
+                            memcpy(dstPlane + py * sr->_origBpr + px * sr->_rotBpp, srcRow + dx * sr->_rotBpp, sr->_rotBpp);
+                        }
+                    }
+                } else {
+                    const size_t lastDstY = (size_t)(region.origin.y + region.size.height - 1u);
+                    const size_t lastRowLimit = (lastDstY + 1u < sr->_planeHeight) ? sr->_origBpr : sr->_lastRowCopyBytes;
+                    if ((size_t)xByteOff <= lastRowLimit && (size_t)copyRow <= lastRowLimit - (size_t)xByteOff) {
+                        const uint64_t dstStartOff = (uint64_t)region.origin.y * (uint64_t)sr->_origBpr + (uint64_t)xByteOff;
+                        (void)nm_v2_copy_2d_rows_safe(
+                            dstPlane, sr->_physRange.byteExtent, dstStartOff, (uint64_t)sr->_origBpr, 0ULL, 0ULL,
+                            (const uint8_t *)pixelBytes, UINT64_MAX, 0ULL, (uint64_t)srcStride, 0ULL, 0ULL,
+                            NO, (size_t)copyRow, (size_t)region.size.height, 1u);
+                    }
                 }
             }
             IOSurfaceUnlock(sr->_iosurface, 0, nullptr);
@@ -15936,6 +17413,16 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
      mipmapLevel:(NSUInteger)level
            slice:(NSUInteger)slice {
     if (_desc && _desc.sampleCount > 1) {
+        return;
+    }
+    if (nm_v2_xr_format(_desc.pixelFormat)) {
+        [nm_v2_xr_of(self)->_packed getBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage fromRegion:region mipmapLevel:level slice:slice];
+        return;
+    }
+    if (_twin) {
+        nm_v2_twin_make_linear(_twin);
+        [_twin->_linear getBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage fromRegion:region
+                     mipmapLevel:level slice:slice];
         return;
     }
     if (_layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3) {
@@ -16073,10 +17560,20 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         // (guaranteeing any pending GPU writeback has already published to the IOSurface).
         NMV2IoSurfaceShadowRoot *sr = _iosurfaceShadowRoot;
         NMV2DeviceState *st = nm_v2_state(_device);
-        if (!st || level != 0 || slice != 0 || region.origin.z != 0 || region.size.depth != 1 ||
-            region.origin.y > sr->_planeHeight || region.size.height > sr->_planeHeight - region.origin.y ||
-            xByteOff > sr->_origBpr || copyRow > sr->_origBpr - xByteOff) {
+        if (!st || level != 0 || slice != 0 || region.origin.z != 0 || region.size.depth != 1) {
             return;
+        }
+        if (sr->_rotMode == 0u) {
+            if (region.origin.y > sr->_planeHeight || region.size.height > sr->_planeHeight - region.origin.y ||
+                xByteOff > sr->_origBpr || copyRow > sr->_origBpr - xByteOff) {
+                return;
+            }
+        } else {
+            if (region.origin.x > sr->_shadowWidth || region.size.width > sr->_shadowWidth - region.origin.x ||
+                region.origin.y > sr->_shadowHeight || region.size.height > sr->_shadowHeight - region.origin.y ||
+                bpp != sr->_rotBpp) {
+                return;
+            }
         }
         BOOL faulted = NO;
         if (![st _acquireSingleShadowReservation:sr outFaulted:&faulted]) {
@@ -16100,14 +17597,28 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
             if (surfBase && sr->_physRange.relOffset <= (uint64_t)allocSize &&
                 sr->_physRange.byteExtent <= (uint64_t)allocSize - sr->_physRange.relOffset) {
                 const uint8_t *srcPlane = (const uint8_t *)surfBase + sr->_physRange.relOffset;
-                const size_t lastSrcY = (size_t)(region.origin.y + region.size.height - 1u);
-                const size_t lastRowLimit = (lastSrcY + 1u < sr->_planeHeight) ? sr->_origBpr : sr->_lastRowCopyBytes;
-                if ((size_t)xByteOff <= lastRowLimit && (size_t)copyRow <= lastRowLimit - (size_t)xByteOff) {
-                    const uint64_t srcStartOff = (uint64_t)region.origin.y * (uint64_t)sr->_origBpr + (uint64_t)xByteOff;
-                    (void)nm_v2_copy_2d_rows_safe(
-                        (uint8_t *)pixelBytes, UINT64_MAX, 0ULL, (uint64_t)dstStride, 0ULL, 0ULL,
-                        srcPlane, sr->_physRange.byteExtent, srcStartOff, (uint64_t)sr->_origBpr, 0ULL, 0ULL,
-                        NO, (size_t)copyRow, (size_t)region.size.height, 1u);
+                if (sr->_rotMode != 0u) {
+                    uint8_t *dstBytes = (uint8_t *)pixelBytes;
+                    for (size_t dy = 0; dy < (size_t)region.size.height; ++dy) {
+                        const size_t ly = (size_t)region.origin.y + dy;
+                        uint8_t *dstRow = dstBytes + dy * (size_t)dstStride;
+                        for (size_t dx = 0; dx < (size_t)region.size.width; ++dx) {
+                            const size_t lx = (size_t)region.origin.x + dx;
+                            size_t px = 0, py = 0;
+                            nm_v2_rot_map_log_to_phys(lx, ly, sr->_physWidth, sr->_planeHeight, sr->_rotMode, &px, &py);
+                            memcpy(dstRow + dx * sr->_rotBpp, srcPlane + py * sr->_origBpr + px * sr->_rotBpp, sr->_rotBpp);
+                        }
+                    }
+                } else {
+                    const size_t lastSrcY = (size_t)(region.origin.y + region.size.height - 1u);
+                    const size_t lastRowLimit = (lastSrcY + 1u < sr->_planeHeight) ? sr->_origBpr : sr->_lastRowCopyBytes;
+                    if ((size_t)xByteOff <= lastRowLimit && (size_t)copyRow <= lastRowLimit - (size_t)xByteOff) {
+                        const uint64_t srcStartOff = (uint64_t)region.origin.y * (uint64_t)sr->_origBpr + (uint64_t)xByteOff;
+                        (void)nm_v2_copy_2d_rows_safe(
+                            (uint8_t *)pixelBytes, UINT64_MAX, 0ULL, (uint64_t)dstStride, 0ULL, 0ULL,
+                            srcPlane, sr->_physRange.byteExtent, srcStartOff, (uint64_t)sr->_origBpr, 0ULL, 0ULL,
+                            NO, (size_t)copyRow, (size_t)region.size.height, 1u);
+                    }
                 }
             }
             IOSurfaceUnlock(sr->_iosurface, kIOSurfaceLockReadOnly, nullptr);
@@ -16176,6 +17687,21 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
                                          slices:(NSRange)sliceRange
                                         swizzle:(MTLTextureSwizzleChannels)swizzle {
     NM_CPUPROF_SCOPE(kNmProfNewTexView);
+    uint32_t xrWhich = 0u;
+    NMV2XrStore *xr = nm_v2_xr_of(self, &xrWhich);
+    if (xr && xrWhich && pixelFormat != _desc.pixelFormat) {
+        if (nm_v2_xr_format(pixelFormat) && nm_v2_xr_wide(pixelFormat) == nm_v2_xr_wide(_desc.pixelFormat)) {  // the same bits, the other curve
+            MTLTextureDescriptor *d = [_desc copy];
+            d.pixelFormat = pixelFormat;
+            d.swizzle = swizzle;
+            return nm_v2_xr_texture(xr, d);
+        }
+        NMV2Texture *raw = (NMV2Texture *)[xr->_packed newTextureViewWithPixelFormat:pixelFormat textureType:textureType levels:levelRange
+                                                                              slices:sliceRange swizzle:swizzle];
+        raw->_xr = xr;
+        raw->_xrWhich = kNMV2XrBits;
+        return raw;
+    }
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
     if (!dev || !_desc) {
         nm_v2_oslog_err("newTextureView:%lu -> nil (invalid_parent)", (unsigned long)pixelFormat);
@@ -16251,7 +17777,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
          (_layout == NM_LAYOUT_TILED_6_3 || _layout == NM_LAYOUT_UBWC_4));
     const BOOL isPvrtcView = (_isPvrtcEmulated && nm_v2_is_pvrtc_mtl_format(pixelFormat));
     const bool xr10View = _xr10FP16 && parentFmt == NM_FMT_RGBA16_FLOAT &&
-        pixelFormat == _desc.pixelFormat && nm_v2_xr10::usesFP16(pixelFormat);
+        pixelFormat == _desc.pixelFormat && (nm_v2_xr10::usesFP16(pixelFormat) || nm_v2_xr_format(pixelFormat));
     const uint16_t viewFmt = xr10View ? parentFmt : isX32Stencil8View
         ? (uint16_t)NM_FMT_STENCIL8
         : (isD32PlaneView ? (uint16_t)NM_FMT_DEPTH32_FLOAT
@@ -16531,6 +18057,8 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     view->_iosurface = _iosurface;
     if (view->_iosurface) CFRetain(view->_iosurface);
     view->_iosurfacePlane = _iosurfacePlane;
+    view->_rotation = _rotation;
+    view->_gpuRotMode = _gpuRotMode;
     view->_iosurfaceShadowRoot = _iosurfaceShadowRoot;
     view->_plane1ShadowRoot = _plane1ShadowRoot;
     view->_ownsShadowRootRef = NO; // Parent texture strongly retained via _parentTexture owns the root refcount.
@@ -16859,6 +18387,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     return nm_a740_pack_texture_descriptor_ex(&p, _swizzle, 0.0f, outDwords) == NM_EMIT_OK;
 }
 - (void)dealloc {
+    NM_CPUPROF_SCOPE(kNmProfDeallocTex);
     if (_tier2TexSlot != 0u) {
         NMV2DeviceState *st = nm_v2_state(_device);
         if (st) [st _freeTier2TexSlot:_tier2TexSlot];
@@ -16895,8 +18424,9 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         } else if (_res.token_id != 0) {
             BOOL recycled = NO;
             if (_ownedPoolAllocBytes > 0ULL && _ownedPoolEpoch != 0ULL &&
-                !_heap && !_iosurface && !_parentBuffer && !_parentTexture &&
-                !_iosurfaceRoot && !_iosurfaceShadowRoot && !_plane1ShadowRoot &&
+                !_heap && !_parentBuffer && !_parentTexture &&
+                ((!_iosurface && !_iosurfaceRoot) || _gpuRotMode != 0u) &&
+                !_iosurfaceShadowRoot && !_plane1ShadowRoot &&
                 _plane1Res.token_id == 0 && _rootRes.token_id == 0) {
                 NMV2DeviceState *poolSt = nm_v2_state(_device);
                 if (poolSt) {
@@ -16927,6 +18457,11 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         if (_rootRes.token_id != 0 && _rootRes.token_id != _res.token_id) {
             nm_v2_resource_destroy(dev, _rootRes.token_id, _rootRes.token_generation,
                                    _rootRes.token_kind, _rootRes.token_flags);
+        }
+        if (_gpuRotPhysView.token_id != 0) {
+            nm_v2_resource_destroy(dev, _gpuRotPhysView.token_id, _gpuRotPhysView.token_generation,
+                                   _gpuRotPhysView.token_kind, _gpuRotPhysView.token_flags);
+            _gpuRotPhysView = NmV2ResourceInfo{};
         }
         if (_retiredWsLinearRes.token_id != 0 && _retiredWsLinearRes.token_id != _res.token_id) {
             nm_v2_resource_destroy(dev, _retiredWsLinearRes.token_id, _retiredWsLinearRes.token_generation,
@@ -17413,14 +18948,18 @@ static inline uint32_t nm_v2_lease_only_use_res_flag(void) {
     return sFlag;
 }
 
-// Compute-only (!isRt && isStorage) MTLHeap textures skip CPU UBWC flag-plane clear on
-// overlapping makeAliasable reuse and lack the RT GPU flag-init path; MPSImageGaussianBlur
-// (Apple Music lyrics background) aliases 7 RGBA16Float intermediates in one CB, causing
-// TPL1/stib to misread stale pixel bytes as UBWC flag headers. Default compute-only heap
-// textures to NM_LAYOUT_TILED_6_3 unless NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC=0 opts in.
-static inline BOOL nm_v2_heap_cs_only_ubwc_allowed(void) {
+// Compute-only (!isRt && isStorage) MTLHeap textures on Adreno 740 default to NM_LAYOUT_TILED_6_3
+// (PR #81 9bc3477: prevents UBWC flag-plane corruption on overlapping makeAliasable MPS blur
+// intermediates on A740). On Adreno 750, <=512px compute-only textures already route to TILE6_3
+// via `isSmallCsOnly`, while large (>512px) compute-only heap textures keep UBWC 4.0 lossless
+// bandwidth compression backed by GPU-timeline `ensure_ubwc_flag_init` (v417).
+// Override with NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC=0 (force enable) or =1 (force disable).
+static inline BOOL nm_v2_heap_cs_only_ubwc_allowed(uint32_t chipId) {
     const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC");
-    return (e && e[0] == '0' && e[1] == '\0') ? YES : NO;
+    if (e && e[0] != '\0') {
+        return (e[0] == '0' && e[1] == '\0') ? YES : NO;
+    }
+    return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
 }
 
 static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *desc,
@@ -17444,7 +18983,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_STORAGE_UBWC");
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
     }();
-    const BOOL allowHeapCsOnlyUbwc = nm_v2_heap_cs_only_ubwc_allowed();
+    const BOOL allowHeapCsOnlyUbwc = nm_v2_heap_cs_only_ubwc_allowed(chipId);
     if (sDisableHeapTiled || is3D || sampleCount != 1) {
         return NM_LAYOUT_LINEAR;
     }
@@ -18322,6 +19861,9 @@ static NMV2TransientBO *nm_v2_alloc_transient_bo_ex(id<MTLDevice> device, uint16
             info.token_id == 0 || !info.cpu_ptr) {
             return nil;
         }
+#if NM_V2_HOST_TEST
+        if (gNMV2HostTransient) gNMV2HostTransient(info.gpu_va, info.cpu_ptr, info.size_bytes);
+#endif
         bo = [[NMV2TransientBO alloc] init];
         bo->_device = device;
         bo->_backendBox = st->_backendBox;
@@ -18496,6 +20038,7 @@ static inline uint64_t nm_v2_texture_root_token(NMV2Texture *tex) {
     for (uint32_t depth = 0; cur && depth < 16u; ++depth) {
         if (cur->_parentBuffer) return nm_v2_buffer_root_token(cur->_parentBuffer);
         if (cur->_heap && cur->_heap->_res.token_id != 0ULL) return cur->_heap->_res.token_id;
+        if (cur->_gpuRotMode != 0u && cur->_res.token_id != 0ULL) return cur->_res.token_id;
         if (cur->_iosurfaceRoot && cur->_iosurfaceRoot->_res.token_id != 0ULL) return cur->_iosurfaceRoot->_res.token_id;
         if (cur->_smallSlab && cur->_smallSlab->_res.token_id != 0ULL) return cur->_smallSlab->_res.token_id;
         if (cur->_rootRes.token_id != 0ULL) return cur->_rootRes.token_id;
@@ -19968,33 +21511,78 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                                 req.function_name ? req.function_name : "?");
                 ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
             } else {
-                BOOL needArmTeardown = NO;
-                NMV2_AIR_COMPILER_LOCK(st) {
-                    if (!st->_airCompiler) {
-                        const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
-                        (void)nm_air_compiler_create(airChipId, &st->_airCompiler);
+                // Single-flight coalescing per NmAirCacheKey (matches Apple MTLCompilerService /
+                // Mesa pipeline cache deduplication) while allowing distinct shaders to compile
+                // concurrently across all threads via the shared immutable NmAirCompiler.
+                std::shared_ptr<NMV2AirInFlightCompile> inFlight;
+                std::array<uint8_t, 32> keyArr{};
+                BOOL isWaiter = NO;
+                if (haveKey) {
+                    std::memcpy(keyArr.data(), cacheKey.bytes, sizeof(keyArr));
+                    std::lock_guard<std::mutex> lk(st->_airInFlightMu);
+                    auto it = st->_airInFlight.find(keyArr);
+                    if (it != st->_airInFlight.end()) {
+                        inFlight = it->second;
+                        inFlight->waiters += 1u;
+                        isWaiter = YES;
+                    } else {
+                        inFlight = std::make_shared<NMV2AirInFlightCompile>();
+                        st->_airInFlight.emplace(keyArr, inFlight);
                     }
-                    if (st->_airCompiler) {
-                        st->_airCompilerLastUseNs = nm_v2_uptime_ns();
-                        ast = nm_air_compile(st->_airCompiler, &req, &compiled);
-                        st->_airCompilerLastUseNs = nm_v2_uptime_ns();
-                        if (!st->_airCompilerTeardownPending) {
-                            st->_airCompilerTeardownPending = YES;
-                            needArmTeardown = YES;
-                        }
+                }
+
+                if (isWaiter && inFlight) {
+                    std::unique_lock<std::mutex> wlk(inFlight->mu);
+                    inFlight->cv.wait(wlk, [&]() { return inFlight->done; });
+                    ast = inFlight->status;
+                    if (ast == NM_AIR_OK) {
+                        ast = nm_air_shader_clone(&inFlight->result, &compiled);
+                    } else if (inFlight->result.error_detail_utf8) {
+                        compiled.error_detail_utf8 = strdup(inFlight->result.error_detail_utf8);
+                    }
+                } else {
+                    std::shared_ptr<NmAirCompiler> comp = [st _acquireAirCompiler];
+                    if (comp) {
+                        ast = nm_air_compile(comp.get(), &req, &compiled);
+                        [st _releaseAirCompiler:std::move(comp)];
                     } else {
                         ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
                     }
-                }
-                if (ast == NM_AIR_OK && haveKey && cacheDir) {
-                    // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
-                    (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
-                }
-                if (ast == NM_AIR_OK) {
-                    [st _scheduleDebouncedMallocRelief];
-                }
-                if (needArmTeardown) {
-                    [st _armAirCompilerTeardownWithDelayNs:nm_v2_air_compiler_idle_teardown_ns()];
+                    if (ast == NM_AIR_OK && haveKey && cacheDir) {
+                        // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
+                        (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
+                    }
+                    if (inFlight) {
+                        bool hasWaiters = false;
+                        {
+                            std::lock_guard<std::mutex> lk(st->_airInFlightMu);
+                            auto it = st->_airInFlight.find(keyArr);
+                            if (it != st->_airInFlight.end() && it->second == inFlight) {
+                                st->_airInFlight.erase(it);
+                            }
+                            hasWaiters = (inFlight->waiters > 0u);
+                        }
+                        NmAirStatus publishStatus = ast;
+                        if (hasWaiters) {
+                            if (ast == NM_AIR_OK) {
+                                const NmAirStatus clSt = nm_air_shader_clone(&compiled, &inFlight->result);
+                                if (clSt != NM_AIR_OK) {
+                                    publishStatus = clSt;
+                                }
+                            } else if (compiled.error_detail_utf8) {
+                                inFlight->result.error_detail_utf8 = strdup(compiled.error_detail_utf8);
+                            }
+                        }
+                        {
+                            std::lock_guard<std::mutex> wlk(inFlight->mu);
+                            inFlight->status = publishStatus;
+                            inFlight->done = true;
+                        }
+                        inFlight->cv.notify_all();
+                    }
+                    if (ast == NM_AIR_OK) {
+                        [st _scheduleDebouncedMallocRelief];
+                    }
                 }
             }
         }
@@ -20005,29 +21593,15 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                             req.function_name ? req.function_name : "?");
             ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
         } else {
-            BOOL needArmTeardown = NO;
-            NMV2_AIR_COMPILER_LOCK(st) {
-                if (!st->_airCompiler) {
-                    const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
-                    (void)nm_air_compiler_create(airChipId, &st->_airCompiler);
-                }
-                if (st->_airCompiler) {
-                    st->_airCompilerLastUseNs = nm_v2_uptime_ns();
-                    ast = nm_air_compile(st->_airCompiler, &req, &compiled);
-                    st->_airCompilerLastUseNs = nm_v2_uptime_ns();
-                    if (!st->_airCompilerTeardownPending) {
-                        st->_airCompilerTeardownPending = YES;
-                        needArmTeardown = YES;
-                    }
-                } else {
-                    ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
-                }
+            std::shared_ptr<NmAirCompiler> comp = [st _acquireAirCompiler];
+            if (comp) {
+                ast = nm_air_compile(comp.get(), &req, &compiled);
+                [st _releaseAirCompiler:std::move(comp)];
+            } else {
+                ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
             }
             if (ast == NM_AIR_OK) {
                 [st _scheduleDebouncedMallocRelief];
-            }
-            if (needArmTeardown) {
-                [st _armAirCompilerTeardownWithDelayNs:nm_v2_air_compiler_idle_teardown_ns()];
             }
         }
 #endif
@@ -20117,6 +21691,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         fn->_constantDataOffset = r.constant_data_offset;
         fn->_constantDataSize = r.constant_data_size;
         fn->_shaderFlags = 0;
+        fn->_usesTier2Heaps = (r.flags & NM_AIR_REFL_USES_TIER2_HEAPS) ? YES : NO;
         if (r.flags & NM_AIR_REFL_EARLY_PREAMBLE) fn->_shaderFlags |= 1u << 0;
         if (r.flags & NM_AIR_REFL_DOUBLE_THREADSIZE) fn->_shaderFlags |= 1u << 1;
         if (r.flags & NM_AIR_REFL_CS_ROUND_ROBIN) fn->_shaderFlags |= 1u << 3;
@@ -20182,6 +21757,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         for (int i = 0; i < 7; ++i) {
             fn->_fsIjRegid[i] = r.fs_ij_regid[i];
         }
+        fn->_reflFlags = r.flags;
         fn->_fsLinkFlags = 0u;
         if (r.flags & NM_AIR_REFL_FRAG_FACE) fn->_fsLinkFlags |= NM_LINK_FLAG_FRAG_FACE;
         if (r.flags & NM_AIR_REFL_SAMPLE_SHADING) fn->_fsLinkFlags |= NM_LINK_FLAG_SAMPLE_SHADING;
@@ -22166,6 +23742,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_vsWritesPsize = src->_vsWritesPsize;
     fn->_vsClipMask = src->_vsClipMask;
     fn->_shaderFlags = src->_shaderFlags;
+    fn->_usesTier2Heaps = src->_usesTier2Heaps;
     fn->_csLocalIdRegid = src->_csLocalIdRegid;
     fn->_csWgidConstid = src->_csWgidConstid;
     fn->_csWgsizeConstid = src->_csWgsizeConstid;
@@ -22198,6 +23775,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_fsStencilrefRegid = src->_fsStencilrefRegid;
     memcpy(fn->_fsIjRegid, src->_fsIjRegid, sizeof(fn->_fsIjRegid));
     fn->_fsLinkFlags = src->_fsLinkFlags;
+    fn->_reflFlags = src->_reflFlags;
     memcpy(fn->_vsOutReg, src->_vsOutReg, sizeof(fn->_vsOutReg));
     memcpy(fn->_vsVpcDst, src->_vsVpcDst, sizeof(fn->_vsVpcDst));
     fn->_fsPrefetch = src->_fsPrefetch;
@@ -22237,6 +23815,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_usesDescSet1 = src->_usesDescSet1;
     fn->_hasBindingReflection = src->_hasBindingReflection;
     memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
+    memcpy(fn->_sourceHash, src->_sourceHash, 32);
     memcpy(fn->_fcHash, src->_fcHash, 32);
     fn->_idivUboCount = src->_idivUboCount;
     memcpy(fn->_idivUboSlots, src->_idivUboSlots, sizeof(fn->_idivUboSlots));
@@ -22387,6 +23966,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     fn->_isStitched = proto->_isStitched;
     fn->_stitchData = proto->_stitchData;
     memcpy(fn->_bitCodeHash, proto->_bitCodeHash, 32);
+    memcpy(fn->_sourceHash, proto->_sourceHash, 32);
     [fn _copyFunctionConstantMetadataFrom:proto];
     return fn;
 #else
@@ -22427,6 +24007,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     fn->_stitchData = proto->_stitchData;
     fn->_constantValuesSnapshot = constantValues ? [constantValues copy] : nil;
     memcpy(fn->_bitCodeHash, proto->_bitCodeHash, 32);
+    memcpy(fn->_sourceHash, proto->_sourceHash, 32);
     [fn _copyFunctionConstantMetadataFrom:proto];
 
     // Stage B Run #8 (#385.1): Visible, intersection, and stitched functions are NOT standalone
@@ -24030,6 +25611,10 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
         NMV2DeviceState *emSt = nm_v2_state(cb->_device);
         if (emSt && emSt->_dev) nm_v2_emit_stats_maybe_send(emSt->_dev);
     }
+    [cb _dropHidden];
+    [cb _twinCopyOut];
+    [cb _nmMarkEnd];
+    [cb _emitPendingGpuRotPresents];
     [cb _runCommitTimeUboCopies];
     // The queue's priorities as they stand at commit (RenderBox sets them just before), carried by the
     // buffer's batches to the kernel.
@@ -24452,6 +26037,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     if (nm_v2_batch_create(st->_dev, &cb->_batch) != NM_V2_OK) {
         return nil;
     }
+    if (nm_v2_drop_exact()) cb->_watchedJob = nm_v2_watch_job_made(st->_dev);
     const NMV2FramePacingAPI *fpApi = nullptr;
     if (nm_v2_fp_tracking_active(&fpApi)) {
         cb->_fpTracked = YES;
@@ -24543,7 +26129,7 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
     }
 }
 
-static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *, uint64_t, const char *, bool=false);
+static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *, uint64_t, const char *, bool = false, bool * = nullptr);
 
 @interface NMV2VideoLease : NSObject {
 @public
@@ -24888,7 +26474,37 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
             nmTex = (NMV2Texture *)dtex;
         }
     }
+    if (NMV2XrStore *xr = nm_v2_xr_of(nmTex)) {
+        [self _xrPackAll];
+        nmTex = xr->_packed;
+    }
+    if (NMV2ScanTwin *twin = nm_v2_twin_of(nmTex)) {
+        NMV2_LOCK_RAW(gNmTwinLock) { twin->_neverScan = YES; }  // a Metal present reads the IOSurface
+        BOOL stale = NO;
+        NMV2_LOCK_RAW(gNmTwinLock) { stale = twin->_linearStale; }
+        if (stale)
+            [self _twinChanged:twin x0:0u y0:0u x1:(uint32_t)twin->_comp->_desc.width y1:(uint32_t)twin->_comp->_desc.height];
+        [self _twinCopyOut];
+        nmTex = twin->_linear;
+    }
     if (nmTex && _batch && nmTex->_res.token_id != 0) {
+        NMV2Texture *rotRoot = nm_v2_texture_gpu_rot_root(nmTex);
+        if (rotRoot) {
+            // Hardware GPU A2D rotation for rotated CAMetalLayer IOSurface: defer the
+            // rotated A2D blit + present scanout until commit time (strictly after all
+            // render/compute/blit encoders in this command buffer have ended).
+            NMV2_LOCK(self) {
+                if (!_pendingGpuRotPresentTextures) {
+                    _pendingGpuRotPresentTextures = [[NSMutableArray alloc] init];
+                }
+                if (![_pendingGpuRotPresentTextures containsObject:rotRoot]) {
+                    [_pendingGpuRotPresentTextures addObject:rotRoot];
+                }
+                [_retainedObjects addObject:rotRoot];
+                if (rotRoot != nmTex) [_retainedObjects addObject:nmTex];
+                _hasGpuCommands = YES;
+            }
+        } else {
         // An IOSurface's dimensions and format do not distinguish a
         // drawable from an offscreen or screen-capture target.
         NMV2Texture *base=nmTex;
@@ -24953,6 +26569,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
         }
         [_retainedObjects addObject:nmTex];
         _hasGpuCommands = YES;
+        }
     }
     NMV2PendingPresent *pending = [[NMV2PendingPresent alloc] init];
     pending->_drawable = drawable;
@@ -24980,6 +26597,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
 }
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (![event isKindOfClass:[NMV2Event class]] || !_batch) return;
+    [self _twinCopyOut];
     BOOL hasPendingShadowWrite = NO;
     NMV2_LOCK(self) {
         if (_status >= MTLCommandBufferStatusCommitted) return;
@@ -25104,6 +26722,44 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
                    outDidSplit:(BOOL *)outDidSplit {
     if (outDidSplit) *outDidSplit = NO;
     if (accesses.empty()) return YES;
+
+    BOOL hasGpuRot = NO;
+    BOOL hasNonGpuRot = NO;
+    for (const NMV2CmdPhysAccess &a : accesses) {
+        if (a.gpuRotTex != nil) {
+            hasGpuRot = YES;
+        } else {
+            hasNonGpuRot = YES;
+        }
+    }
+    if (hasGpuRot) {
+        NMV2_LOCK(self) {
+            if (!_pendingGpuRotPresentTextures) {
+                _pendingGpuRotPresentTextures = [[NSMutableArray alloc] init];
+            }
+            for (const NMV2CmdPhysAccess &a : accesses) {
+                if (a.gpuRotTex != nil && [a.gpuRotTex isKindOfClass:[NMV2Texture class]]) {
+                    NMV2Texture *rotRoot = (NMV2Texture *)a.gpuRotTex;
+                    if (![_pendingGpuRotPresentTextures containsObject:rotRoot]) {
+                        [_pendingGpuRotPresentTextures addObject:rotRoot];
+                    }
+                    [_retainedObjects addObject:rotRoot];
+                    _hasGpuCommands = YES;
+                }
+            }
+        }
+        if (!hasNonGpuRot) {
+            return YES;
+        }
+        std::vector<NMV2CmdPhysAccess> filtered;
+        filtered.reserve(accesses.size());
+        for (const NMV2CmdPhysAccess &a : accesses) {
+            if (a.gpuRotTex == nil) {
+                filtered.push_back(a);
+            }
+        }
+        return [self _recordCommandAccesses:filtered allowSplit:allowSplit outDidSplit:outDidSplit];
+    }
 
     NMV2DeviceState *st = _deviceState ? _deviceState : nm_v2_state(_device);
     BOOL anyShadow = NO;
@@ -25923,6 +27579,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     NMV2_LOCK(self) {
         if (_status >= MTLCommandBufferStatusCommitted) return;
     }
+    [self _xrPackAll];
     NMV2Event *ev = (NMV2Event *)event;
     // Detect same-command-buffer self-dependency (signal >= value already encoded on `self`).
     BOOL signaledInSelf = NO;
@@ -26037,6 +27694,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
          tailReservationsHeld:(BOOL)tailReservationsHeld
                  tailCommitOk:(BOOL)tailCommitOk
             tailDirectLeaseId:(uint64_t)tailDirectLeaseId {
+    if (wrc != NM_V2_OK && !_twinUses.empty()) [self _twinDistrust];
     if (nm_v2_prof_enabled() && !_profDispatches.empty() && _profSubmitT0 > 0.0) {
         const double dtMs = std::max(0.0, (nm_v2_uptime_sec() - _profSubmitT0) * 1000.0);
         uint64_t sumTgs = 0;
@@ -26130,7 +27788,15 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             nm_v2_resource_prepare_cpu_read(psSt->_dev, res.token_id, res.token_generation, res.token_kind, res.token_flags);
             const volatile uint64_t *p = (const volatile uint64_t *)((const uint8_t *)_passTsBuffer.contents +
                                                                      (size_t)_passTsBlock * kNMV2PassTsMarks * 8u);
-            nm_v2_pass_stats_note(psSt->_dev, p, _passTsKind, _passTsInfo, _passTsCount);
+            const uint8_t *kind = _passTsMarks->kind;
+            const uint32_t *info = _passTsMarks->info;
+            if (nm_v2_pass_timing_mode() == 4u)  // the pixels' plane has 16 bytes per mark
+                nm_v2_pass_list_note(p, (const volatile uint64_t *)_passTsBuffer.contents + (2u * kNMV2PassTsPlane) / 8u +
+                                            (size_t)_passTsBlock * kNMV2PassTsMarks * 2u, kind, _passTsMarks->what, _passTsCount);
+            if (nm_v2_pass_timing_mode() >= 2u)
+                nm_v2_clock_stats_note(psSt->_dev, p, p + kNMV2PassTsBlocks * kNMV2PassTsMarks, kind, info, _passTsCount);
+            else
+                nm_v2_pass_stats_note(psSt->_dev, p, kind, info, _passTsCount);
         }
         _passTsCount = 0u;
     }
@@ -26161,7 +27827,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 _error = nm_make_error(wrc, @"nm_v2_wait_fence failed");
             }
         } else if (_status != MTLCommandBufferStatusError) {
-            _status = MTLCommandBufferStatusCompleted;
+            _status = _refused ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
+            if (!_error) _error = _refused;
             shouldPresent = YES;
         }
         presents = [_presentedDrawables copy];
@@ -26170,6 +27837,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         [_pendingEventSignals removeAllObjects];
         [_pendingEventWaits removeAllObjects];
     }
+    // The program may read the buffers from now on. If the GPU's end is not certain, the number stays: what was written up to here stays unread.
+    if (fenceRetired) [self _watchedJobDone];
     if (nowSec-_gpuStartTime>0.25 && nm_v2_trace_dpu_ios()) {
         fprintf(stderr,"DPU_LONG_CB fence=%llu scheduled_ms=%.2f draws=%u dispatches=%u status=%d\n",
                 (unsigned long long)_fenceValue,(nowSec-_gpuStartTime)*1000.0,
@@ -26231,12 +27900,15 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         NMV2DeviceState *st = capturedState ?: nm_v2_state(_device);
         for (NMV2PendingPresent *p in presents) {
             if (sForcePresentCpuSync && p->_texture && st && st->_dev && p->_texture->_res.token_id != 0) {
+                const BOOL isGpuRot = (p->_texture->_gpuRotMode != 0u && p->_texture->_gpuRotPhysView.token_id != 0);
                 NMV2PhysRange pPr{};
-                const BOOL hasPPr = nm_v2_texture_effective_phys_range(p->_texture, &pPr);
+                const BOOL hasPPr = isGpuRot
+                    ? ((p->_texture->_gpuRotPhysRange.byteExtent > 0ULL) ? ((pPr = p->_texture->_gpuRotPhysRange), YES) : NO)
+                    : nm_v2_texture_effective_phys_range(p->_texture, &pPr);
                 std::vector<NMV2PhysRange> rgs;
                 if (hasPPr) rgs.push_back(pPr);
                 std::vector<NmV2ResourceInfo> toks;
-                toks.push_back(p->_texture->_res);
+                toks.push_back(isGpuRot ? p->_texture->_gpuRotPhysView : p->_texture->_res);
                 NMV2DirectRootCpuScope pScope{};
                 const int32_t syncRc = [st _beginDirectCpuCacheScopeForRanges:rgs
                                                                   extraTokens:toks
@@ -27024,7 +28696,13 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                          commitRc == NM_V2_OK && st && st->_dev, 0)) {
         const uint64_t capFence = submittedFence ? submittedFence : lastAsyncSegFence;
         if (capFence != 0ULL) {
+            const uint64_t t0 = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)
+                ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
             (void)nm_v2_wait_fence(st->_dev, capFence, nm_v2_fence_wait_timeout_ns());
+            if (__builtin_expect(t0 != 0ULL, 0)) {
+                gNmCpuProf.capWaitCount.fetch_add(1u, std::memory_order_relaxed);
+                gNmCpuProf.capWaitNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);
+            }
         }
     }
 
@@ -27082,7 +28760,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     // jobs — opt-in on A740 via NATIVE_METAL_SCHEDULED_PRESENT=1). Roll back on any chip via
     // NATIVE_METAL_SCHEDULED_PRESENT=0, NATIVE_METAL_PRESENT_CPU_SYNC=1, or
     // NATIVE_METAL_POST_COMPLETE_PRESENT=1.
-    const BOOL sScheduledPresentEnabled = nm_v2_scheduled_present_enabled(nm_v2_state_chip_id(st));
+    const BOOL sScheduledPresentEnabled =
+        nm_v2_scheduled_present_enabled_for_device(nm_v2_state_chip_id(st), st ? st->_dev : nullptr);
     if (tailCommitOk && !needSyncRetire && hasAnyPresent && sScheduledPresentEnabled &&
         st && st->_presentQueue &&
         st->_pendingDeferredPresents.load(std::memory_order_acquire) == 0u) {
@@ -27092,7 +28771,13 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         NMV2_LOCK(self) {
             if (_presentedDrawables.count > 0) {
                 for (NMV2PendingPresent *p in _presentedDrawables) {
-                    candTokens.push_back(p->_texture ? p->_texture->_res.token_id : 0u);
+                    uint32_t tok = 0u;
+                    if (p->_texture) {
+                        tok = (p->_texture->_gpuRotMode != 0u && p->_texture->_gpuRotPhysView.token_id != 0)
+                            ? (uint32_t)p->_texture->_gpuRotPhysView.token_id
+                            : (uint32_t)p->_texture->_res.token_id;
+                    }
+                    candTokens.push_back(tok);
                 }
             }
         }
@@ -27352,6 +29037,63 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 tailReservationsHeld:NO
                         tailCommitOk:tailCommitOk
                    tailDirectLeaseId:0ULL];
+        }
+    }
+}
+- (void)_emitPendingGpuRotPresents {
+    NSArray<NMV2Texture *> *rotTextures = nil;
+    NMV2_LOCK(self) {
+        if (_committedFlag || !_batch || _pendingGpuRotPresentTextures.count == 0) return;
+        rotTextures = _pendingGpuRotPresentTextures;
+        _pendingGpuRotPresentTextures = nil;
+    }
+    for (NMV2Texture *nmTex in rotTextures) {
+        if (!nmTex || nmTex->_res.token_id == 0 || nmTex->_gpuRotPhysView.token_id == 0 ||
+            nmTex->_gpuRotMode == 0u) {
+            continue;
+        }
+        if (nmTex->_gpuRotPhysRange.byteExtent > 0ULL) {
+            std::vector<NMV2CmdPhysAccess> presentAcc;
+            presentAcc.push_back(NMV2CmdPhysAccess{
+                nil, nmTex->_gpuRotPhysRange, nmTex->_gpuRotPhysView, YES});
+            if (![self _recordCommandAccesses:presentAcc allowSplit:!_inRenderPass outDidSplit:nullptr]) {
+                return;
+            }
+        }
+        const int32_t rotRc = nm_v2_batch_blit_copy_texture_rotated(
+            _batch,
+            nmTex->_res.token_id,
+            nmTex->_res.token_generation,
+            nmTex->_res.token_kind,
+            nmTex->_res.token_flags,
+            nmTex->_gpuRotPhysView.token_id,
+            nmTex->_gpuRotPhysView.token_generation,
+            nmTex->_gpuRotPhysView.token_kind,
+            nmTex->_gpuRotPhysView.token_flags,
+            (uint32_t)nmTex->_desc.width,
+            (uint32_t)nmTex->_desc.height,
+            nmTex->_gpuRotMode);
+        if (rotRc != NM_V2_OK) {
+            NMV2_LOCK(self) {
+                if (!_error) {
+                    _error = nm_make_error(rotRc, @"presentDrawable GPU A2D rotation blit failed");
+                }
+            }
+            return;
+        }
+        const int32_t rc = nm_v2_batch_present_drawable(
+            _batch,
+            nmTex->_gpuRotPhysView.token_id,
+            nmTex->_gpuRotPhysView.token_generation,
+            nmTex->_gpuRotPhysView.token_kind,
+            nmTex->_gpuRotPhysView.token_flags);
+        if (rc != NM_V2_OK) {
+            NMV2_LOCK(self) {
+                if (!_error) {
+                    _error = nm_make_error(rc, @"presentDrawable rejected by scanout contract (GPU-rotated target)");
+                }
+            }
+            return;
         }
     }
 }
@@ -27805,7 +29547,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     }
 }
 - (void)_nmPassMark:(uint8_t)kind info:(uint32_t)info drain:(BOOL)drain {
-    if (!kNMV2PassTiming || _passTsOff || !_batch) return;
+    if (!nm_v2_pass_timing_enabled() || _passTsOff || !_batch) return;
     if (!_passTsBuffer) {
         if (kind == kNMV2MarkCbEnd) return;
         NMV2DeviceState *st = nm_v2_state(_device);
@@ -27813,7 +29555,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         NMV2Buffer *tb = nil;
         NMV2_LOCK(st) { tb = st->_passTsBuffer; }
         if (!tb) {
-            id<MTLBuffer> nb = [_device newBufferWithLength:(NSUInteger)kNMV2PassTsBlocks * kNMV2PassTsMarks * 8u
+            id<MTLBuffer> nb = [_device newBufferWithLength:(NSUInteger)(kNMV2PassTsPlane * (nm_v2_pass_timing_mode() == 4u ? 4u : 2u))
                                                     options:MTLResourceStorageModeShared];
             if (!nb || ![nb isKindOfClass:[NMV2Buffer class]]) { _passTsOff = YES; return; }
             NMV2_LOCK(st) {
@@ -27821,22 +29563,40 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 tb = st->_passTsBuffer;
             }
         }
+        if (!_passTsMarks) _passTsMarks = std::make_unique<NMV2PassMarks>();
         _passTsBuffer = tb;
         _passTsBlock = st->_passTsNext.fetch_add(1u, std::memory_order_relaxed) % kNMV2PassTsBlocks;
         _passTsCount = 0u;
         if (kind != kNMV2MarkCbBegin) [self _nmPassMark:kNMV2MarkCbBegin info:0u drain:NO];
     }
-    // The last sample is kept for the command buffer's end.
+    const uint32_t mode = nm_v2_pass_timing_mode();
+    if ((mode == 2u && kind != kNMV2MarkCbBegin && kind != kNMV2MarkCbEnd) || (mode >= 3u && kind == kNMV2MarkPassCleared)) return;
+    // The last sample is kept for the command buffer's end, and nothing begins without room for its end.
+    if (_passTsCount >= kNMV2PassTsMarks - 2u && (kind == kNMV2MarkPassBegin || kind == kNMV2MarkComputeBegin || kind == kNMV2MarkBlitBegin)) return;
     if (_passTsCount >= kNMV2PassTsMarks || (_passTsCount == kNMV2PassTsMarks - 1u && kind != kNMV2MarkCbEnd)) return;
     const NmV2ResourceInfo res = _passTsBuffer->_res;
     if (drain && nm_v2_batch_barrier(_batch, 1u, 0u) != NM_V2_OK) return;
-    if (nm_v2_batch_write_timestamp(_batch, res.token_id, res.token_generation, res.token_kind, res.token_flags,
-                                    ((uint64_t)_passTsBlock * kNMV2PassTsMarks + _passTsCount) * 8u) != NM_V2_OK) {
-        return;
-    }
-    _passTsKind[_passTsCount] = kind;
-    _passTsInfo[_passTsCount] = info;
+    const uint64_t slot = ((uint64_t)_passTsBlock * kNMV2PassTsMarks + _passTsCount) * 8u;
+    // The sample counter's events have to come in pairs (Mesa tu_query_pool.cc), so only around passes.
+    const bool passEnds = kind == kNMV2MarkPassEnd && _passTsCount && _passTsMarks->kind[_passTsCount - 1u] == kNMV2MarkPassBegin;
+    const uint64_t drawn = 2u * kNMV2PassTsPlane + (uint64_t)_passTsBlock * kNMV2PassTsMarks * 16u + (uint64_t)((_passTsCount - passEnds) / 2u) * 32u;
+    const int32_t rc = mode == 4u && (kind == kNMV2MarkPassBegin || passEnds)
+        ? nm_v2_batch_write_timestamp_and_samples(_batch, res.token_id, res.token_generation, res.token_kind, res.token_flags, slot,
+                                                  kNMV2PassTsPlane, drawn, passEnds)
+        : mode >= 2u
+        ? nm_v2_batch_write_timestamp_and_cycles(_batch, res.token_id, res.token_generation, res.token_kind, res.token_flags, slot,
+                                                 kNMV2PassTsPlane)
+        : nm_v2_batch_write_timestamp(_batch, res.token_id, res.token_generation, res.token_kind, res.token_flags, slot);
+    if (rc != NM_V2_OK) return;
+    _passTsMarks->kind[_passTsCount] = kind;
+    _passTsMarks->info[_passTsCount] = info;
+    _passTsMarks->what[_passTsCount] = kind == kNMV2MarkPassBegin ? _passWhat | (uint64_t)(_diagDrawCount & 0xffffu) << 48 : (uint64_t)(_diagDrawCount & 0xffffu);
     _passTsCount += 1u;
+}
+// The timestamps that close a command buffer, whichever way it is committed (QuartzCore uses commitAndWaitUntilSubmitted).
+- (void)_nmMarkEnd {
+    if (_passTsCount > 0u && _passTsMarks->kind[_passTsCount - 1u] != kNMV2MarkCbEnd) [self _nmPassMark:kNMV2MarkCbEnd info:0u drain:YES];
+    if (_gpuTsState == 1u) [self _nmGpuTsEnd];
 }
 - (void)_nmGpuTsBegin {
     NMV2DeviceState *st = nm_v2_state(_device);
@@ -27880,6 +29640,476 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         return;
     }
     _gpuTsState = 2u;
+}
+// Before this command buffer first writes the twin: bring in the IOSurface's picture unless the write replaces all of it.
+- (void)_twinPrepare:(NMV2ScanTwin *)twin replacesAll:(BOOL)replacesAll {
+    NMV2Texture *lin = twin->_linear, *comp = twin->_comp;
+    BOOL copyIn = NO;
+    NMV2_LOCK_RAW(gNmTwinLock) {
+        const uint32_t seed = IOSurfaceGetSeed(lin->_iosurface);
+        if (twin->_linearStale) {
+            // The picture is in the twin alone. Somebody locked the IOSurface for writing meanwhile: this surface stays linear
+            // for the display from now on, so that what they do next is seen.
+            if (twin->_seed != seed) {
+                twin->_neverScan = YES;
+                gNmTwinStats.touched.fetch_add(1u, std::memory_order_relaxed);
+            }
+        } else if (!twin->_valid || twin->_seed != seed) {
+            copyIn = !replacesAll;
+        }
+        twin->_valid = YES;
+        twin->_seed = seed;
+    }
+    [self _twinChanged:twin x0:0u y0:0u x1:0u y1:0u];
+    if (!copyIn || !_batch) return;
+    std::vector<NMV2CmdPhysAccess> acc;
+    nm_v2_append_texture_accesses(acc, lin, NO);
+    if (!acc.empty() && ![self _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) return;
+    const uint32_t w = (uint32_t)comp->_desc.width, h = (uint32_t)comp->_desc.height;
+    [self _nmPassMark:kNMV2MarkBlitBegin info:0u drain:YES];
+    int32_t rc = nm_v2_batch_barrier(_batch, 1u, 1u);
+    if (rc == NM_V2_OK) {
+        rc = nm_v2_batch_blit_copy_buffer_to_texture(
+            _batch, lin->_res.token_id, lin->_res.token_generation, lin->_res.token_kind, lin->_res.token_flags, 0ULL,
+            (uint32_t)lin->_bytesPerRow, comp->_res.token_id, comp->_res.token_generation, comp->_res.token_kind,
+            comp->_res.token_flags, 0ULL, w, h, (uint32_t)comp->_bytesPerRow, 0u, 0u, w, h);
+    }
+    if (rc == NM_V2_OK) rc = nm_v2_batch_barrier(_batch, 1u, 1u);
+    [self _nmPassMark:kNMV2MarkBlitEnd info:0u drain:YES];
+    _hasGpuCommands = YES;
+    if (rc != NM_V2_OK) {
+        NMV2_LOCK(self) { if (!_error) _error = nm_make_error(rc, @"compressed screen buffer: copy in failed"); }
+        return;
+    }
+    gNmTwinStats.ins.fetch_add(1u, std::memory_order_relaxed);
+    gNmTwinStats.inPixels.fetch_add((uint64_t)w * h, std::memory_order_relaxed);
+}
+- (void)_twinChanged:(NMV2ScanTwin *)twin x0:(uint32_t)x0 y0:(uint32_t)y0 x1:(uint32_t)x1 y1:(uint32_t)y1 {
+    NMV2_LOCK(self) {
+        NMV2TwinUse *use = nullptr;
+        for (NMV2TwinUse &u : _twinUses) if (u.twin == twin) use = &u;
+        if (!use) {
+            _twinUses.push_back(NMV2TwinUse{twin, 0u, 0u, 0u, 0u});
+            use = &_twinUses.back();
+        }
+        if (x0 >= x1 || y0 >= y1) return;
+        if (use->x0 >= use->x1) {
+            use->x0 = x0; use->y0 = y0; use->x1 = x1; use->y1 = y1;
+        } else {
+            use->x0 = std::min(use->x0, x0); use->y0 = std::min(use->y0, y0);
+            use->x1 = std::max(use->x1, x1); use->y1 = std::max(use->y1, y1);
+        }
+    }
+}
+- (void)_twinBlitInto:(NMV2Texture *)tex origin:(MTLOrigin)origin size:(MTLSize)size {
+    NMV2ScanTwin *twin = nm_v2_twin_of(tex);
+    if (!twin) return;
+    const uint32_t w = (uint32_t)twin->_comp->_desc.width, h = (uint32_t)twin->_comp->_desc.height;
+    [self _twinPrepare:twin replacesAll:(origin.x == 0 && origin.y == 0 && size.width >= w && size.height >= h)];
+    [self _twinChanged:twin x0:(uint32_t)origin.x y0:(uint32_t)origin.y
+                    x1:(uint32_t)std::min<NSUInteger>(origin.x + size.width, w)
+                    y1:(uint32_t)std::min<NSUInteger>(origin.y + size.height, h)];
+}
+// Whether the display will show the compressed copy itself, so that this command buffer copies nothing. Asked before the command
+// buffer is committed: the display waits for the GPU through the IOSurface, which therefore counts as written all the same.
+- (BOOL)_twinShow:(NMV2ScanTwin *)twin {
+    BOOL ask = NO;
+    NMV2_LOCK_RAW(gNmTwinLock) { ask = !twin->_neverScan && twin->_valid; }
+    if (!ask || !_batch || _inRenderPass) return NO;
+    std::vector<NMV2CmdPhysAccess> acc;
+    nm_v2_append_texture_accesses(acc, twin->_linear, YES);
+    if (acc.empty() || ![self _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) return NO;
+    // No command touches the IOSurface. Named in the submission it still reaches the kernel's list of written surfaces, and only that
+    // makes the display hold the flip until this command buffer is done.
+    const NmV2ResourceInfo &shown = twin->_linear->_res;
+    if (nm_v2_batch_use_resource(_batch, shown.token_id, shown.token_generation, shown.token_kind, shown.token_flags,
+                                 1u | nm_v2_lease_only_use_res_flag()) != NM_V2_OK) return NO;
+    if (nm_v2_batch_barrier(_batch, 1u, 1u) != NM_V2_OK) return NO;
+    _hasGpuCommands = YES;
+    const int32_t answer = nm_v2_twin_tell(twin, 0u);
+    NMV2_LOCK(self) { [_retainedObjects addObject:twin]; }
+    NMV2_LOCK_RAW(gNmTwinLock) {
+        if (answer == 1) {
+            twin->_told = YES;
+            twin->_linearStale = YES;
+        } else if (answer < 0) {
+            twin->_neverScan = YES;
+        }
+    }
+    if (answer != 1) return NO;
+    // The display may still read this memory after the texture is gone: it goes back to the kernel, never to another texture.
+    twin->_comp->_ownedPoolEpoch = 0ULL;
+    gNmTwinStats.shown.fetch_add(1u, std::memory_order_relaxed);
+    return YES;
+}
+// Copies what changed to the IOSurface. Runs before anything that tells another reader the picture is ready.
+// NATIVE_METAL_DROP_HIDDEN, see nm_v2_drop_mode. The rectangles of one draw from what its buffers hold now.
+- (BOOL)_dropPlace:(NMV2DrawPlace &)to of:(const NMV2DropDraw &)d counts:(uint64_t *)counts {
+    NMV2DeviceState *st = nm_v2_cb_device_state(self);
+    const uint32_t way = nm_v2_drop_exact();
+    const uint8_t *memory[4] = {};
+    to.n = 0u;
+    counts[kNMV2DropAsked] += 1u;
+    for (uint32_t i = 0; i < 4u; ++i) {
+        __unsafe_unretained NMV2Buffer *b = d.buffers[i];
+        if (!b) {  // setVertexBytes: the driver's own copy
+            if (i < 3u && d.small[i] && d.small[i]->_res.cpu_ptr) memory[i] = (const uint8_t *)d.small[i]->_res.cpu_ptr + d.offsets[i];
+            continue;
+        }
+        const bool ever = b->_gpuEverWritten.load(std::memory_order_acquire);
+        // Buffers in a heap, in somebody else's memory or with new memory after a purge are not watched, so they count as written.
+        const bool own = st && st->_dev && b->_res.token_id != 0ULL && !b->_iosurface && b->_physRange.byteExtent == 0ULL;
+        const bool copies = _queue && _queue->_pendingCpuBlitCount.load(std::memory_order_acquire) != 0u;
+        bool written = !own || copies || (way < 2u && ever);
+        if (way) {
+            const bool watched = own && b->_gpuWrites && b->_watchedToken == b->_res.token_id;
+            uint64_t until = watched ? __atomic_load_n(b->_gpuWrites, __ATOMIC_ACQUIRE) : 0ULL;
+            if (!until && ever) until = UINT64_MAX;
+            if (!watched) counts[kNMV2DropForeign] += 1u;
+            else if (copies) counts[kNMV2DropCopies] += 1u;
+            else if (until == UINT64_MAX) counts[kNMV2DropShared] += 1u;
+            else if (until && !nm_v2_watch_is_over(st->_dev, until)) counts[kNMV2DropOpen] += 1u;
+            else { counts[kNMV2DropFinished] += until != 0ULL; until = way == 1u ? until : 0ULL; }
+            written |= !watched || until;
+        }
+        if (written) {
+            counts[kNMV2DropWritten] += 1u;
+            return NO;
+        }
+        uint64_t tokens[9];
+        const uint32_t n = nm_v2_buffer_collect_disjoint_tokens(b, tokens);
+        const bool filters = n ? nm_v2_tokens_never_gpu_written_exact(st->_dev, tokens, n) : nm_v2_token_never_gpu_written(st->_dev, b->_res.token_id);
+        if (!way && !filters) {
+            counts[kNMV2DropWritten] += 1u;
+            return NO;
+        }
+        counts[kNMV2DropAged] += !filters;
+        if (b->_backingPurged || !b->_res.cpu_ptr) return NO;
+        memory[i] = (const uint8_t *)b->_res.cpu_ptr + d.offsets[i];
+    }
+    const uint32_t kMost = 6u * kNMV2DropQuads;
+    if (!memory[0] || !memory[1] || d.sizes[1] < 64u || d.count > kMost) return NO;
+    if ((d.buffers[2] || d.small[2]) && (!memory[2] || d.sizes[2] < 4u || memory[2][1] != 0u)) return NO;  // lines or points
+    // The memory may be slow to read, so every corner is read once.
+    uint32_t index[6u * kNMV2DropQuads], lowest = UINT32_MAX, highest = 0u;
+    if (d.indexed) {
+        if (!memory[3] || (uint64_t)d.count * (d.wide ? 4u : 2u) > d.sizes[3]) return NO;
+        uint16_t half[6u * kNMV2DropQuads];
+        if (d.wide) memcpy(index, memory[3], d.count * 4u);
+        else { memcpy(half, memory[3], d.count * 2u); for (uint32_t i = 0; i < d.count; ++i) index[i] = half[i]; }
+        for (uint32_t i = 0; i < d.count; ++i) {
+            if (index[i] == (d.wide ? 0xffffffffu : 0xffffu)) return NO;  // a restart
+            lowest = std::min(lowest, index[i]); highest = std::max(highest, index[i]);
+        }
+    } else {
+        for (uint32_t i = 0; i < d.count; ++i) index[i] = i;
+        lowest = 0u; highest = d.count - 1u;
+    }
+    const int64_t from = (int64_t)lowest + (d.indexed ? (int64_t)d.base : (int64_t)d.start);
+    if (highest - lowest >= kMost || from < 0 || (uint64_t)(from + (highest - lowest)) * d.stride + d.first + 16u > d.sizes[0]) return NO;
+    float m[16], at[6u * kNMV2DropQuads][2], w0 = 0.0f;
+    memcpy(m, memory[1], sizeof m);
+    bool flat = true;
+    for (uint32_t i = 0; i <= highest - lowest; ++i) {
+        float q[4], c[4];
+        memcpy(q, memory[0] + (uint64_t)(from + i) * d.stride + d.first, sizeof q);
+        for (uint32_t r = 0; r < 4u; ++r) c[r] = m[r] * q[0] + m[4u + r] * q[1] + m[8u + r] * q[2] + m[12u + r] * q[3];
+        if (!(c[3] > 1e-4f) || !std::isfinite(c[0]) || !std::isfinite(c[1]) || !std::isfinite(c[2]) || !std::isfinite(c[3])) return NO;
+        if (!i) w0 = c[3];
+        flat &= std::fabs(c[3] - w0) <= 1e-6f * w0 && c[2] >= 0.0f && c[2] <= c[3];  // no perspective, and nothing cut off by depth
+        at[i][0] = d.view[0] + (c[0] / c[3] + 1.0f) * 0.5f * d.view[2];
+        at[i][1] = d.view[1] + (1.0f - c[1] / c[3]) * 0.5f * d.view[3];
+    }
+    // Whether the viewport cuts is left open: the outer rectangles may reach beyond it, the inner ones not.
+    const NMV2Box view = NMV2Box{(int32_t)std::ceil(d.view[0]), (int32_t)std::ceil(d.view[1]), (int32_t)std::floor(d.view[0] + d.view[2]),
+                                 (int32_t)std::floor(d.view[1] + d.view[3])}.in(d.clip);
+    const bool strip = d.type == NM_PRIM_TRIANGLE_STRIP;
+    const uint32_t triangles = strip ? d.count - 2u : d.count / 3u;
+    for (uint32_t t = 0; t < triangles; ++t) {
+        float v[6][2];
+        const bool pair = t + 1u < triangles;
+        for (uint32_t k = 0; k < (pair ? 6u : 3u); ++k) memcpy(v[k], at[index[strip ? t + k / 3u + k % 3u : t * 3u + k] - lowest], sizeof v[k]);
+        if ((v[1][0] - v[0][0]) * (v[2][1] - v[0][1]) == (v[2][0] - v[0][0]) * (v[1][1] - v[0][1])) continue;  // no area
+        const bool rectangle = pair && nm_v2_is_rectangle(v);
+        if (!nm_v2_place_add(to, v, rectangle ? 6u : 3u, rectangle && flat, d.clip, view)) return NO;
+        if (rectangle) t += 1u;
+    }
+    return YES;
+}
+// Somebody may still write to a buffer before this command buffer reads it, and nothing tells of it yet.
+- (BOOL)_dropTooEarly {
+    if (nm_v2_cb_has_unsatisfied_event_wait(self)) return YES;
+    if (!_queue) return NO;
+    BOOL early = NO;
+    [_queue->_queueCond lock];
+    for (NMV2CommandBuffer *before in _queue->_enqueuedOrder) {
+        if (before == self) break;
+        if (!before->_committedFlag) { early = YES; break; }
+    }
+    [_queue->_queueCond unlock];
+    return early;
+}
+// Runs once, first of all at the commit.
+- (void)_dropHidden {
+    if (__builtin_expect(_dropDraws.empty(), 1)) return;
+    const uint64_t began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t counts[kNMV2DropCounts] = {};
+    struct Fill { uint32_t number, n; bool picture; uint64_t pixels; NMV2Box outer[kNMV2DropQuads]; } fills[32];  // the oldest give way
+    const bool pictures = nm_v2_drop_pictures();
+    uint32_t open = 0u, gone = 0u, numbers[256];
+    NMV2DrawPlace at;
+    const bool early = nm_v2_drop_exact() == 2u && [self _dropTooEarly];
+    counts[kNMV2DropEarly] = early;
+    const size_t n = early ? 0u : _dropDraws.size();
+    for (size_t i = 0; i < n; ++i) {
+        const NMV2DropDraw &d = _dropDraws[i];
+        if (!d.batch) { counts[kNMV2DropStops] += 1u; open = 0u; continue; }
+        counts[kNMV2DropFills] += d.fill ? 1u : 0u;
+        if (d.batch != _batch) continue;  // that batch is closed already
+        if (i && (_dropDraws[i - 1u].batch != d.batch || _dropDraws[i - 1u].pass != d.pass)) open = 0u;
+        const bool later = (d.fill || pictures) && i + 1u < n && _dropDraws[i + 1u].batch == d.batch && _dropDraws[i + 1u].pass == d.pass;
+        if (!later && !(open && d.covers)) continue;
+        if (![self _dropPlace:at of:d counts:counts]) { counts[kNMV2DropUnread] += 1u; continue; }
+        uint32_t keep = 0u;
+        for (uint32_t k = 0; k < open; ++k) {
+            if (!d.covers) { keep = open; break; }
+            NMV2DrawPlace under;
+            under.n = fills[k].n;
+            memcpy(under.outer, fills[k].outer, under.n * sizeof under.outer[0]);
+            if (gone < 256u && nm_v2_place_covers(under, at)) {
+                numbers[gone++] = fills[k].number;
+                counts[kNMV2DropKpx] += fills[k].pixels;
+                if (fills[k].picture) { counts[kNMV2DropPictures] += 1u; counts[kNMV2DropPictureKpx] += fills[k].pixels; }
+            } else {
+                if (keep != k) fills[keep] = fills[k];
+                keep += 1u;
+            }
+        }
+        open = keep;
+        if (!later || !at.n) continue;
+        if (open == 32u) { memmove(&fills[0], &fills[1], 31u * sizeof fills[0]); open = 31u; }
+        Fill &f = fills[open++];
+        f.number = d.number; f.n = at.n; f.picture = !d.fill; f.pixels = 0ULL;
+        for (uint32_t k = 0; k < at.n; ++k) { f.outer[k] = at.outer[k]; f.pixels += at.outer[k].pixels(); }
+    }
+    _dropDraws.clear();
+    if (gone && nm_v2_batch_remove_draws(_batch, numbers, gone) != NM_V2_OK) gone = 0u, counts[kNMV2DropKpx] = counts[kNMV2DropPictures] = counts[kNMV2DropPictureKpx] = 0ULL;
+    counts[kNMV2DropRemoved] = gone;
+    if ((nm_v2_drop_mode() & 1u) && !nm_v2_drop_exact()) return;  // as before: silent
+    counts[kNMV2DropFlips] = nm_v2_take_removed_draw_flips() + nm_pm4_a740_take_removed_draw_flips();
+    static std::atomic<uint64_t> sLoose;
+    const uint64_t loose = nm_pm4_a740_get_loosened_shapes();
+    counts[kNMV2DropLoose] = loose - sLoose.exchange(loose);  // those of this command buffer come with the next one
+    counts[kNMV2DropNs] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began;
+    nm_v2_drop_note(counts);
+}
+- (void)_twinCopyOut {
+    [self _xrPackAll];
+    if (_twinUses.empty()) return;
+    std::vector<NMV2TwinUse> todo;
+    NMV2_LOCK(self) {
+        for (NMV2TwinUse &u : _twinUses) {
+            if (u.x0 >= u.x1) continue;
+            todo.push_back(u);
+            u.x0 = u.y0 = u.x1 = u.y1 = 0u;
+        }
+    }
+    if (todo.empty()) return;
+    for (NMV2TwinUse &u : todo) {
+        NMV2Texture *lin = u.twin->_linear, *comp = u.twin->_comp;
+        if ([self _twinShow:u.twin]) continue;
+        BOOL wasStale = NO;
+        NMV2_LOCK_RAW(gNmTwinLock) { wasStale = u.twin->_linearStale; }
+        if (wasStale) {  // the IOSurface missed whole frames
+            u.x0 = u.y0 = 0u;
+            u.x1 = (uint32_t)comp->_desc.width;
+            u.y1 = (uint32_t)comp->_desc.height;
+        }
+        const uint32_t w = (uint32_t)comp->_desc.width, h = (uint32_t)comp->_desc.height;
+        // 16 pixels are 64 bytes, the smallest step for a linear copy; 4 rows are one compression block.
+        const uint32_t x0 = u.x0 & ~15u, y0 = u.y0 & ~3u;
+        const uint32_t x1 = std::min((u.x1 + 15u) & ~15u, w), y1 = std::min((u.y1 + 3u) & ~3u, h);
+        if (x0 >= x1 || y0 >= y1) continue;
+        int32_t rc = (_batch && !_inRenderPass) ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+        if (rc == NM_V2_OK) {
+            std::vector<NMV2CmdPhysAccess> acc;
+            nm_v2_append_texture_accesses(acc, lin, YES);
+            if (!acc.empty() && ![self _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) return;
+            NMV2_LOCK(self) { [_retainedObjects addObject:u.twin]; }
+            [self _nmPassMark:kNMV2MarkBlitBegin info:0u drain:YES];
+            rc = nm_v2_batch_barrier(_batch, 1u, 1u);
+            if (rc == NM_V2_OK) {
+                rc = nm_v2_batch_blit_copy_texture_to_buffer(
+                    _batch, comp->_res.token_id, comp->_res.token_generation, comp->_res.token_kind, comp->_res.token_flags,
+                    0ULL, w, h, (uint32_t)comp->_bytesPerRow, x0, y0, x1 - x0, y1 - y0, lin->_res.token_id,
+                    lin->_res.token_generation, lin->_res.token_kind, lin->_res.token_flags,
+                    (uint64_t)y0 * lin->_bytesPerRow + (uint64_t)x0 * 4u, (uint32_t)lin->_bytesPerRow);
+            }
+            if (rc == NM_V2_OK) rc = nm_v2_batch_barrier(_batch, 1u, 1u);
+            [self _nmPassMark:kNMV2MarkBlitEnd info:0u drain:YES];
+            _hasGpuCommands = YES;
+        }
+        if (rc != NM_V2_OK) {
+            NMV2_LOCK(self) { if (!_error) _error = nm_make_error(rc, @"compressed screen buffer: copy out failed"); }
+            continue;
+        }
+        if (wasStale) {
+            NMV2_LOCK_RAW(gNmTwinLock) {
+                u.twin->_linearStale = NO;
+                u.twin->_seed = IOSurfaceGetSeed(lin->_iosurface);
+            }
+            (void)nm_v2_twin_tell(u.twin, NM_V2_SCAN_LINEAR_CURRENT);
+        }
+        gNmTwinStats.outs.fetch_add(1u, std::memory_order_relaxed);
+        gNmTwinStats.outPixels.fetch_add((uint64_t)(x1 - x0) * (y1 - y0), std::memory_order_relaxed);
+    }
+    gNmTwinStats.frames.fetch_add(1u, std::memory_order_relaxed);
+    static std::atomic<uint64_t> sLoggedAt{0};
+    uint64_t at = sLoggedAt.load(std::memory_order_relaxed);
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now - at < 5000000000ULL || !sLoggedAt.compare_exchange_strong(at, now)) return;
+    auto &st = gNmTwinStats;
+    char row[128];
+    snprintf(row, sizeof row, "twin cb%u show%u out%u/%uMp in%u/%uMp lin%u made%u shr%u use%u cpu%u", st.frames.exchange(0u),
+             st.shown.exchange(0u),
+             st.outs.exchange(0u), (unsigned)(st.outPixels.exchange(0u) / 1000000u), st.ins.exchange(0u),
+             (unsigned)(st.inPixels.exchange(0u) / 1000000u), st.linearReads.exchange(0u), st.made.load(),
+             st.refusedShared.load(), st.refusedUsage.load(), st.touched.load());
+    os_log(nm_v2_os_log(), "nmv2 %{public}s", row);
+    nm_v2_table_row(row);
+}
+static void nm_v2_xr_log(void) {
+    static std::atomic<uint64_t> sLoggedAt{0};
+    uint64_t at = sLoggedAt.load(std::memory_order_relaxed);
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now - at < 5000000000ULL || !sLoggedAt.compare_exchange_strong(at, now)) return;
+    auto &st = gNmXrStats;
+    char row[128];
+    // Textures made so far with formats 552 to 555, on surfaces and private; then what happened since the last line.
+    snprintf(row, sizeof row, "xr io%u,%u,%u,%u pr%u,%u,%u,%u fp%u pk%u/%uMp un%u/%uMp late%u h%u no%u", st.shared[0].load(), st.shared[1].load(),
+             st.shared[2].load(), st.shared[3].load(), st.made[0].load(), st.made[1].load(), st.made[2].load(), st.made[3].load(), st.plain.load(),
+             st.packs.exchange(0u), (unsigned)(st.packed.exchange(0u) / 1000000u), st.unpacks.exchange(0u),
+             (unsigned)(st.unpacked.exchange(0u) / 1000000u), st.late.exchange(0u), st.handles.load(), st.refused.load());
+    os_log(nm_v2_os_log(), "nmv2 %{public}s", row);
+    nm_v2_table_row(row);
+}
+#if NM_V2_HOST_TEST
+extern "C" { NSArray<id<MTLComputePipelineState>> *nm_v2_host_test_xr_pipelines = nil; }
+#endif
+// Unpack and pack for 32 bits, then for 64. nil: they do not compile, and the formats are refused.
+static NSArray<id<MTLComputePipelineState>> *nm_v2_xr_pipelines(id<MTLDevice> device) {
+#if NM_V2_HOST_TEST
+    return nm_v2_host_test_xr_pipelines;
+#endif
+    static const char kKey = 0;
+    static NMV2Lock sLock;
+    NSArray *all = nil;
+    NMV2_LOCK_RAW(sLock) {
+        all = objc_getAssociatedObject(device, &kKey);
+        if (!all) {
+            NSError *error = nil;
+            dispatch_data_t data = dispatch_data_create(kNMV2Xr10, sizeof kNMV2Xr10, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            id<MTLLibrary> library = [device newLibraryWithData:data error:&error];
+            NSMutableArray *made = [NSMutableArray array];
+            for (NSString *name in @[@"xr_unpack32", @"xr_pack32", @"xr_unpack64", @"xr_pack64"]) {
+                id<MTLFunction> f = [library newFunctionWithName:name];
+                id<MTLComputePipelineState> p = f ? [device newComputePipelineStateWithFunction:f error:&error] : nil;
+                if (p) [made addObject:p];
+            }
+            if (made.count != 4u) {
+                nm_v2_oslog_err("the shaders for formats 552 to 555 do not compile: %.200s", error.localizedDescription.UTF8String ?: "?");
+                [made removeAllObjects];
+            }
+            all = made;
+            objc_setAssociatedObject(device, &kKey, all, OBJC_ASSOCIATION_RETAIN);
+        }
+    }
+    return all.count == 4u ? all : nil;
+}
+// Records the shader that brings the half floats up to date, or the bits. While a pass is open, it goes before that pass.
+- (BOOL)_xrConvert:(NMV2XrStore *)store which:(uint32_t)which pack:(BOOL)pack {
+    NMV2Texture *bits = store->_packed, *half = store->_half[which - 1u];
+    NSArray<id<MTLComputePipelineState>> *pipelines = nm_v2_xr_pipelines(_device);
+    const BOOL wide = bits->_nmPixelFormat == NM_FMT_RGBA16_UINT, aside = _inRenderPass;
+    const uint32_t w = (uint32_t)bits->_desc.width, h = (uint32_t)bits->_desc.height, linear = which == kNMV2XrLinear;
+    int32_t rc = pipelines && half ? (aside ? nm_v2_batch_aside(_batch, 0u) : NM_V2_OK) : NM_V2_ERR_BACKEND;
+    if (rc == NM_V2_OK) {
+        _inRenderPass = NO;
+        NMV2ComputeCommandEncoder *e = [[NMV2ComputeCommandEncoder alloc] init];
+        e->_cmdBuf = self;
+        e->_dispatchType = MTLDispatchTypeSerial;
+        e->_csBindlessDirty = YES;
+        [e setComputePipelineState:pipelines[(wide ? 2u : 0u) + (pack ? 1u : 0u)]];
+        [e setTexture:(id<MTLTexture>)(pack ? half : bits) atIndex:0];
+        [e setTexture:(id<MTLTexture>)(pack ? bits : half) atIndex:1];
+        [e setBytes:&linear length:sizeof linear atIndex:0];
+        [e dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        _inRenderPass = aside;
+        if (aside) rc = nm_v2_batch_aside(_batch, 1u);
+    }
+    if (rc != NM_V2_OK) {
+        NMV2_LOCK(self) { if (!_error) _error = nm_make_error(rc, @"a texture with format 552 to 555 could not be converted"); }
+        return NO;
+    }
+    auto &st = gNmXrStats;
+    (pack ? st.packs : st.unpacks).fetch_add(1u, std::memory_order_relaxed);
+    (pack ? st.packed : st.unpacked).fetch_add((uint64_t)w * h, std::memory_order_relaxed);
+    if (aside) st.late.fetch_add(1u, std::memory_order_relaxed);
+    nm_v2_xr_log();
+    return YES;
+}
+// Before a command uses the bits or the half floats of a store. `all`: it writes every pixel and reads none. YES: something was converted, and a
+// compute encoder that is open has to bind its state again.
+- (BOOL)_xrStore:(NMV2XrStore *)store which:(uint32_t)which as:(uint32_t)use all:(BOOL)all {
+    if (!store || !_batch) return NO;
+    NMV2XrUse *u = nullptr;
+    for (NMV2XrUse &x : _xrUses) if (x.store == store) u = &x;
+    if (!u) {
+        _xrUses.push_back(NMV2XrUse{store, 1u << kNMV2XrBits, 0u, false});
+        u = &_xrUses.back();
+    }
+    BOOL converted = NO;
+    if (use != kNMV2XrRead && which && u->written == which && !(use == kNMV2XrDraw && u->shader)) {
+        u->shader |= use == kNMV2XrShader;
+        return NO;  // it goes on with the same half floats
+    }
+    if (!all) {
+        if (u->written) {
+            converted = [self _xrConvert:store which:u->written pack:YES];
+            u->fresh = 1u << kNMV2XrBits;
+            u->written = 0u;
+        }
+        if (!(u->fresh & 1u << which)) {
+            converted |= [self _xrConvert:store which:which pack:NO];
+            u->fresh |= (uint8_t)(1u << which);
+        }
+    }
+    if (use != kNMV2XrRead) {
+        u->fresh = (uint8_t)(1u << which);
+        u->written = (uint8_t)which;
+        u->shader = use == kNMV2XrShader;
+    }
+    return converted;
+}
+- (BOOL)_xrUse:(NMV2Texture *)tex as:(uint32_t)use all:(BOOL)all {
+    uint32_t which = 0u;
+    NMV2XrStore *store = nm_v2_xr_of(tex, &which);
+    return store ? [self _xrStore:store which:which as:use all:all] : NO;
+}
+// From here on somebody else may read the bits, or write them.
+- (void)_xrPackAll {
+    if (__builtin_expect(_xrUses.empty(), 1) || _inRenderPass) return;
+    for (NMV2XrUse &u : _xrUses) {
+        if (u.written) (void)[self _xrConvert:u.store which:u.written pack:YES];
+        u.fresh = 1u << kNMV2XrBits;
+        u.written = 0u;
+    }
+}
+// The GPU did not run this command buffer to its end: the IOSurface is what counts.
+- (void)_twinDistrust {
+    NMV2_LOCK_RAW(gNmTwinLock) {
+        for (NMV2TwinUse &u : _twinUses) u.twin->_valid = NO;
+    }
 }
 - (void)_beginActiveRenderEncoder {
     if (!_waitCond) {
@@ -27947,8 +30177,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 - (void)commit {
     // Encoders still open on other threads finish first; the end-of-buffer timestamps must come after their work.
     [self _waitForActiveEncodersBeforeCommit];
-    if (_passTsCount > 0u) [self _nmPassMark:kNMV2MarkCbEnd info:0u drain:YES];
-    if (_gpuTsState == 1u) [self _nmGpuTsEnd];
+    [self _dropHidden];
+    [self _twinCopyOut];
+    if (!_queue) [self _nmMarkEnd];
     if (_queue) {
         static dispatch_once_t inlineCommitOnce;
         static BOOL inlineCommitEnabled = YES;
@@ -28075,6 +30306,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         nm_v2_cpuprof_on_commit();
         return;
     }
+    [self _emitPendingGpuRotPresents];
     [self _runCommitTimeUboCopies];
     [self _registerCommittedShadowWritesIfNeeded];
     BOOL shouldRun = NO;
@@ -28103,6 +30335,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 }
 - (BOOL)commitAndWaitUntilSubmitted {
     [self _waitForActiveEncodersBeforeCommit];
+    [self _dropHidden];
+    [self _twinCopyOut];
     static const BOOL sWsSyncCaw = []() -> BOOL {
         const char *e1 = getenv("NM_V2_WS_SYNC_CAW");
         const char *e2 = getenv("NM_V2_WS_INLINE_COMMIT");
@@ -28530,18 +30764,19 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
 // (screencapture / ScreenCaptureKit / CGDisplayCreateImage) never appear in directSlots[], so
 // they stay 100% linear and CPU-readable.
 static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, const char *srcTag,
-                                             bool presenting) {
+                                             bool presenting, bool *outCreatedNewCompanion) {
+    if (outCreatedNewCompanion) *outCreatedNewCompanion = false;
     if (!tex || !tex->_wsUbwcCandidate) return;
     NMV2Texture *baseTex = tex;
     while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
     if (baseTex->_nonNativeScanout && baseTex->_layout != NM_LAYOUT_UBWC_4 &&
         (!presenting || !baseTex->_submittedDrawable.load(std::memory_order_acquire))) return;
-    if (nm_v2_dpu_ubwc_scanout_mode() < 2) return;
     NMV2DeviceState *st = nm_v2_state(baseTex->_device);
     if (!st || !st->_dev || !baseTex->_desc || !baseTex->_iosurface || !baseTex->_iosurfaceRoot) {
         tex->_wsUbwcCandidate = NO;
         return;
     }
+    if (nm_v2_dpu_ubwc_scanout_mode(st->_dev) < 2) return;
     static NMV2Lock sWsUbwcPromoteLock;
     static std::atomic<uint32_t> sWsUbwcLogCount{0u};
     NMV2_LOCK_RAW(sWsUbwcPromoteLock) {
@@ -28592,9 +30827,11 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
                 return;
             }
             NMV2IoSurfaceRoot *compRoot = nil;
+            BOOL createdNewComp = NO;
             uint32_t compId = 0u;
             uint64_t compAddr = 0ULL;
             int32_t rootRc = NM_V2_OK;
+            const uint32_t anchorSurfId = IOSurfaceGetID(baseTex->_iosurface);
             // Reuse existing paired companion if another wrapper already created one for this IOSurface.
             CFTypeRef existingIdVal = IOSurfaceCopyValue(baseTex->_iosurface, CFSTR("Opd2404UbwcSurfId"));
             if (existingIdVal) {
@@ -28607,7 +30844,10 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
                 CFRelease(existingIdVal);
             }
             if (compId != 0u) {
-                IOSurfaceRef compSurf = IOSurfaceLookup((IOSurfaceID)compId);
+                IOSurfaceRef compSurf = [st _copyCachedUbwcCompanionSurfaceForAnchorId:anchorSurfId companionId:compId];
+                if (!compSurf) {
+                    compSurf = IOSurfaceLookup((IOSurfaceID)compId);
+                }
                 if (compSurf &&
                     IOSurfaceGetWidth(compSurf) == w &&
                     IOSurfaceGetHeight(compSurf) == h &&
@@ -28650,7 +30890,9 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
                     (__bridge NSString *)kIOSurfaceAllocSize: @(ubwcLayout.total_bo_bytes),
                     (__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241u),
                     (__bridge NSString *)kIOSurfaceCacheMode: @(kIOMapWriteCombineCache),
+#if !TARGET_OS_IPHONE
                     @"IOSurfaceIsGlobal": @YES,
+#endif
                 };
                 IOSurfaceRef compSurf = IOSurfaceCreate((__bridge CFDictionaryRef)compProps);
                 if (compSurf) {
@@ -28697,6 +30939,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
                                 [st _attachUbwcAnchorSurface:baseTex->_iosurface toRoot:compRoot];
                                 IOSurfaceSetValue(baseTex->_iosurface, CFSTR("Opd2404UbwcSurfId"),
                                                   (__bridge CFNumberRef)@((int64_t)compId));
+                                createdNewComp = YES;
                             } else {
                                 [st _releaseIoSurfaceRoot:compRoot];
                                 compRoot = nil;
@@ -28738,6 +30981,9 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
             const uint32_t oldBaseSlot = __atomic_exchange_n(&baseTex->_tier2TexSlot, 0u, __ATOMIC_ACQ_REL);
             if (oldBaseSlot != 0u) [st _freeTier2TexSlot:oldBaseSlot];
             baseTex->_wsUbwcCandidate = NO;
+            if (createdNewComp && outCreatedNewCompanion) {
+                *outCreatedNewCompanion = true;
+            }
             if (nm_v2_trace_dpu_ios())
                 fprintf(stderr,"DPU_COMPANION sid=%u via=%s companion=%u bytes=%llu\n",
                         unsigned(IOSurfaceGetID(baseTex->_iosurface)),srcTag,compId,
@@ -28771,6 +31017,51 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
             }
         }
         tex->_wsUbwcCandidate = NO;
+    }
+}
+
+// Preserve prior linear frame contents when promoting a swapchain texture to a brand-new
+// blank UBWC4 companion right before a partial-damage pass (MTLLoadActionLoad, partial blit,
+// or compute write). Without this copy, un-redrawn regions (e.g. Lock Screen clock) are wiped.
+static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+                                               NMV2Texture *baseTex,
+                                               const NmV2ResourceInfo &prevLinear,
+                                               const NMV2PhysRange &prevLinearRange) {
+    if (!cb || !cb->_batch || cb->_inRenderPass || !baseTex ||
+        baseTex->_layout != NM_LAYOUT_UBWC_4 ||
+        prevLinear.token_id == 0ULL || baseTex->_res.token_id == 0ULL) {
+        return;
+    }
+    nm_v2_cb_retain_fast(cb, baseTex);
+    std::vector<NMV2CmdPhysAccess> copyAcc;
+    if (prevLinearRange.byteExtent > 0ULL) {
+        copyAcc.push_back(NMV2CmdPhysAccess{nil, prevLinearRange, prevLinear, NO});
+    }
+    nm_v2_append_texture_accesses(copyAcc, baseTex, YES);
+    if (!copyAcc.empty() &&
+        ![cb _recordCommandAccesses:copyAcc allowSplit:NO outDidSplit:nullptr]) {
+        return;
+    }
+    const auto &dst = baseTex->_res;
+    int32_t rc = nm_v2_batch_barrier(cb->_batch, 1u, 1u);
+    if (rc == NM_V2_OK) {
+        rc = nm_v2_batch_blit_copy_texture(
+            cb->_batch,
+            prevLinear.token_id, prevLinear.token_generation,
+            prevLinear.token_kind, prevLinear.token_flags,
+            dst.token_id, dst.token_generation,
+            dst.token_kind, dst.token_flags,
+            (uint32_t)baseTex->_desc.width, (uint32_t)baseTex->_desc.height);
+    }
+    if (rc == NM_V2_OK) {
+        rc = nm_v2_batch_barrier(cb->_batch, 1u, 1u);
+    }
+    if (rc != NM_V2_OK) {
+        NMV2_LOCK(cb) {
+            if (!cb->_error) {
+                cb->_error = nm_make_error(rc, @"UBWC promotion linear-to-compressed preserve copy failed");
+            }
+        }
     }
 }
 
@@ -28890,8 +31181,33 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
         }
         NMV2Texture *tex = (NMV2Texture *)texObj;
         nm_v2_tex_ensure_pod(tex);
+        if (__builtin_expect(gNmXrLive.load(std::memory_order_relaxed), 0)) {
+            const BOOL whole = (!explicitWidth || rtW >= texObj.width) && (!explicitHeight || rtH >= texObj.height);
+            [self _xrUse:tex as:kNMV2XrDraw all:whole && att.loadAction != MTLLoadActionLoad];
+            [self _xrUse:nm_v2_as_texture(att.resolveTexture) as:kNMV2XrDraw all:whole];
+        }
+        if (NMV2ScanTwin *twin = nm_v2_twin_of(tex)) {
+            const NSUInteger tw = twin->_comp->_desc.width, th = twin->_comp->_desc.height;
+            [self _twinPrepare:twin replacesAll:(att.loadAction == MTLLoadActionClear && (!explicitWidth || rtW >= tw) &&
+                                                 (!explicitHeight || rtH >= th))];
+            // Drawing is followed through color(0)'s scissor; a clear or another attachment counts as the whole picture.
+            if (i != 0u || att.loadAction == MTLLoadActionClear)
+                [self _twinChanged:twin x0:0u y0:0u x1:(uint32_t)tw y1:(uint32_t)th];
+        }
+        if (NMV2ScanTwin *twin = nm_v2_twin_of(nm_v2_as_texture(att.resolveTexture))) {
+            [self _twinPrepare:twin replacesAll:NO];
+            [self _twinChanged:twin x0:0u y0:0u x1:(uint32_t)twin->_comp->_desc.width y1:(uint32_t)twin->_comp->_desc.height];
+        }
         if (__builtin_expect(i == 0u && tex->_wsUbwcCandidate && att.level == 0u && att.slice == 0u, 0)) {
-            nm_v2_try_promote_ws_ubwc_texture(tex, (uint64_t)(uintptr_t)self, "ren");
+            NMV2Texture *baseTex = tex;
+            while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
+            const NmV2ResourceInfo prevLinear = baseTex->_res;
+            const NMV2PhysRange prevRange = baseTex->_physRange;
+            bool createdNewComp = false;
+            nm_v2_try_promote_ws_ubwc_texture(tex, (uint64_t)(uintptr_t)self, "ren", false, &createdNewComp);
+            if (createdNewComp && att.loadAction == MTLLoadActionLoad && baseTex->_layout == NM_LAYOUT_UBWC_4) {
+                nm_v2_copy_promoted_linear_to_ubwc(self, baseTex, prevLinear, prevRange);
+            }
         }
         const BOOL is3dAtt = (tex->_descPodValid && tex->_cachedTexType == MTLTextureType3D);
         if (is3dAtt && (att.level > 0 || att.depthPlane > 0)) {
@@ -29173,7 +31489,8 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
             dst.clear_value[0] = nm_v2_pack_clear_channel(cFmt, cc.red);
             dst.clear_value[1] = nm_v2_pack_clear_channel(cFmt, cc.green);
             dst.clear_value[2] = nm_v2_pack_clear_channel(cFmt, cc.blue);
-            dst.clear_value[3] = nm_v2_pack_clear_channel(cFmt, cc.alpha);
+            // 554 and 555 have no alpha: it reads as 1.
+            dst.clear_value[3] = nm_v2_pack_clear_channel(cFmt, nm_v2_xr_format(tex->_desc.pixelFormat) && !nm_v2_xr_wide(tex->_desc.pixelFormat) ? 1.0 : cc.alpha);
         }
         rp.color_count = (uint32_t)(i + 1u);
         activeColorCount += 1u;
@@ -29873,12 +32190,22 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
     }
 
     uint32_t passInfo = 0u;
-    if (kNMV2PassTiming) {
-        passInfo = (uint32_t)(((uint64_t)rp.render_width * rp.render_height) / 1000u) & ~kNMV2PassInfoClear;
+    if (nm_v2_pass_timing_enabled()) {
+        passInfo = (uint32_t)(((uint64_t)rp.render_width * rp.render_height) / 1000u) & ~(kNMV2PassInfoClear | kNMV2PassInfoShared);
+        if (rp.color_count > 0u && colorTextures[0] && (colorTextures[0]->_layout != NM_LAYOUT_UBWC_4 || colorTextures[0]->_twin) &&
+            (colorTextures[0]->_iosurface || colorTextures[0]->_iosurfaceRoot)) {
+            passInfo |= kNMV2PassInfoShared;
+        }
         for (uint32_t ci = 0; ci < rp.color_count && ci < 8u; ++ci)
             if (rp.colors[ci].load_action == NM_LOAD_ACTION_CLEAR) passInfo |= kNMV2PassInfoClear;
         if (rp.has_depth_stencil && rp.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) passInfo |= kNMV2PassInfoClear;
-        [self _nmPassMark:kNMV2MarkPassBegin info:passInfo drain:NO];
+        if (nm_v2_pass_timing_mode() == 4u) {
+            __unsafe_unretained NMV2Texture *c0 = rp.color_count > 0u ? colorTextures[0] : nil;
+            const uint32_t load = !c0 ? 0u : rp.colors[0].load_action == NM_LOAD_ACTION_CLEAR ? 1u : rp.colors[0].load_action == NM_LOAD_ACTION_LOAD ? 2u : 0u;
+            _passWhat = nm_v2_pass_what(rp.render_width, rp.render_height, c0 ? c0->_nmPixelFormat : 0u, c0 && c0->_layout == NM_LAYOUT_UBWC_4,
+                                        c0 && (c0->_iosurface || c0->_iosurfaceRoot), load, rp.has_depth_stencil);
+        }
+        [self _nmPassMark:kNMV2MarkPassBegin info:passInfo drain:(nm_v2_pass_timing_mode() >= 3u)];
     }
     const int32_t rc = (hasVisDesc || hasSepStencil)
         ? nm_v2_batch_begin_render_pass_mrt_full(
@@ -29914,6 +32241,14 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
 
     NMV2RenderCommandEncoder *enc = [[NMV2RenderCommandEncoder alloc] init];
     enc->_cmdBuf = self;
+    if (nm_v2_base0_on()) {
+        std::lock_guard<std::mutex> hold(gNMV2Base0Lock);
+        auto &passes = gNMV2Base0Passes[_batch];
+        if (_base0Batch != _batch) passes.clear();  // a new batch at the address of one that was never committed
+        _base0Batch = _batch;
+        enc->_base0Pass = (uint32_t)passes.size();
+        passes.push_back({"", nm_v2_base0_text(self.label), rp.render_width, rp.render_height});
+    }
     enc->_visibilityResultBuffer = visBuf;
     enc->_visibilityMode = MTLVisibilityResultModeDisabled;
     enc->_visibilityOffset = 0u;
@@ -29952,6 +32287,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
     }
     enc->_renderWidth = derivedWidth;
     enc->_renderHeight = derivedHeight;
+    enc->_twin = nm_v2_twin_of(colorTextures[0]);
     enc->_slots->viewports[0] = MTLViewport{0.0, 0.0, (double)derivedWidth, (double)derivedHeight, 0.0, 1.0};
     enc->_slots->scissors[0] = MTLScissorRect{0, 0, derivedWidth, derivedHeight};
     enc->_viewportCount = 1u;
@@ -30007,6 +32343,8 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
     enc->_hasCustomPrimitiveRestartIndex = NO;
     enc->_primitiveRestartIndex = 0u;
     enc->_hasDrawnInPass = NO;
+    enc->_drop = nm_v2_drop_mode() && colorTextures[0] && rp.color_count == 1u && renderArrayLen <= 1u && !depth0Tex && !stencil0Tex &&
+                 colorTextures[0]->_desc.sampleCount <= 1u && !enc->_passOpenGLModeEnabled;
     enc->_fbDirtyRectCount = 0u;
     enc->_fbDirtyFullRt = NO;
     enc->_fbDirtyMask = 0u;
@@ -30017,7 +32355,16 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
     _diagLastRpLay = (enc->_colorAttachments[0]) ? enc->_colorAttachments[0]->_layout : 0u;
     return enc;
 }
+- (void)_watchedJobDone {
+    const uint64_t job = _watchedJob;
+    NMV2DeviceState *st = nm_v2_cb_device_state(self);
+    if (!job || !st || !st->_dev) return;
+    _watchedJob = 0ULL;
+    nm_v2_watch_job_done(st->_dev, job);
+}
 - (void)dealloc {
+    if (!_twinUses.empty() && _status < MTLCommandBufferStatusCommitted) [self _twinDistrust];  // dropped without a commit
+    if (_status < MTLCommandBufferStatusCommitted) [self _watchedJobDone];
     if (_committedShadowWriteRoots.count > 0 || _committedDirectWriteId != 0ULL) {
         NMV2DeviceState *st = nm_v2_state(_device);
         if (st) {
@@ -30162,7 +32509,7 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
     NMV2Buffer *b = (NMV2Buffer *)buffer;
     if (b->_isGpuRo) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"fillBuffer:pattern4: cannot write GPU read-only buffer");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"fillBuffer:pattern4: cannot write GPU read-only buffer");
         }
         return;
     }
@@ -30172,7 +32519,7 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
     }
     if (((range.location & 3u) != 0) || ((range.length & 3u) != 0)) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"fillBuffer:pattern4: requires 4-byte aligned range");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"fillBuffer:pattern4: requires 4-byte aligned range");
         }
         return;
     }
@@ -30222,6 +32569,37 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
     }
     return tex;
 }
+// A copy moves bits. YES: go on with `source` and `target`, which are now the textures that hold them. Between two textures of the same kind the half
+// floats are moved. Half floats alone cannot be copied to anything else.
+- (BOOL)_xrSource:(NMV2Texture *__strong *)source target:(NMV2Texture *__strong *)target all:(BOOL)all {
+    NMV2Texture *t[2] = {source ? *source : nil, target ? *target : nil};
+    NMV2XrStore *store[2] = {nil, nil};
+    uint32_t which[2] = {kNMV2XrBits, kNMV2XrBits};
+    bool plain[2] = {false, false};
+    for (int i = 0; i < 2; ++i) {
+        store[i] = nm_v2_xr_of(t[i], &which[i]);
+        plain[i] = t[i] && !store[i] && nm_v2_xr_format(t[i]->_desc.pixelFormat);
+        if (plain[i]) which[i] = nm_v2_xr_which(t[i]->_desc.pixelFormat);
+    }
+    if (!store[0] && !store[1] && !plain[0] && !plain[1]) return YES;
+    const bool half = which[0] && which[0] == which[1] &&
+                      nm_v2_xr_wide(t[0]->_desc.pixelFormat) == nm_v2_xr_wide(t[1]->_desc.pixelFormat);
+    if (!half && (plain[0] || plain[1])) {
+        gNmXrStats.refused.fetch_add(1u, std::memory_order_relaxed);
+        nm_v2_oslog_err("no copy between formats %lu and %lu (0: a buffer): one is half floats alone", t[0] ? (unsigned long)t[0]->_desc.pixelFormat : 0ul,
+                        t[1] ? (unsigned long)t[1]->_desc.pixelFormat : 0ul);
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"this texture with format 552 to 555 cannot be copied to another format");
+        }
+        return NO;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (!store[i]) continue;
+        [_cmdBuf _xrStore:store[i] which:half ? which[i] : (uint32_t)kNMV2XrBits as:i ? kNMV2XrDraw : kNMV2XrRead all:i && all];
+        if (!half && which[i]) *(i ? target : source) = store[i]->_packed;
+    }
+    return YES;
+}
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
             sourceSlice:(NSUInteger)sourceSlice
             sourceLevel:(NSUInteger)sourceLevel
@@ -30256,7 +32634,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
         if (badS || badD || !effSrc || !effDst) {
             if (_cmdBuf) {
                 NMV2_LOCK(_cmdBuf) {
-                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                    _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                     @"copyFromTexture:toTexture: unsupported MTLBlitOption for texture format");
                 }
             }
@@ -30323,7 +32701,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
     NMV2Buffer *b = (NMV2Buffer *)buffer;
     if (b->_isGpuRo) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"fillBuffer:value: cannot write GPU read-only buffer");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"fillBuffer:value: cannot write GPU read-only buffer");
         }
         return;
     }
@@ -30365,7 +32743,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
     if (d->_isGpuRo) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toBuffer: cannot write GPU read-only destination buffer");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toBuffer: cannot write GPU read-only destination buffer");
         }
         return;
     }
@@ -30401,7 +32779,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
         if (rangesOverlap) {
             if (!s->_res.cpu_ptr || !d->_res.cpu_ptr) {
                 NMV2_LOCK(_cmdBuf) {
-                    if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"overlapping unaligned copyFromBuffer on non-CPU-mapped buffer");
+                    if (!_cmdBuf->_refused) _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"overlapping unaligned copyFromBuffer on non-CPU-mapped buffer");
                 }
                 return;
             }
@@ -30491,7 +32869,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     if (![t _resolveMipLevel:level slice:slice outOffset:outOff outPitch:outPitch outWidth:outW outHeight:outH]) return NO;
     return (((uint64_t)*outPitch & 63ULL) == 0ULL) && (((t->_res.gpu_va + *outOff) & 63ULL) == 0ULL);
 }
-- (BOOL)_stagedTiledCopyFromTexture:(NMV2Texture *)s
+- (BOOL)_stagedCopyFromTexture:(NMV2Texture *)s
                         sourceSlice:(NSUInteger)sourceSlice
                         sourceLevel:(NSUInteger)sourceLevel
                        sourceOrigin:(MTLOrigin)sourceOrigin
@@ -30522,7 +32900,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         sourceOrigin.y > sh || sourceSize.height > sh - sourceOrigin.y ||
         destinationOrigin.x > dw || sourceSize.width > dw - destinationOrigin.x ||
         destinationOrigin.y > dh || sourceSize.height > dh - destinationOrigin.y) {
-        NMV2_LOCK(_cmdBuf) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture source or destination region out of bounds"); }
+        NMV2_LOCK(_cmdBuf) { _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture source or destination region out of bounds"); }
         return YES;
     }
     if ((uint64_t)sourceSize.width > (UINT64_MAX - 63ULL) / (uint64_t)bpp) return NO;
@@ -30536,7 +32914,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     NMV2TransientBO *stage = nm_v2_alloc_pooled_staging_bo(_cmdBuf->_device,
                                                            nullptr, 0, (size_t)stageBytes, NO);
     if (!stage || stage->_res.token_id == 0) {
-        NMV2_LOCK(_cmdBuf) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for tiled texture copy"); }
+        NMV2_LOCK(_cmdBuf) { _cmdBuf->_refused = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for tiled texture copy"); }
         return YES;
     }
     {
@@ -30599,14 +32977,29 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         sourceSize.depth == 0) {
         return;
     }
-    NMV2Texture *s = (NMV2Texture *)sourceTexture;
+    NMV2Texture *s = nm_v2_twin_readable((NMV2Texture *)sourceTexture);
     NMV2Texture *d = (NMV2Texture *)destinationTexture;
+    if (![self _xrSource:&s target:&d all:destinationOrigin.x == 0 && destinationOrigin.y == 0 && sourceSize.width >= d->_desc.width && sourceSize.height >= d->_desc.height]) return;
+    sourceTexture = s;
+    destinationTexture = d;
+    [_cmdBuf _twinBlitInto:d origin:destinationOrigin size:sourceSize];
     if (__builtin_expect(d->_wsUbwcCandidate && destinationLevel == 0u && destinationSlice == 0u, 0)) {
-        nm_v2_try_promote_ws_ubwc_texture(d, (uint64_t)(uintptr_t)_cmdBuf, "blit");
+        NMV2Texture *baseTex = d;
+        while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
+        const NmV2ResourceInfo prevLinear = baseTex->_res;
+        const NMV2PhysRange prevRange = baseTex->_physRange;
+        bool createdNewComp = false;
+        nm_v2_try_promote_ws_ubwc_texture(d, (uint64_t)(uintptr_t)_cmdBuf, "blit", false, &createdNewComp);
+        const BOOL fullOverwrite = (destinationOrigin.x == 0 && destinationOrigin.y == 0 &&
+                                    sourceSize.width >= baseTex->_desc.width &&
+                                    sourceSize.height >= baseTex->_desc.height);
+        if (createdNewComp && !fullOverwrite && baseTex->_layout == NM_LAYOUT_UBWC_4) {
+            nm_v2_copy_promoted_linear_to_ubwc(_cmdBuf, baseTex, prevLinear, prevRange);
+        }
     }
     if (d->_isImmutableGpuRo) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                             @"copyFromTexture:toTexture: cannot write immutable read-only destination texture");
         }
         return;
@@ -30625,7 +33018,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     }
     if (s->_plane1Res.token_id != 0 || d->_plane1Res.token_id != 0) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                             @"copyFromTexture on combined bi-planar YCbCr texture is unsupported");
         }
         return;
@@ -30643,7 +33036,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                                                slices:NSMakeRange(sourceSlice, 1)];
             if (!effSrc) {
                 NMV2_LOCK(_cmdBuf) {
-                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture: UBWC mip/slice view failed");
+                    _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture: UBWC mip/slice view failed");
                 }
                 return;
             }
@@ -30659,7 +33052,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                                                slices:NSMakeRange(destinationSlice, 1)];
             if (!effDst) {
                 NMV2_LOCK(_cmdBuf) {
-                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture: UBWC mip/slice view failed");
+                    _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture: UBWC mip/slice view failed");
                 }
                 return;
             }
@@ -30678,18 +33071,19 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         if ((isSrc3dUbwc && (sourceLevel != 0 || sourceSlice != 0)) ||
             (isDst3dUbwc && (destinationLevel != 0 || destinationSlice != 0))) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture: 3D UBWC level/slice out of range");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture: 3D UBWC level/slice out of range");
             }
             return;
         }
         [_cmdBuf->_retainedObjects addObject:s];
         [_cmdBuf->_retainedObjects addObject:d];
+        NSError *refused = _cmdBuf->_refused;
         for (NSUInteger z = 0; z < sourceSize.depth; ++z) {
             id<MTLTexture> effSrc = isSrc3dUbwc ? (id<MTLTexture>)[s _newUbwc3dSliceView:(sourceOrigin.z + z)] : sourceTexture;
             id<MTLTexture> effDst = isDst3dUbwc ? (id<MTLTexture>)[d _newUbwc3dSliceView:(destinationOrigin.z + z)] : destinationTexture;
             if (!effSrc || !effDst) {
                 NMV2_LOCK(_cmdBuf) {
-                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"copyFromTexture: failed to create 3D UBWC slice view");
+                    _cmdBuf->_refused = nm_make_error(NM_V2_ERR_BACKEND, @"copyFromTexture: failed to create 3D UBWC slice view");
                 }
                 return;
             }
@@ -30702,7 +33096,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                  destinationSlice:isDst3dUbwc ? 0 : destinationSlice
                  destinationLevel:isDst3dUbwc ? 0 : destinationLevel
                 destinationOrigin:MTLOriginMake(destinationOrigin.x, destinationOrigin.y, isDst3dUbwc ? 0 : (destinationOrigin.z + z))];
-            if (_cmdBuf->_error != nil) return;
+            if (_cmdBuf->_error != nil || _cmdBuf->_refused != refused) return;
         }
         return;
     }
@@ -30774,7 +33168,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                             sFmtFast, s->_layout, (unsigned long)s->_desc.width, (unsigned long)s->_desc.height, (unsigned long)sSamples, (unsigned long long)s->_res.size_bytes,
                             dFmtFast, d->_layout, (unsigned long)d->_desc.width, (unsigned long)d->_desc.height, (unsigned long)dSamples, (unsigned long long)d->_res.size_bytes);
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromTexture on mismatched MSAA or depth/stencil texture is unsupported");
             }
             return;
@@ -30809,7 +33203,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         if (sourceLevel != 0 || sourceOrigin.z != 0 || sourceSize.depth != 1 || destinationOrigin.z != 0 ||
             (sourceSlice > 0 && s->_layerSizeBytes == 0u)) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"tiled/UBWC -> read-only IOSurface copy requires level=0 depth=1");
             }
             return;
@@ -30817,7 +33211,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         const uint64_t srcSliceOff = (uint64_t)sourceSlice * (uint64_t)s->_layerSizeBytes;
         if (srcSliceOff >= s->_res.size_bytes) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture tiled source slice out of bounds");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture tiled source slice out of bounds");
             }
             return;
         }
@@ -30826,7 +33220,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         if (![d _resolveMipLevel:destinationLevel slice:destinationSlice outOffset:&dstBase outPitch:&dstPitch
                         outWidth:&dw outHeight:&dh]) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture dst mip/slice out of range");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture dst mip/slice out of range");
             }
             return;
         }
@@ -30836,7 +33230,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
             destinationOrigin.x > dw || sourceSize.width > dw - destinationOrigin.x ||
             destinationOrigin.y > dh || sourceSize.height > dh - destinationOrigin.y) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture region out of bounds");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture region out of bounds");
             }
             return;
         }
@@ -30845,7 +33239,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         const uint32_t bpp = nm_v2_bytes_per_pixel(sFmt);
         if (bpp == 0 || bpp != nm_v2_bytes_per_pixel(dFmt)) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture mismatched or unsupported pixelFormat");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture mismatched or unsupported pixelFormat");
             }
             return;
         }
@@ -30856,7 +33250,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
             (uint64_t)destinationOrigin.x * (uint64_t)bpp;
         if (lastDstRowOff > d->_res.size_bytes || rowBytes > d->_res.size_bytes - lastDstRowOff) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture destination range exceeds backing view");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture destination range exceeds backing view");
             }
             return;
         }
@@ -30866,7 +33260,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                                                                nullptr, 0, (size_t)stageBytes, NO);
         if (!stage || !stage->_res.cpu_ptr) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for tiled->RO texture copy");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for tiled->RO texture copy");
             }
             return;
         }
@@ -30994,7 +33388,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     // source region into a 64B-pitched staging BO with the A2D blit, then blit the staging BO into the
     // destination region. The planner orders the two blits through the staging BO's write->read hazard.
     if ((s->_layout != NM_LAYOUT_LINEAR || d->_layout != NM_LAYOUT_LINEAR) &&
-        [self _stagedTiledCopyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel
+        [self _stagedCopyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel
                              sourceOrigin:sourceOrigin sourceSize:sourceSize
                                 toTexture:d destinationSlice:destinationSlice
                          destinationLevel:destinationLevel destinationOrigin:destinationOrigin]) {
@@ -31101,7 +33495,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                         (unsigned long)destinationOrigin.x, (unsigned long)destinationOrigin.y, (unsigned long)destinationOrigin.z,
                         (unsigned long)sourceSize.width, (unsigned long)sourceSize.height, (unsigned long)sourceSize.depth);
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                             @"sub-rect/mip/slice copyFromTexture on tiled/UBWC/MSAA texture is unsupported");
         }
         return;
@@ -31113,7 +33507,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         ![d _resolveMipLevel:destinationLevel slice:destinationSlice outOffset:&dstBase outPitch:&dstPitch
                     outWidth:&dw outHeight:&dh]) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture mip level or slice out of range");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture mip level or slice out of range");
         }
         return;
     }
@@ -31128,7 +33522,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         destinationOrigin.y > dh || sourceSize.height > dh - destinationOrigin.y ||
         destinationOrigin.z > dd || sourceSize.depth > dd - destinationOrigin.z) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture source or destination region out of bounds");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture source or destination region out of bounds");
         }
         return;
     }
@@ -31141,14 +33535,14 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         bw != nm_v2_block_width(dFmt) || bh != nm_v2_block_height(dFmt) ||
         nm_v2_is_bc_format(sFmt) != nm_v2_is_bc_format(dFmt)) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture mismatched or unsupported pixelFormat");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture mismatched or unsupported pixelFormat");
         }
         return;
     }
     if ((bw > 1u && ((sourceOrigin.x % bw) != 0u || (destinationOrigin.x % bw) != 0u)) ||
         (bh > 1u && ((sourceOrigin.y % bh) != 0u || (destinationOrigin.y % bh) != 0u))) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture BC origin must be 4x4 aligned");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture BC origin must be 4x4 aligned");
         }
         return;
     }
@@ -31177,6 +33571,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         const uint64_t srcSpan = (copyBy > 1ULL ? (copyBy - 1ULL) * (uint64_t)srcPitch : 0ULL) + rowBytes;
         const uint64_t dstSpan = (copyBy > 1ULL ? (copyBy - 1ULL) * (uint64_t)dstPitch : 0ULL) + rowBytes;
         BOOL canGpuLinearBlit = YES;
+        BOOL allA2d = YES;
         uint64_t sMinVa = UINT64_MAX, sMaxVa = 0ULL;
         uint64_t dMinVa = UINT64_MAX, dMaxVa = 0ULL;
         for (NSUInteger z = 0; z < sourceSize.depth; ++z) {
@@ -31204,13 +33599,21 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                 canGpuLinearBlit = NO;
                 break;
             }
+            allA2d = allA2d && a2dOk;
             if (sVa < sMinVa) sMinVa = sVa;
             if (sVa + srcSpan > sMaxVa) sMaxVa = sVa + srcSpan;
             if (dStartVa < dMinVa) dMinVa = dStartVa;
             if (dStartVa + dstSpan > dMaxVa) dMaxVa = dStartVa + dstSpan;
         }
         if (canGpuLinearBlit && (sMinVa < dMaxVa && dMinVa < sMaxVa)) {
-            canGpuLinearBlit = NO;
+            // Two parts of one level can share rows without sharing a pixel (MapKit's atlas: the border of every letter comes from the page's
+            // empty first column). One blit does that; it reads and writes different texels.
+            const BOOL sameLevel = sourceSize.depth == 1 && srcPitch == dstPitch &&
+                s->_res.gpu_va + srcBase + (uint64_t)sourceOrigin.z * srcSliceStride ==
+                d->_res.gpu_va + dstBase + (uint64_t)destinationOrigin.z * dstSliceStride;
+            const BOOL apart = srcXOff + rowBytes <= dstXOff || dstXOff + rowBytes <= srcXOff ||
+                srcYOff + copyBy * srcPitch <= dstYOff || dstYOff + copyBy * dstPitch <= srcYOff;
+            canGpuLinearBlit = allA2d && sameLevel && apart;
         }
         if (canGpuLinearBlit) {
             std::vector<NMV2CmdPhysAccess> acc;
@@ -31246,9 +33649,18 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         }
     }
 
+    // What one blit cannot do (rows that do not start on 4 bytes, pixels that overlap) goes through a buffer, still on the GPU and in order. The CPU
+    // below would wait for the GPU, and it cannot reach a Private texture.
+    if (!d->_gpuReadOnly &&
+        [self _stagedCopyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel
+                             sourceOrigin:sourceOrigin sourceSize:sourceSize
+                                toTexture:d destinationSlice:destinationSlice destinationLevel:destinationLevel
+                        destinationOrigin:destinationOrigin]) {
+        return;
+    }
     if (!s->_res.cpu_ptr || !d->_res.cpu_ptr) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"sub-rect linear copyFromTexture requires CPU-mapped textures");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"sub-rect linear copyFromTexture requires CPU-mapped textures");
         }
         return;
     }
@@ -31423,7 +33835,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         sourceSize.depth == 0) {
         if (options != MTLBlitOptionNone && _cmdBuf) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromBuffer:toTexture: non-default MTLBlitOption is unsupported");
             }
         }
@@ -31432,16 +33844,19 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     NMV2Buffer *s = (NMV2Buffer *)sourceBuffer;
     NMV2Texture *d = (NMV2Texture *)destinationTexture;
     if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
+    if (![self _xrSource:nullptr target:&d all:NO]) return;
+    destinationTexture = d;
+    [_cmdBuf _twinBlitInto:d origin:destinationOrigin size:sourceSize];
     if (d->_isImmutableGpuRo) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                             @"copyFromBuffer:toTexture: cannot write immutable read-only destination texture");
         }
         return;
     }
     if (d->_desc && d->_desc.sampleCount > 1) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                             @"copyFromBuffer:toTexture: MSAA textures are unsupported");
         }
         return;
@@ -31453,7 +33868,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         if (![d _resolveMipLevel:destinationLevel slice:destinationSlice outOffset:&mipOff outPitch:&texPitch
                         outWidth:&lw outHeight:&lh] || !s->_res.cpu_ptr || !d->_res.cpu_ptr) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: PVRTC decode target invalid");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: PVRTC decode target invalid");
             }
             return;
         }
@@ -31467,7 +33882,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         const uint64_t srcBytesNeeded = (uint64_t)p2W * (uint64_t)p2H * 8ULL;
         if ((uint64_t)sourceOffset > s->_res.size_bytes || srcBytesNeeded > s->_res.size_bytes - (uint64_t)sourceOffset) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: PVRTC source out of bounds");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: PVRTC source out of bounds");
             }
             return;
         }
@@ -31527,7 +33942,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
             }
         }
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                             @"copyFromBuffer:toTexture: combined Depth32Float_Stencil8 requires TILE6_3 level 0 with DepthFromDepthStencil or StencilFromDepthStencil");
         }
         return;
@@ -31535,7 +33950,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     if (fmt == NM_FMT_DEPTH16_UNORM || fmt == NM_FMT_DEPTH32_FLOAT) {
         if (options != MTLBlitOptionNone && options != MTLBlitOptionDepthFromDepthStencil) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromBuffer:toTexture: unsupported MTLBlitOption for depth texture");
             }
             return;
@@ -31543,14 +33958,14 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     } else if (fmt == NM_FMT_STENCIL8) {
         if (options != MTLBlitOptionNone && options != MTLBlitOptionStencilFromDepthStencil) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromBuffer:toTexture: unsupported MTLBlitOption for stencil texture");
             }
             return;
         }
     } else if (options != MTLBlitOptionNone) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                             @"copyFromBuffer:toTexture: non-default MTLBlitOption is unsupported");
         }
         return;
@@ -31560,13 +33975,13 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     const uint32_t bpp = nm_v2_block_size_bytes(fmt);
     if (bpp == 0) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromBuffer:toTexture: unsupported pixelFormat");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromBuffer:toTexture: unsupported pixelFormat");
         }
         return;
     }
     if ((bw > 1u && (destinationOrigin.x % bw) != 0u) || (bh > 1u && (destinationOrigin.y % bh) != 0u)) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: BC destination origin must be 4x4 aligned");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: BC destination origin must be 4x4 aligned");
         }
         return;
     }
@@ -31575,7 +33990,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         if (destinationLevel != 0 || destinationSlice != 0 ||
             destinationOrigin.z > depth3d || sourceSize.depth > depth3d - destinationOrigin.z) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                                 @"copyFromBuffer:toTexture: 3D UBWC level/slice/depth out of range");
             }
             return;
@@ -31586,11 +34001,12 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         const uint64_t effBpr3 = sourceBytesPerRow ? (uint64_t)sourceBytesPerRow : rowBytes3;
         const uint64_t effBpi3 = sourceBytesPerImage ? (uint64_t)sourceBytesPerImage : (effBpr3 * copyBy3);
         [_cmdBuf->_retainedObjects addObject:d];
+        NSError *refused = _cmdBuf->_refused;
         for (NSUInteger z = 0; z < sourceSize.depth; ++z) {
             NMV2Texture *sliceView = [d _newUbwc3dSliceView:(destinationOrigin.z + z)];
             if (!sliceView) {
                 NMV2_LOCK(_cmdBuf) {
-                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND,
+                    _cmdBuf->_refused = nm_make_error(NM_V2_ERR_BACKEND,
                                                     @"copyFromBuffer:toTexture: failed to create 3D UBWC slice view");
                 }
                 return;
@@ -31605,7 +34021,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                 destinationLevel:0
                destinationOrigin:MTLOriginMake(destinationOrigin.x, destinationOrigin.y, 0)
                          options:options];
-            if (_cmdBuf->_error != nil) return;
+            if (_cmdBuf->_error != nil || _cmdBuf->_refused != refused) return;
         }
         return;
     }
@@ -31613,7 +34029,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         (destinationLevel > 0 || destinationSlice > 0)) {
         if (destinationOrigin.z != 0 || sourceSize.depth != 1) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromBuffer:toTexture: 3D UBWC texture unsupported");
             }
             return;
@@ -31623,7 +34039,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                                                         slices:NSMakeRange(destinationSlice, 1)];
         if (!subD) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                                 @"copyFromBuffer:toTexture: UBWC mip level or slice out of range");
             }
             return;
@@ -31643,7 +34059,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
             ![d _resolveMipLevel:destinationLevel slice:destinationSlice outOffset:&mipOff
                         outPitch:&texPitch outWidth:&lw outHeight:&lh]) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: tiled mip level or slice out of range");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: tiled mip level or slice out of range");
             }
             return;
         }
@@ -31654,7 +34070,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         if (destinationLevel != 0 || (destinationSlice != 0 && !allowTiledSlice) ||
             (!isDstTiled3D && (destinationOrigin.z != 0 || sourceSize.depth != 1))) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromBuffer:toTexture: non-zero mip/slice/3D on tiled/UBWC texture unsupported");
             }
             return;
@@ -31662,7 +34078,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         mipOff = allowTiledSlice ? ((uint64_t)destinationSlice * (uint64_t)d->_layerSizeBytes) : 0ULL;
         if (mipOff >= d->_res.size_bytes) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                                 @"copyFromBuffer:toTexture: tiled slice offset out of range");
             }
             return;
@@ -31673,7 +34089,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     } else if (![d _resolveMipLevel:destinationLevel slice:destinationSlice outOffset:&mipOff
                            outPitch:&texPitch outWidth:&lw outHeight:&lh]) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: mip level or slice out of range");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: mip level or slice out of range");
         }
         return;
     }
@@ -31684,7 +34100,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         destinationOrigin.y > lh || sourceSize.height > lh - destinationOrigin.y ||
         destinationOrigin.z > ld || sourceSize.depth > ld - destinationOrigin.z) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: destination rect out of bounds");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: destination rect out of bounds");
         }
         return;
     }
@@ -31696,7 +34112,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     const uint64_t effBpr = sourceBytesPerRow ? (uint64_t)sourceBytesPerRow : rowBytes;
     if (effBpr < rowBytes || effBpr > UINT32_MAX || sourceOffset > s->_length) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: invalid sourceBytesPerRow or offset");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: invalid sourceBytesPerRow or offset");
         }
         return;
     }
@@ -31708,7 +34124,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         : (effBpr * copyBy);
     if (sourceSize.depth > 1 && effBpi < sliceSpan) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: invalid sourceBytesPerImage");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: invalid sourceBytesPerImage");
         }
         return;
     }
@@ -31717,7 +34133,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         : sliceSpan;
     if (totalSrcSpan > (uint64_t)(s->_length - sourceOffset)) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: source buffer range out of bounds");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: source buffer range out of bounds");
         }
         return;
     }
@@ -31842,7 +34258,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
 
     if (!s->_res.cpu_ptr) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                             @"unaligned copyFromBuffer:toTexture: requires CPU-mapped source buffer");
         }
         return;
@@ -31858,7 +34274,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                 dstBx * (uint64_t)bpp;
             if (lastDstOff > d->_res.size_bytes || rowBytes > d->_res.size_bytes - lastDstOff) {
                 NMV2_LOCK(_cmdBuf) {
-                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                    _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                                     @"copyFromBuffer:toTexture: destination range exceeds backing view");
                 }
                 return;
@@ -31995,7 +34411,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         stagePitch > UINT64_MAX / copyBy ||
         (stagePitch * copyBy) > (uint64_t)(SIZE_MAX - 4095u) / stageDepth) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: staging size overflow");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: staging size overflow");
         }
         return;
     }
@@ -32028,7 +34444,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
             stageOff = 0ULL;
             if (!stage || !stage->_res.cpu_ptr) {
                 NMV2_LOCK(_cmdBuf) {
-                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for buffer->texture copy");
+                    _cmdBuf->_refused = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for buffer->texture copy");
                 }
                 return;
             }
@@ -32086,7 +34502,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                                                                nullptr, 0, (size_t)stageBytes, NO);
         if (!stage) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for GPU buffer->texture copy");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for GPU buffer->texture copy");
             }
             return;
         }
@@ -32156,7 +34572,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                                                            nullptr, 0, (size_t)stageBytes, NO);
     if (!stage || !stage->_res.cpu_ptr) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for buffer->texture copy");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for buffer->texture copy");
         }
         return;
     }
@@ -32268,24 +34684,26 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         sourceSize.depth == 0) {
         if (options != MTLBlitOptionNone && _cmdBuf) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromTexture:toBuffer: non-default MTLBlitOption is unsupported");
             }
         }
         return;
     }
-    NMV2Texture *s = (NMV2Texture *)sourceTexture;
+    NMV2Texture *s = nm_v2_twin_readable((NMV2Texture *)sourceTexture);
     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
+    if (![self _xrSource:&s target:nullptr all:NO]) return;
+    sourceTexture = s;
     if (d->_isGpuRo) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: cannot write GPU read-only destination buffer");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: cannot write GPU read-only destination buffer");
         }
         return;
     }
     if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
     if (s->_desc && s->_desc.sampleCount > 1) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                             @"copyFromTexture:toBuffer: MSAA textures are unsupported");
         }
         return;
@@ -32314,7 +34732,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
             }
         }
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                             @"copyFromTexture:toBuffer: combined Depth32Float_Stencil8 requires TILE6_3 level 0 with DepthFromDepthStencil or StencilFromDepthStencil");
         }
         return;
@@ -32322,7 +34740,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     if (fmt == NM_FMT_DEPTH16_UNORM || fmt == NM_FMT_DEPTH32_FLOAT) {
         if (options != MTLBlitOptionNone && options != MTLBlitOptionDepthFromDepthStencil) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromTexture:toBuffer: unsupported MTLBlitOption for depth texture");
             }
             return;
@@ -32330,14 +34748,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     } else if (fmt == NM_FMT_STENCIL8) {
         if (options != MTLBlitOptionNone && options != MTLBlitOptionStencilFromDepthStencil) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromTexture:toBuffer: unsupported MTLBlitOption for stencil texture");
             }
             return;
         }
     } else if (options != MTLBlitOptionNone) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                             @"copyFromTexture:toBuffer: non-default MTLBlitOption is unsupported");
         }
         return;
@@ -32347,13 +34765,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     const uint32_t bpp = nm_v2_block_size_bytes(fmt);
     if (bpp == 0) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture:toBuffer: unsupported pixelFormat");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture:toBuffer: unsupported pixelFormat");
         }
         return;
     }
     if ((bw > 1u && (sourceOrigin.x % bw) != 0u) || (bh > 1u && (sourceOrigin.y % bh) != 0u)) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: BC source origin must be 4x4 aligned");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: BC source origin must be 4x4 aligned");
         }
         return;
     }
@@ -32362,7 +34780,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         if (sourceLevel != 0 || sourceSlice != 0 ||
             sourceOrigin.z > depth3d || sourceSize.depth > depth3d - sourceOrigin.z) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                                 @"copyFromTexture:toBuffer: 3D UBWC level/slice/depth out of range");
             }
             return;
@@ -32373,11 +34791,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         const uint64_t effBpr3 = destinationBytesPerRow ? (uint64_t)destinationBytesPerRow : rowBytes3;
         const uint64_t effBpi3 = destinationBytesPerImage ? (uint64_t)destinationBytesPerImage : (effBpr3 * copyBy3);
         [_cmdBuf->_retainedObjects addObject:s];
+        NSError *refused = _cmdBuf->_refused;
         for (NSUInteger z = 0; z < sourceSize.depth; ++z) {
             NMV2Texture *sliceView = [s _newUbwc3dSliceView:(sourceOrigin.z + z)];
             if (!sliceView) {
                 NMV2_LOCK(_cmdBuf) {
-                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND,
+                    _cmdBuf->_refused = nm_make_error(NM_V2_ERR_BACKEND,
                                                     @"copyFromTexture:toBuffer: failed to create 3D UBWC slice view");
                 }
                 return;
@@ -32392,7 +34811,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
            destinationBytesPerRow:(NSUInteger)effBpr3
          destinationBytesPerImage:(NSUInteger)effBpi3
                           options:options];
-            if (_cmdBuf->_error != nil) return;
+            if (_cmdBuf->_error != nil || _cmdBuf->_refused != refused) return;
         }
         return;
     }
@@ -32400,7 +34819,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         (sourceLevel > 0 || sourceSlice > 0)) {
         if (sourceOrigin.z != 0 || sourceSize.depth != 1) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromTexture:toBuffer: 3D UBWC texture unsupported");
             }
             return;
@@ -32410,7 +34829,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                                                         slices:NSMakeRange(sourceSlice, 1)];
         if (!subS) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                                 @"copyFromTexture:toBuffer: UBWC mip level or slice out of range");
             }
             return;
@@ -32430,7 +34849,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
             ![s _resolveMipLevel:sourceLevel slice:sourceSlice outOffset:&mipOff
                         outPitch:&texPitch outWidth:&lw outHeight:&lh]) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: tiled mip level or slice out of range");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: tiled mip level or slice out of range");
             }
             return;
         }
@@ -32441,7 +34860,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         if (sourceLevel != 0 || (sourceSlice != 0 && !allowTiledSlice) ||
             (!isSrcTiled3D && (sourceOrigin.z != 0 || sourceSize.depth != 1))) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromTexture:toBuffer: non-zero mip/slice/3D on tiled/UBWC texture unsupported");
             }
             return;
@@ -32449,7 +34868,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         mipOff = allowTiledSlice ? ((uint64_t)sourceSlice * (uint64_t)s->_layerSizeBytes) : 0ULL;
         if (mipOff >= s->_res.size_bytes) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                                 @"copyFromTexture:toBuffer: tiled slice offset out of range");
             }
             return;
@@ -32460,7 +34879,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     } else if (![s _resolveMipLevel:sourceLevel slice:sourceSlice outOffset:&mipOff
                            outPitch:&texPitch outWidth:&lw outHeight:&lh]) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: mip level or slice out of range");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: mip level or slice out of range");
         }
         return;
     }
@@ -32471,7 +34890,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         sourceOrigin.y > lh || sourceSize.height > lh - sourceOrigin.y ||
         sourceOrigin.z > ld || sourceSize.depth > ld - sourceOrigin.z) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: source rect out of bounds");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: source rect out of bounds");
         }
         return;
     }
@@ -32483,7 +34902,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     const uint64_t effBpr = destinationBytesPerRow ? (uint64_t)destinationBytesPerRow : rowBytes;
     if (effBpr < rowBytes || effBpr > UINT32_MAX || destinationOffset > d->_length) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: invalid destinationBytesPerRow or offset");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: invalid destinationBytesPerRow or offset");
         }
         return;
     }
@@ -32495,7 +34914,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         : (effBpr * copyBy);
     if (sourceSize.depth > 1 && effBpi < sliceSpan) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: invalid destinationBytesPerImage");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: invalid destinationBytesPerImage");
         }
         return;
     }
@@ -32504,7 +34923,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         : sliceSpan;
     if (totalDstSpan > (uint64_t)(d->_length - destinationOffset)) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: destination buffer range out of bounds");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: destination buffer range out of bounds");
         }
         return;
     }
@@ -32625,7 +35044,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                                                                nullptr, 0, (size_t)stageBytes, NO);
         if (!stage) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for GPU texture->buffer copy");
+                _cmdBuf->_refused = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for GPU texture->buffer copy");
             }
             return;
         }
@@ -32690,7 +35109,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 
     if (!d->_res.cpu_ptr) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                             @"unaligned copyFromTexture:toBuffer: requires CPU-mapped destination buffer");
         }
         return;
@@ -32825,7 +35244,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         stagePitch > UINT64_MAX / copyBy ||
         (stagePitch * copyBy) > (uint64_t)(SIZE_MAX - 4095u) / stageDepth) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: staging size overflow");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: staging size overflow");
         }
         return;
     }
@@ -32835,7 +35254,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                                                            nullptr, 0, (size_t)stageBytes, NO);
     if (!stage || !stage->_res.cpu_ptr) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for texture->buffer copy");
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for texture->buffer copy");
         }
         return;
     }
@@ -32939,7 +35358,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     NMV2Texture *tex = (NMV2Texture *)texture;
     if (tex->_gpuReadOnly || tex->_isImmutableGpuRo) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                             @"generateMipmapsForTexture: cannot write GPU read-only texture");
         }
         return;
@@ -33425,8 +35844,17 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
+    t = nm_v2_twin_readable(t);
     if (__builtin_expect(t->_wsUbwcCandidate && !t->_gpuReadOnly, 0)) {
-        nm_v2_try_promote_ws_ubwc_texture(t, (uint64_t)(uintptr_t)_cmdBuf, "cs");
+        NMV2Texture *baseTex = t;
+        while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
+        const NmV2ResourceInfo prevLinear = baseTex->_res;
+        const NMV2PhysRange prevRange = baseTex->_physRange;
+        bool createdNewComp = false;
+        nm_v2_try_promote_ws_ubwc_texture(t, (uint64_t)(uintptr_t)_cmdBuf, "cs", false, &createdNewComp);
+        if (createdNewComp && baseTex->_layout == NM_LAYOUT_UBWC_4) {
+            nm_v2_copy_promoted_linear_to_ubwc(_cmdBuf, baseTex, prevLinear, prevRange);
+        }
     }
     if (_boundTextures[index] == t) return;
     _boundTextures[index] = t;
@@ -34006,6 +36434,27 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             return (t < 64u) ? ((_pipeline->_rwTexSlotMaskLo & (1ULL << t)) != 0ULL)
                              : ((_pipeline->_rwTexSlotMaskHi & (1ULL << (t - 64u))) != 0ULL);
         };
+        if (__builtin_expect(gNmXrLive.load(std::memory_order_relaxed), 0)) {
+            BOOL converted = NO;
+            const BOOL named = _pipeline->_hasBindingReflection && !_pipeline->_usesArgbufSlots;
+            // All reads first: a dispatch that writes one view of the pixels and reads the other one reads what was there before.
+            for (uint32_t turn = 0; turn < 2u; ++turn) {
+                for (uint32_t t = 0; t < kNMV2MaxTextureSlots; ++t) {
+                    __unsafe_unretained NMV2Texture *tex = _boundTextures[t];
+                    if (!tex || (named && !((t < 64u ? _pipeline->_usedTexSlotMaskLo >> t : _pipeline->_usedTexSlotMaskHi >> (t - 64u)) & 1u))) continue;
+                    const BOOL w = computeTexWritable(tex, t);
+                    if (w == (BOOL)turn) converted |= [_cmdBuf _xrUse:tex as:w ? kNMV2XrShader : kNMV2XrRead all:NO];
+                }
+                for (NMV2DeclaredResourceEntry *entry in _declaredResources) {
+                    const BOOL w = (entry->_usage & MTLResourceUsageWrite) != 0;
+                    if (w == (BOOL)turn) converted |= [_cmdBuf _xrUse:nm_v2_as_texture(entry->_resource) as:w ? kNMV2XrShader : kNMV2XrRead all:NO];
+                }
+            }
+            if (converted) {
+                [self _resetComputeBatchStateOnSplit];
+                [self _replayDeclaredResourcesToCurrentBatch];
+            }
+        }
         _scratchPhysAcc.clear();
         uint64_t tmLo = _csTexMaskLo;
         while (tmLo != 0ULL) {
@@ -34616,12 +37065,17 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (!_tier2HeapsBound) {
         NMV2DeviceState *devSt = _cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device);
         NmV2ResourceInfo t2Tex{}, t2Smp{};
-        if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
+        if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp create:_pipeline->_usesTier2Heaps]) {
             (void)nm_v2_batch_set_compute_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
                                                    t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
             (void)nm_v2_batch_set_compute_bindless(_cmdBuf->_batch, 3u, t2Smp.token_id,
                                                    t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags);
             _tier2HeapsBound = YES;
+        } else if (_pipeline->_usesTier2Heaps) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"no memory for the texture and sampler heaps");
+            }
+            return;
         }
     }
 
@@ -35434,12 +37888,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             }
         }
     }
-    [self memoryBarrierWithScope:(allColorAttachments ? (MTLBarrierScope)(1UL << 2) /* RenderTargets, macOS-only name */ : MTLBarrierScopeBuffers)
+    static constexpr MTLBarrierScope kNMV2BarrierScopeRenderTargets = (MTLBarrierScope)(1UL << 2);
+    [self memoryBarrierWithScope:(allColorAttachments ? kNMV2BarrierScopeRenderTargets : MTLBarrierScopeBuffers)
                      afterStages:after
                     beforeStages:before];
 }
 - (void)textureBarrier {
-    [self memoryBarrierWithScope:(MTLBarrierScope)(1UL << 2) /* RenderTargets, macOS-only name */
+    static constexpr MTLBarrierScope kNMV2BarrierScopeRenderTargets = (MTLBarrierScope)(1UL << 2);
+    [self memoryBarrierWithScope:kNMV2BarrierScopeRenderTargets
                      afterStages:MTLRenderStageFragment
                     beforeStages:MTLRenderStageFragment];
 }
@@ -35513,6 +37969,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     const BOOL prevEffGl = (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled));
     const BOOL newEffGl = (_passOpenGLModeEnabled || pso->_openGLModeEnabled);
+    if (nm_v2_base0_on()) {
+        const std::string name = "\"" + nm_v2_base0_text(pso.label) + "\": " + nm_v2_base0_text(pso->_vertexFunction ? pso->_vertexFunction->_name : nil) + " / " +
+                                 nm_v2_base0_text(pso->_fragmentFunction ? pso->_fragmentFunction->_name : nil);
+        std::lock_guard<std::mutex> hold(gNMV2Base0Lock);
+        gNMV2Base0Pipes[pso->_fsRes.gpu_va] = name;
+    }
     _pipeline = pso;
     nm_v2_cb_retain_fast(_cmdBuf, pso);
     _pipelineStateDirty = YES;
@@ -35919,7 +38381,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
+    t = nm_v2_twin_readable(t);
     if (_slots->vertexTextures[index] == t) return;
+    if (__builtin_expect(gNmXrLive.load(std::memory_order_relaxed), 0)) [_cmdBuf _xrUse:t as:kNMV2XrRead all:NO];
     _slots->vertexTextures[index] = t;
     if (index < 64u) _vsTexMaskLo |= (1ULL << index);
     else _vsTexMaskHi |= (1ULL << (index - 64u));
@@ -36103,7 +38567,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
+    t = nm_v2_twin_readable(t);
     if (_slots->fragmentTextures[index] == t) return;
+    if (__builtin_expect(gNmXrLive.load(std::memory_order_relaxed), 0)) [_cmdBuf _xrUse:t as:kNMV2XrRead all:NO];
     _slots->fragmentTextures[index] = t;
     if (index < 64u) _fsTexMaskLo |= (1ULL << index);
     else _fsTexMaskHi |= (1ULL << (index - 64u));
@@ -36185,8 +38651,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     return YES;
 }
 
+#if NM_V2_HOST_TEST
+static int gNMV2TestRefuse;  // the next draws are refused without an error
+extern "C" void nm_v2_host_test_refuse_draws(int count) { gNMV2TestRefuse = count; }
+#endif
 - (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail {
     NM_CPUPROF_SCOPE(kNmProfDraw);
+#if NM_V2_HOST_TEST
+    if (gNMV2TestRefuse > 0) { gNMV2TestRefuse -= 1; return NO; }
+#endif
     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return NO;
     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return NO;
     if (!_pipeline || _pipeline->_vsRes.token_id == 0 || _pipeline->_fsRes.token_id == 0) {
@@ -36832,6 +39305,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     nm_v2_append_texture_accesses(_slots->scratchPhysAcc, tex, texWritable);
                 }
                 const uint8_t tw = texWritable ? 1u : 0u;
+                if (__builtin_expect(tw && gNmXrLive.load(std::memory_order_relaxed), 0)) [_cmdBuf _xrUse:tex as:kNMV2XrShader all:NO];
                 pushRef(tex->_res, tw);
                 if (tex->_plane1Res.token_id != 0) pushRef(tex->_plane1Res, tw);
                 return YES;
@@ -37086,13 +39560,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (!_tier2HeapsBound) {
         NMV2DeviceState *devSt = nm_v2_cb_device_state(_cmdBuf);
         NmV2ResourceInfo t2Tex{}, t2Smp{};
-        if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
+        if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp create:_pipeline->_usesTier2Heaps]) {
             (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
                                                     t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
             (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 3u, t2Smp.token_id,
                                                     t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags);
             _tier2HeapsBound = YES;
             tier2JustBound = YES;
+        } else if (_pipeline->_usesTier2Heaps) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"no memory for the texture and sampler heaps");
+            }
+            return NO;
         }
     }
 
@@ -37423,6 +39902,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _fbDirtyMask = 0u;
     }
     const uint32_t curColorWriteMask = _pipeline->_fsColorWriteMask;
+    if (__builtin_expect(_twin != nil, 0) && curColorWriteMask != 0u) {
+        const uint32_t dx0 = curDrawFullRt ? 0u : curAx0, dy0 = curDrawFullRt ? 0u : curAy0;
+        const uint32_t dx1 = curDrawFullRt ? _renderWidth : std::min(curAx1, _renderWidth);
+        const uint32_t dy1 = curDrawFullRt ? _renderHeight : std::min(curAy1, _renderHeight);
+        const BOOL first = (_twinX0 >= _twinX1);
+        _twinX0 = first ? dx0 : std::min(_twinX0, dx0);
+        _twinY0 = first ? dy0 : std::min(_twinY0, dy0);
+        _twinX1 = first ? dx1 : std::max(_twinX1, dx1);
+        _twinY1 = first ? dy1 : std::max(_twinY1, dy1);
+    }
     if (curColorWriteMask != 0u) {
         _fbDirtyMask |= curColorWriteMask;
         if (curDrawFullRt) {
@@ -37490,7 +39979,114 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 
 - (BOOL)_flushDrawState {
+    if (_drop) [self _dropKeep];  // an indirect draw
     return [self _flushDrawStateAndCommitDraw:nullptr];
+}
+
+// NATIVE_METAL_DROP_HIDDEN, see nm_v2_drop_mode. What can be said about every draw with this pipeline.
+static NMV2DropKind nm_v2_drop_kind(__unsafe_unretained NMV2RenderPipelineState *p) {
+    const uint8_t known = p->_dropKind.load(std::memory_order_relaxed);
+    if (__builtin_expect(known != kNMV2DropUnknown, 1)) return (NMV2DropKind)known;
+    __unsafe_unretained NMV2Function *fs = p->_fragmentFunction;
+    NMV2DropKind kind = kNMV2DropOther;
+    const uint32_t flags = fs ? fs->_reflFlags : 0u;
+    if (!(flags & NM_AIR_REFL_FS_NO_SIDE_EFFECTS) || !p->_fsHasBindingReflection || p->_fsUsesArgbufSlots || p->_vsUsesArgbufSlots ||
+        p->_vsRwBufSlotMask || p->_fsRwBufSlotMask || p->_fsRwTexSlotMaskLo || p->_fsRwTexSlotMaskHi) {
+        kind = kNMV2DropStop;
+    } else if (p->_knownVertexShader && p->_plainCoverage && !p->_fsFbFetchMask && p->_fsColorWriteMask == 1u &&
+               p->_descTemplate.color_write_mask == 0xfu && p->_descTemplate.sample_count <= 1u &&
+               !(flags & (NM_AIR_REFL_USES_DISCARD | NM_AIR_REFL_HAS_KILL | NM_AIR_REFL_WRITES_SMASK | NM_AIR_REFL_WRITES_DEPTH | NM_AIR_REFL_DUAL_SRC_BLEND))) {
+        const bool picture = (p->_fsUsedTexSlotMaskLo | p->_fsUsedTexSlotMaskHi) != 0ULL;
+        if (!p->_descTemplate.blend_enable) kind = picture ? kNMV2DropPicture : kNMV2DropFill;
+        else if (picture) kind = kNMV2DropBlended;
+    }
+    p->_dropKind.store(kind, std::memory_order_relaxed);
+    return kind;
+}
+- (void)_dropKeep {
+    if (!_dropPending) return;
+    _dropPending = 0u;
+    _cmdBuf->_dropDraws.push_back(NMV2DropDraw{});
+}
+// Whether a texture this draw reads is the target, also through a view, another texture of the same IOSurface, a buffer or a heap.
+- (BOOL)_dropReadsTarget:(__unsafe_unretained NMV2RenderPipelineState *)p {
+    __unsafe_unretained NMV2Texture *target = _colorAttachments[0];
+    while (target->_parentTexture) target = target->_parentTexture;
+    IOSurfaceRef surface = target->_iosurface ? target->_iosurface : _twin ? _twin->_linear->_iosurface : nullptr;
+    for (uint32_t w = 0; w < 4u; ++w) {
+        const bool vertex = w >= 2u;
+        uint64_t used = vertex ? (w & 1u ? _vsTexMaskHi : _vsTexMaskLo) : (w & 1u ? _fsTexMaskHi : _fsTexMaskLo);
+        if (!vertex) used &= w ? p->_fsUsedTexSlotMaskHi : p->_fsUsedTexSlotMaskLo;
+        for (; used; used &= used - 1ULL) {
+            const uint32_t slot = (w & 1u) * 64u + (uint32_t)__builtin_ctzll(used);
+            __unsafe_unretained NMV2Texture *t = vertex ? _slots->vertexTextures[slot] : _slots->fragmentTextures[slot];
+            if (!t) continue;
+            while (t->_parentTexture) t = t->_parentTexture;
+            if (t == target || (_twin && (t == _twin->_comp || t == _twin->_linear)) || (surface && t->_iosurface == surface) ||
+                (t->_parentBuffer && t->_parentBuffer == target->_parentBuffer) || (t->_heap && t->_heap == target->_heap)) return YES;
+        }
+    }
+    return NO;
+}
+// Whether the first texture has at least a quarter of the target's pixels. A guess at the size of the draw, before its corners are read.
+- (BOOL)_dropLarge:(__unsafe_unretained NMV2RenderPipelineState *)p {
+    const uint64_t used = _fsTexMaskLo & p->_fsUsedTexSlotMaskLo;
+    __unsafe_unretained NMV2Texture *t = used ? _slots->fragmentTextures[__builtin_ctzll(used)] : nil;
+    return t && (uint64_t)t->_desc.width * t->_desc.height * 4ULL >= (uint64_t)_renderWidth * _renderHeight;
+}
+// Before a draw is recorded. YES: note it with _noteDrop: once the batch has taken it.
+- (BOOL)_dropWanted:(uint32_t)type count:(uint64_t)count instances:(uint64_t)instances {
+    __unsafe_unretained NMV2RenderPipelineState *p = _pipeline;
+    if (_ended || !_slots || !p) return NO;
+    const NMV2DropKind kind = nm_v2_drop_kind(p);
+    const bool may = kind == kNMV2DropFill || (nm_v2_drop_pictures() && (kind == kNMV2DropPicture || (kind == kNMV2DropBlended && [self _dropLarge:p])));
+    if (!_dropPending && !may) return NO;  // nothing to hide or to keep
+    if (kind == kNMV2DropStop || _visibilityMode != MTLVisibilityResultModeDisabled || [self _dropReadsTarget:p]) {
+        [self _dropKeep];
+        return NO;
+    }
+    return (may || kind == kNMV2DropPicture) && instances == 1u && count >= 3u && count <= 6u * kNMV2DropQuads && _cullMode == NM_CULL_NONE && _fillMode == 0u &&
+           _viewportTransformEnabled && _viewportCount == 1u && _scissorCount == 1u && !_hasCustomPrimitiveRestartIndex && !_ownsSlots &&
+           (type == NM_PRIM_TRIANGLE_LIST || type == NM_PRIM_TRIANGLE_STRIP);
+}
+- (void)_noteDrop:(const NMV2DrawTail &)tail indices:(__unsafe_unretained NMV2Buffer *)indices {
+    __unsafe_unretained NMV2RenderPipelineState *p = _pipeline;
+    NMV2DropDraw d{};
+    d.fill = nm_v2_drop_kind(p) == kNMV2DropFill; d.covers = nm_v2_drop_kind(p) != kNMV2DropBlended;
+    uint32_t slot = 1u;
+    d.stride = 48u;
+    if (p->_knownVertexShader == 1u) {
+        const NmV2VertexAttrDesc &a = p->_vertexAttrs[0];
+        if (!p->_vertexAttrCount || a.vertex_format != NM_VTX_FMT_FLOAT4 || a.buffer_index >= p->_vertexBindingCount || p->_vertexBindingPerInstance[a.buffer_index] ||
+            (p->_vertexBindingDynamicStrideMask >> a.buffer_index & 1u)) return;
+        slot = p->_vertexBindingSlotMap[a.buffer_index]; d.stride = p->_vertexBindingStrides[a.buffer_index]; d.first = a.offset;
+        if (slot >= kNMV2MaxComputeBufferSlots || d.stride < 16u) return;
+    } else if (p->_vertexAttrCount) return;
+    const uint32_t slots[3] = {slot, 2u, 0u};
+    for (uint32_t i = 0; i < (p->_knownVertexShader == 1u ? 2u : 3u); ++i) {
+        d.buffers[i] = _slots->vertexBuffers[slots[i]];
+        d.small[i] = _slots->vertexTransientBuffers[slots[i]];
+        d.offsets[i] = _slots->vertexOffsets[slots[i]];
+        d.sizes[i] = _slots->vertexSizes[slots[i]];
+        if (!d.buffers[i] && !d.small[i]) return;
+    }
+    const MTLViewport &vp = _slots->viewports[0];
+    const MTLScissorRect &sc = _slots->scissors[0];
+    if (!(vp.width > 0.0 && vp.height > 0.0 && std::fabs(vp.originX) < 65536.0 && std::fabs(vp.originY) < 65536.0 && vp.width < 65536.0 && vp.height < 65536.0)) return;
+    d.view[0] = (float)vp.originX; d.view[1] = (float)vp.originY; d.view[2] = (float)vp.width; d.view[3] = (float)vp.height;
+    d.clip = {(int32_t)std::min<uint64_t>(sc.x, _renderWidth), (int32_t)std::min<uint64_t>(sc.y, _renderHeight),
+              (int32_t)std::min<uint64_t>((uint64_t)sc.x + sc.width, _renderWidth), (int32_t)std::min<uint64_t>((uint64_t)sc.y + sc.height, _renderHeight)};
+    d.type = tail.draw_prim_type; d.start = tail.draw_vertex_start; d.count = tail.draw_count; d.base = tail.draw_vertex_offset;
+    if (indices) {
+        d.indexed = true; d.wide = tail.draw_index_type == NM_INDEX_TYPE_UINT32;
+        d.buffers[3] = indices; d.offsets[3] = tail.draw_idx_offset; d.sizes[3] = indices->_length - tail.draw_idx_offset;
+    }
+    const int32_t number = nm_v2_batch_mark_draw(_cmdBuf->_batch, &d.pass);
+    if (number < 0) return;
+    d.number = (uint32_t)number;
+    d.batch = _cmdBuf->_batch;
+    _cmdBuf->_dropDraws.push_back(d);
+    if (d.fill || nm_v2_drop_pictures()) _dropPending += 1u;
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
@@ -37511,7 +40107,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     drawTail.draw_count = (uint32_t)vertexCount;
     drawTail.draw_instance_count = (uint32_t)instanceCount;
     drawTail.draw_base_instance = (uint32_t)baseInstance;
+    const BOOL note = _drop && [self _dropWanted:pt count:vertexCount instances:instanceCount];
     if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
+    if (note) [self _noteDrop:drawTail indices:nil];
     _hasDrawnInPass = YES;
     _cmdBuf->_diagDrawCount += 1u;
     _cmdBuf->_hasGpuCommands = YES;
@@ -37595,6 +40193,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             }
         }
     }
+    const BOOL note = _drop && [self _dropWanted:pt count:indexCount instances:instanceCount];
     if (ib != _lastPendingDrawIb) {
         nm_v2_cb_retain_fast(_cmdBuf, ib);
     }
@@ -37622,7 +40221,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
          _pipeline->_fsReflectedSlotMask[2] | _pipeline->_fsReflectedSlotMask[3]) == 0ULL &&
         _pipeline->_fsInlineSamplerCount == 0u && _pipeline->_fsArgbufTpPtrCount == 0u &&
         _pipeline->_fsFbFetchMask == 0u;
-    if (!nm_v2_disable_multi_draw() && _hasDrawnInPass && !_ended && _slots && _cmdBuf && _cmdBuf->_batch && _pipeline &&
+    if (!nm_v2_disable_multi_draw() && !note && _hasDrawnInPass && !_ended && _slots && _cmdBuf && _cmdBuf->_batch && _pipeline &&
         _pipeline->_vsRes.token_id != 0 && _pipeline->_fsRes.token_id != 0 &&
         !_pipelineStateDirty && !_viewportScissorDirty && !_blendColorDirty &&
         !_depthBiasDirty && !_depthStencilDirty &&
@@ -37722,6 +40321,7 @@ regularIndexed:
     drawTail.draw_prim_restart_flags = prFlags;
     drawTail.draw_prim_restart_index = _primitiveRestartIndex;
     if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
+    if (note) [self _noteDrop:drawTail indices:ib];
     _hasDrawnInPass = YES;
     _cmdBuf->_diagDrawCount += 1u;
     _cmdBuf->_hasGpuCommands = YES;
@@ -37864,6 +40464,7 @@ regularIndexed:
     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch || !resource) return;
     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
     const BOOL reqWrite = ((usage & MTLResourceUsageWrite) != 0);
+    if (__builtin_expect(gNmXrLive.load(std::memory_order_relaxed), 0)) [_cmdBuf _xrUse:nm_v2_as_texture(resource) as:reqWrite ? kNMV2XrShader : kNMV2XrRead all:NO];
     const BOOL isWriteBool = reqWrite && !nm_v2_resource_is_gpu_ro(resource);
     const BOOL hasVsStage = (stages == 0) || ((stages & ~(MTLRenderStages)MTLRenderStageFragment) != 0);
     const BOOL hasFsStage = (stages == 0) || ((stages & MTLRenderStageFragment) != 0);
@@ -38110,6 +40711,11 @@ regularIndexed:
     if (_ended) return;
     NM_CPUPROF_SCOPE(kNmProfEndEnc);
     _ended = YES;
+    if (nm_v2_base0_on() && _cmdBuf) {
+        std::lock_guard<std::mutex> hold(gNMV2Base0Lock);
+        auto &passes = gNMV2Base0Passes[_cmdBuf->_base0Batch];
+        if (_base0Pass < passes.size()) passes[_base0Pass].label = nm_v2_base0_text(self.label);
+    }
     if (_pendingIndexedDrawCount > 0u) {
         (void)[self _flushPendingIndexedDraws];
     }
@@ -38218,11 +40824,20 @@ regularIndexed:
         if (rc != NM_V2_OK) {
             [self _recordError:rc message:@"nm_v2_batch_end_render_pass failed"];
         } else {
-            [_cmdBuf _nmPassMark:kNMV2MarkPassEnd info:0u drain:NO];  // the pass end already waits for idle
+            [_cmdBuf _nmPassMark:kNMV2MarkPassEnd info:0u drain:YES];  // a direct pass ends without a wait
         }
     }
     if (_cmdBuf) {
+        // The pass has changed them, also if one was read in it and packed for that.
+        for (uint32_t i = 0; gNmXrLive.load(std::memory_order_relaxed) && i < 8u; ++i) {
+            [_cmdBuf _xrUse:_colorAttachments[i] as:kNMV2XrDraw all:YES];
+            [_cmdBuf _xrUse:_resolveAttachments[i] as:kNMV2XrDraw all:YES];
+        }
         _cmdBuf->_inRenderPass = NO;
+        if (_twin) {
+            [_cmdBuf _twinChanged:_twin x0:_twinX0 y0:_twinY0 x1:_twinX1 y1:_twinY1];
+            _twin = nil;
+        }
         [_cmdBuf _endActiveRenderEncoder];
     }
     const uint32_t pendingCopyCount = _singleSampleResolveCount;
@@ -38941,8 +41556,12 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     [self memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:after beforeStages:before];
 }
 - (void)textureBarrier {
-    // textureBarrier is macOS-only in the iOS SDK: send it without the availability check.
-    [self _push:^(NMV2RenderCommandEncoder *e) { nm_v2_msg_send_void(e, @selector(textureBarrier)); }];
+    static constexpr MTLBarrierScope kNMV2BarrierScopeRenderTargets = (MTLBarrierScope)(1UL << 2);
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e memoryBarrierWithScope:kNMV2BarrierScopeRenderTargets
+                      afterStages:MTLRenderStageFragment
+                     beforeStages:MTLRenderStageFragment];
+    }];
 }
 - (void)endEncoding {
     _ended = YES;
@@ -39084,6 +41703,235 @@ static inline Class nm_v2_device_superclass(void) {
     return devCls ? class_getSuperclass(devCls) : Nil;
 }
 
+// The CPU is about to use the IOSurface: bring it up to date, and keep it so from now on.
+static void nm_v2_twin_make_linear(NMV2ScanTwin *twin) {
+    BOOL stale = NO;
+    NMV2_LOCK_RAW(gNmTwinLock) {
+        stale = twin->_linearStale;
+        twin->_neverScan = YES;
+    }
+    if (!stale) return;
+    id<MTLDevice> device = twin->_linear->_device;
+    NMV2DeviceState *st = nm_v2_state(device);
+    id<MTLCommandQueue> queue = st ? [st _internalUploadQueueForDevice:device] : nil;
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)[queue commandBuffer];
+    if (!cb) return;
+    [cb _twinChanged:twin x0:0u y0:0u x1:(uint32_t)twin->_comp->_desc.width y1:(uint32_t)twin->_comp->_desc.height];
+    [(id<MTLCommandBuffer>)cb commit];
+    [(id<MTLCommandBuffer>)cb waitUntilCompleted];
+}
+
+// One log row for each kind of screen-sized surface: whether it got a twin, and if not, why.
+static void nm_v2_twin_note(NMV2Texture *lin, const char *what) {
+    MTLTextureDescriptor *desc = lin->_desc;
+    nm_v2_table_once("twin %ux%u fmt%u use%x pitch%u: %s", (unsigned)desc.width, (unsigned)desc.height,
+                     (unsigned)desc.pixelFormat, (unsigned)desc.usage, (unsigned)lin->_bytesPerRow, what);
+}
+
+// `lin` wraps a screen-sized BGRA8 IOSurface: the same texture on the surface's compressed twin, made here at the first
+// texture that can be drawn to. nil leaves `lin` in use.
+static NMV2Texture *nm_v2_twin_texture(NMV2Texture *lin) {
+    static NSMapTable<NSNumber *, NMV2ScanTwin *> *sTwins = [NSMapTable strongToWeakObjectsMapTable];
+    MTLTextureDescriptor *desc = lin->_desc;
+    IOSurfaceRef surface = lin->_iosurface;
+    if (!surface || desc.width * desc.height < 2000000u) return nil;
+    if (!lin->_iosurfaceRoot || desc.textureType != MTLTextureType2D ||
+        (lin->_nmPixelFormat != NM_FMT_BGRA8_UNORM && lin->_nmPixelFormat != NM_FMT_BGRA8_UNORM_SRGB) ||
+        desc.width != IOSurfaceGetWidth(surface) || desc.height != IOSurfaceGetHeight(surface) ||
+        lin->_bufferOffset != 0u || (lin->_bytesPerRow & 63u) != 0u) {
+        nm_v2_twin_note(lin, "no twin, format or layout");
+        return nil;
+    }
+    NMV2DeviceState *st = nm_v2_state(lin->_device);
+    if (!st || !st->_dev) return nil;
+    const uint32_t surfaceId = IOSurfaceGetID(surface);
+    const BOOL draws = (desc.usage & MTLTextureUsageRenderTarget) != 0;
+    static NMV2Lock sMakeLock;
+    NMV2ScanTwin *twin = nil;
+    NMV2_LOCK_RAW(sMakeLock) {
+        twin = [sTwins objectForKey:@(surfaceId)];
+        if ((desc.usage & MTLTextureUsageShaderWrite) != 0) {  // UBWC is off for storage textures on this GPU
+            if (draws || twin) gNmTwinStats.refusedUsage.fetch_add(1u, std::memory_order_relaxed);
+            nm_v2_twin_note(lin, "no twin, storage usage");
+            return nil;
+        }
+        if (!twin) {
+            if (!draws) return nil;
+            if (!nm_v2_surface_gets_twin(nm_v2_display_shows(lin), IOSurfaceIsInUse(surface))) {
+                nm_v2_twin_note(lin, "no twin, not a screen buffer");
+                return nil;
+            }
+            if (lin->_iosurfaceRoot->_refCount > 1u) {  // an older texture would go on reading the IOSurface in mid-frame
+                gNmTwinStats.refusedShared.fetch_add(1u, std::memory_order_relaxed);
+                nm_v2_twin_note(lin, "no twin, older texture on the surface");
+                return nil;
+            }
+            MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:desc.width
+                                                                                         height:desc.height
+                                                                                      mipmapped:NO];
+            cd.storageMode = MTLStorageModePrivate;
+            cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            NMV2Texture *comp = nm_v2_as_texture([lin->_device newTextureWithDescriptor:cd]);
+            if (!comp || comp->_layout != NM_LAYOUT_UBWC_4 || comp->_parentTexture) {
+                nm_v2_twin_note(lin, "no twin, the private copy is not compressed");
+                return nil;
+            }
+            twin = [[NMV2ScanTwin alloc] init];
+            twin->_comp = comp;
+            twin->_linear = lin;
+            twin->_surfaceId = surfaceId;
+            NmA740Ubwc4Layout ubwc{};
+            if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, comp->_nmPixelFormat, 1u, 1u, 1u,
+                                             &ubwc) == NM_EMIT_OK &&
+                ubwc.pixel_pitch == (uint32_t)comp->_bytesPerRow && ubwc.total_bo_bytes <= comp->_res.size_bytes &&
+                nm_v2_dev_ptr(lin->_device, lin->_backendBox) == st->_dev) {
+                const uint32_t words[6] = {(uint32_t)ubwc.pixel_offset, ubwc.pixel_pitch, ubwc.flag_pitch,
+                                           (uint32_t)ubwc.total_bo_bytes, (uint32_t)desc.width, (uint32_t)desc.height};
+                memcpy(twin->_layoutWords, words, sizeof words);
+            } else {
+                twin->_neverScan = YES;
+            }
+            [sTwins setObject:twin forKey:@(surfaceId)];
+            gNmTwinStats.made.fetch_add(1u, std::memory_order_relaxed);
+            gNmTwinLive.store(true, std::memory_order_release);
+            nm_v2_twin_note(lin, "twin made");
+        }
+    }
+    NMV2Texture *comp = twin->_comp;
+    NmV2ResourceInfo view{};
+    if (nm_v2_resource_create_view_with_layout(st->_dev, comp->_res.token_id, comp->_res.token_generation,
+                                               comp->_res.token_kind, comp->_res.token_flags, NM_RES_TEXTURE_VIEW,
+                                               NM_LAYOUT_UBWC_4, 0ULL, comp->_res.size_bytes, lin->_nmPixelFormat,
+                                               (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)comp->_bytesPerRow,
+                                               &view) != NM_V2_OK) {
+        return nil;
+    }
+    NMV2Texture *tex = [[NMV2Texture alloc] init];
+    tex->_device = lin->_device;
+    tex->_backendBox = lin->_backendBox;
+    tex->_res = view;
+    tex->_twin = twin;
+    tex->_desc = [desc copy];
+    tex->_hwSampleCount = 1u;
+    CFRetain(surface);
+    tex->_iosurface = surface;
+    tex->_iosurfacePlane = lin->_iosurfacePlane;
+    tex->_rotation = lin->_rotation;
+    tex->_bytesPerRow = comp->_bytesPerRow;
+    tex->_bytesPerImage = comp->_bytesPerImage;
+    tex->_nmPixelFormat = lin->_nmPixelFormat;
+    tex->_layout = NM_LAYOUT_UBWC_4;
+    tex->_gpuReadOnly = lin->_gpuReadOnly;
+    memcpy(tex->_swizzle, lin->_swizzle, sizeof(tex->_swizzle));
+    return tex;
+}
+
+// The texture a program gets for `store`: its half floats, made at the first use.
+static NMV2Texture *nm_v2_xr_texture(NMV2XrStore *store, MTLTextureDescriptor *desc) {
+    static NMV2Lock sLock;
+    NMV2Texture *bits = store->_packed, *half = nil;
+    const uint32_t which = nm_v2_xr_which(desc.pixelFormat);
+    NMV2_LOCK_RAW(sLock) {
+        half = store->_half[which - 1u];
+        if (!half) {
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:bits->_desc.width
+                                                                                        height:bits->_desc.height mipmapped:NO];
+            d.storageMode = MTLStorageModePrivate;
+            d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+            store->_half[which - 1u] = half = (NMV2Texture *)[bits->_device newTextureWithDescriptor:d];
+        }
+    }
+    NMV2Texture *tex = (NMV2Texture *)[half newTextureViewWithPixelFormat:MTLPixelFormatRGBA16Float textureType:MTLTextureType2D levels:NSMakeRange(0, 1)
+                                                                   slices:NSMakeRange(0, 1) swizzle:desc.swizzle];
+    if (!tex) return nil;
+    tex->_desc = [desc copy];
+    tex->_descPodValid = NO;
+    tex->_xr = store;
+    tex->_xrWhich = which;
+    tex->_xr10FP16 = YES;
+    if (bits->_iosurface) {
+        CFRetain(bits->_iosurface);
+        tex->_iosurface = bits->_iosurface;
+        tex->_iosurfacePlane = bits->_iosurfacePlane;
+        tex->_rotation = bits->_rotation;
+    }
+    gNmXrLive.store(true, std::memory_order_release);
+    return tex;
+}
+// A texture with format 552 to 555, on a surface or not.
+static NMV2Texture *nm_v2_xr_new(id<MTLDevice> device, MTLTextureDescriptor *desc, IOSurfaceRef surface, NSUInteger plane) {
+    static NSMapTable<NSString *, NMV2XrStore *> *sStores = [NSMapTable strongToWeakObjectsMapTable];
+    static NMV2Lock sLock;
+    static std::atomic<uint32_t> sTold;
+    const uint32_t kind = (uint32_t)((uint64_t)desc.pixelFormat - (uint64_t)MTLPixelFormatBGRA10_XR);
+    const bool wide = nm_v2_xr_wide(desc.pixelFormat);
+    const uint32_t w = (uint32_t)desc.width, h = (uint32_t)desc.height, bit = 1u << (kind + (surface ? 4u : 0u));
+    auto &st = gNmXrStats;
+    if (!(sTold.fetch_or(bit) & bit)) {
+        const OSType f = surface ? IOSurfaceGetPixelFormat(surface) : 0u;
+        const char code[5] = {(char)(f >> 24), (char)(f >> 16), (char)(f >> 8), (char)f, 0};
+        nm_v2_table_once("xr %s f%lu %ux%u use%lx", surface ? code : "own", (unsigned long)desc.pixelFormat, w, h, (unsigned long)desc.usage);
+        os_log(nm_v2_os_log(), "nmv2 %{public}s asks for format %lu, %ux%u, usage %lx, surface %{public}s", getprogname(), (unsigned long)desc.pixelFormat,
+               w, h, (unsigned long)desc.usage, surface ? code : "none");
+    }
+    const bool one = desc.textureType == MTLTextureType2D && desc.mipmapLevelCount <= 1u && desc.sampleCount <= 1u && desc.arrayLength <= 1u;
+    const char *why = nullptr;
+    NMV2Texture *tex = nil;
+    if (!surface && desc.storageMode >= MTLStorageModePrivate && (!one || desc.storageMode == MTLStorageModeMemoryless)) {
+        MTLTextureDescriptor *d = [desc copy];
+        d.pixelFormat = MTLPixelFormatRGBA16Float;
+        tex = (NMV2Texture *)[device newTextureWithDescriptor:d];
+        if (tex) {
+            tex->_desc = [desc copy];
+            tex->_xr10FP16 = YES;
+            st.plain.fetch_add(1u, std::memory_order_relaxed);
+        } else why = "no half floats";
+    } else if (!one) {
+        why = "levels, slices or samples that the CPU can see";
+    } else if (!nm_v2_xr_pipelines(device)) {
+        why = "no shaders";
+    } else {
+        MTLTextureDescriptor *d = [desc copy];
+        d.pixelFormat = wide ? MTLPixelFormatRGBA16Uint : MTLPixelFormatR32Uint;
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        d.swizzle = MTLTextureSwizzleChannelsDefault;
+        NMV2XrStore *store = nil;
+        NMV2_LOCK_RAW(sLock) {
+            // One store for all textures on a surface: what one of them writes, another one reads in the same command buffer.
+            NSString *key = surface ? [NSString stringWithFormat:@"%p %u %lu %u %u %d", device, IOSurfaceGetID(surface), (unsigned long)plane, w, h, wide] : nil;
+            store = key ? [sStores objectForKey:key] : nil;
+            if (!store) {
+                NMV2Texture *bits = (NMV2Texture *)(surface ? [device newTextureWithDescriptor:d iosurface:surface plane:plane] : [device newTextureWithDescriptor:d]);
+                if (!bits) why = "no memory for the bits";
+                else if (bits->_iosurfaceShadowRoot || bits->_gpuRotMode) why = "a surface the GPU cannot use as it lies";
+                else {
+                    store = [[NMV2XrStore alloc] init];
+                    store->_packed = bits;
+                    store->_surface = surface ? IOSurfaceGetID(surface) : 0u;
+                    if (key) [sStores setObject:store forKey:key];
+                }
+            }
+        }
+        tex = store ? nm_v2_xr_texture(store, desc) : nil;
+        if (tex) (surface ? st.shared : st.made)[kind].fetch_add(1u, std::memory_order_relaxed);
+        else if (!why) why = "no half floats";
+    }
+    if (!tex) {
+        st.refused.fetch_add(1u, std::memory_order_relaxed);
+        nm_v2_oslog_err("no texture with format %lu %ux%u storage %lu type %lu usage %lx: %s", (unsigned long)desc.pixelFormat, w, h,
+                        (unsigned long)desc.storageMode, (unsigned long)desc.textureType, (unsigned long)desc.usage, why);
+    }
+    return tex;
+}
+
+// The rule of nm_v2_drop_mode reads corners only if no GPU write to their buffer can still come. For memory that is the buffer's own.
+static void nm_v2_watch_buffer(__unsafe_unretained NMV2DeviceState *st, __unsafe_unretained NMV2Buffer *buf) {
+    if (!nm_v2_drop_exact()) return;
+    buf->_watchedToken = buf->_res.token_id;
+    buf->_gpuWrites = nm_v2_watch_begin(st->_dev, buf->_watchedToken);
+}
+
 @implementation NMV2DeviceMethods
 
 - (BOOL)respondsToSelector:(SEL)selector {
@@ -39195,9 +42043,11 @@ static inline Class nm_v2_device_superclass(void) {
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
 }
 - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
+#if TARGET_OS_OSX
     if (featureSet >= 10000 && featureSet <= 10005) {
         return YES;
     }
+#endif
     // iOS GPUFamily 1..3 (enum 0..10 and 12..14; excludes 11/15/16 which require Apple tile
     // shaders/imageblocks). Default YES on Adreno 750 and iOS/iPadOS; default NO on macOS
     // Adreno 740 (opt-in via NATIVE_METAL_DISABLE_IOS_FEATURE_SETS=0 or
@@ -39652,13 +42502,16 @@ static inline Class nm_v2_device_superclass(void) {
         case MTLGPUFamilyCommon1:
         case MTLGPUFamilyCommon2:
         case MTLGPUFamilyCommon3:
+#if TARGET_OS_OSX
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         case MTLGPUFamilyMac1:
 #pragma clang diagnostic pop
         case MTLGPUFamilyMac2:
+#endif
             return YES;
         case MTLGPUFamilyMetal3: {
+#if TARGET_OS_OSX
             // OPD2404 / Adreno 750 verified baseline advertises Metal3 by default; allow opt-out via
             // NM_V2_ENABLE_METAL3_FAMILY=0 or NM_V2_DISABLE_METAL3_FAMILY=1 for debugging.
             static const BOOL sEnableMetal3 = []() {
@@ -39669,6 +42522,12 @@ static inline Class nm_v2_device_superclass(void) {
                 return YES;
             }();
             return sEnableMetal3;
+#else
+            const char *dis = getenv("NM_V2_DISABLE_METAL3_FAMILY");
+            if (dis && dis[0] != '\0' && dis[0] != '0') return NO;
+            const char *e = getenv("NM_V2_ENABLE_METAL3_FAMILY");
+            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+#endif
         }
 #if !TARGET_OS_OSX
         // iOS/iPadOS 27: CoreImage (CIMetalDeviceIsSupported) requires Apple2 and QuartzCore/Poster
@@ -39807,6 +42666,7 @@ static inline Class nm_v2_device_superclass(void) {
                 buf->_smallSliceAllocSize = allocBytes;
                 buf->_length = length;
                 buf->_options = options;
+                nm_v2_watch_buffer(st, buf);
                 [st _registerBufferVa:viewInfo.gpu_va length:length res:viewInfo owner:buf];
                 return buf;
             }
@@ -39892,6 +42752,7 @@ static inline Class nm_v2_device_superclass(void) {
         buf->_options = options;
         buf->_ownedPoolEpoch = poolEpoch;
         buf->_ownedPoolBucketBytes = bucketBytes;
+        nm_v2_watch_buffer(st, buf);
         [st _registerBufferVa:info.gpu_va length:length res:info owner:buf];
         return buf;
     }
@@ -39929,6 +42790,7 @@ static inline Class nm_v2_device_superclass(void) {
     buf->_res = info;
     buf->_length = length;
     buf->_options = options;
+    nm_v2_watch_buffer(st, buf);
     [st _registerBufferVa:info.gpu_va length:length res:info owner:buf];
     return buf;
 }
@@ -39947,6 +42809,7 @@ static inline Class nm_v2_device_superclass(void) {
                                    length:(NSUInteger)length
                                   options:(MTLResourceOptions)options
                               deallocator:(void (^)(void *pointer, NSUInteger length))deallocator {
+    NM_CPUPROF_SCOPE(kNmProfNewBuf);
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev || !pointer || length == 0) {
         nm_v2_oslog_err("newBufferNoCopy -> nil (null_or_zero ptr=%p len=%lu)", pointer, (unsigned long)length);
@@ -40011,9 +42874,13 @@ static inline Class nm_v2_device_superclass(void) {
         [st _releaseNoCopyRoot:root outDestroyStatus:&dropStatus];
         return nil;
     }
-    if (nm_v2_resource_mark_cpu_written_range(st->_dev, viewInfo.token_id, viewInfo.token_generation,
-                                              viewInfo.token_kind, viewInfo.token_flags,
-                                              0ULL, (uint64_t)length) != NM_V2_OK) {
+    const int32_t markRc = (isManaged && (viewOff > 0ULL || (uint64_t)length < root->_pinBytes))
+        ? nm_v2_resource_mark_cpu_written_range(st->_dev, viewInfo.token_id, viewInfo.token_generation,
+                                                viewInfo.token_kind, viewInfo.token_flags,
+                                                0ULL, (uint64_t)length)
+        : nm_v2_resource_mark_cpu_written(st->_dev, viewInfo.token_id, viewInfo.token_generation,
+                                          viewInfo.token_kind, viewInfo.token_flags);
+    if (markRc != NM_V2_OK) {
         nm_v2_resource_destroy(st->_dev, viewInfo.token_id, viewInfo.token_generation,
                                viewInfo.token_kind, viewInfo.token_flags);
         uint32_t dropStatus = NM_V2_DESTROY_FREED;
@@ -40253,6 +43120,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     ubwcGen8Restricted = (NM_DEFAULT_CHIP_ID == NM_ADRENO810_CHIP_ID);
 #endif
 
+    if (nm_v2_xr_format(desc.pixelFormat)) return nm_v2_xr_new((id<MTLDevice>)self, desc, nullptr, 0u);
     // Allocate the entire physical texture (including mips, padding and
     // compression metadata) via the normal FP16 path. Keep the caller's
     // logical pixel format on the returned Metal object.
@@ -41271,6 +44139,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "msaa_iosurface_unsupported", desc, 0, 0);
         return nil;
     }
+    if (nm_v2_xr_format(desc.pixelFormat)) return nm_v2_xr_new((id<MTLDevice>)self, desc, iosurface, plane);
 
     const size_t planeCount = IOSurfaceGetPlaneCount(iosurface);
     if ((planeCount == 0 && plane != 0) || (planeCount > 0 && plane >= planeCount)) {
@@ -41305,6 +44174,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     size_t bpr = (planeCount > 0)
         ? IOSurfaceGetBytesPerRowOfPlane(iosurface, plane)
         : IOSurfaceGetBytesPerRow(iosurface);
+    size_t planeWidth = (planeCount > 0)
+        ? IOSurfaceGetWidthOfPlane(iosurface, plane)
+        : IOSurfaceGetWidth(iosurface);
     size_t planeHeight = (planeCount > 0)
         ? IOSurfaceGetHeightOfPlane(iosurface, plane)
         : IOSurfaceGetHeight(iosurface);
@@ -41321,6 +44193,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         if (sw > 0 && sh > 0 && row0 * sh + row1 * sh <= allocSize) {
             planeBase = (uint8_t *)surfBase + ((plane == 0) ? 0u : (row0 * sh));
             bpr = (plane == 0) ? row0 : row1;
+            planeWidth = sw;
             planeHeight = sh;
         }
     }
@@ -41365,7 +44238,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     }
     IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
 
-    if (!surfBase || !planeBase || allocSize == 0 || bpr == 0 || planeHeight == 0) {
+    if (!surfBase || !planeBase || allocSize == 0 || bpr == 0 || planeWidth == 0 || planeHeight == 0) {
         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_empty_geom", desc, 0, 0);
         return nil;
     }
@@ -41455,7 +44328,37 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         p1PhysRange = nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)(uintptr_t)plane1Base, p1Rel, p1Bytes, needVmObjQuery);
     }
 
-    BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
+    const NSUInteger rawDescRot = nm_v2_desc_rotation(desc);
+    const uint32_t p0Bpp = bindBiPlanarYCbCr
+        ? ((ycbcrFmt == NM_FMT_YCBCR_P010) ? 2u : 1u)
+        : nm_v2_bytes_per_pixel(fmt);
+    const BOOL rotBppSupported = (p0Bpp == 1u || p0Bpp == 2u || p0Bpp == 4u || p0Bpp == 8u || p0Bpp == 16u);
+    const uint8_t p0RotMode = (!bindBiPlanarYCbCr && rotBppSupported)
+        ? nm_v2_resolve_iosurface_rot_mode(rawDescRot, (size_t)desc.width, (size_t)desc.height,
+                                           planeWidth, planeHeight)
+        : 0u;
+    if (p0RotMode != 0u) {
+        static std::atomic<uint32_t> sRotLogCnt{0};
+        if (sRotLogCnt.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+            nm_v2_diag_logf("rot_iosurf %lux%lu s=%zux%zu b=%zu rot=%lu mode=%u fmt=%u",
+                            (unsigned long)desc.width, (unsigned long)desc.height,
+                            planeWidth, planeHeight, bpr,
+                            (unsigned long)rawDescRot, (unsigned)p0RotMode, (unsigned)fmt);
+        }
+    }
+    static const BOOL sDisableGpuRotPresent = []() -> BOOL {
+        const char *env = getenv("NATIVE_METAL_DISABLE_GPU_ROTATE_PRESENT");
+        return (env && env[0] == '1') ? YES : NO;
+    }();
+    const BOOL p0PhysAligned = !nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
+    const BOOL p0GpuRotEligible =
+        (p0RotMode != 0u) &&
+        !bindBiPlanarYCbCr &&
+        !sDisableGpuRotPresent &&
+        p0PhysAligned &&
+        (p0Bpp == 4u || p0Bpp == 8u) &&
+        ((desc.usage & MTLTextureUsageRenderTarget) != 0);
+    BOOL p0NeedsShadow = (p0RotMode != 0u) || !p0PhysAligned;
     BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
 
     // #510 P1 #10 / #11 / F4 / P5-10: Unconditionally validate subresource layout (single 2D level
@@ -41476,10 +44379,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     }
     size_t p0LastRowBytes = bpr;
     {
-        const uint32_t p0Bpp = bindBiPlanarYCbCr
-            ? ((ycbcrFmt == NM_FMT_YCBCR_P010) ? 2u : 1u)
-            : nm_v2_bytes_per_pixel(fmt);
-        if (!nm_v2_validate_iosurface_plane_rows(bpr, planeHeight, planeBytes, desc.width, desc.height,
+        const NSUInteger valW = (p0RotMode == 1u || p0RotMode == 3u) ? desc.height : desc.width;
+        const NSUInteger valH = (p0RotMode == 1u || p0RotMode == 3u) ? desc.width : desc.height;
+        if (!nm_v2_validate_iosurface_plane_rows(bpr, planeHeight, planeBytes, valW, valH,
                                                  p0Bpp, p0NeedsShadow, &p0LastRowBytes)) {
             if (p0NeedsShadow || p1NeedsShadow) {
                 st->_diagShadowImportAttempts.fetch_add(1ULL, std::memory_order_relaxed);
@@ -41546,12 +44448,15 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             ubwcScanoutLayout.total_bo_bytes <= (32ULL<<20)) {
             const uint32_t ubwcPitch = ubwcScanoutLayout.pixel_pitch;
             const BOOL pitchMatchesInPlace = (ubwcPitch == (uint32_t)bpr);
-            const int ubwcMode = nm_v2_dpu_ubwc_scanout_mode();
+            const int ubwcMode = nm_v2_dpu_ubwc_scanout_mode(st->_dev);
             const BOOL isWs = nm_v2_is_window_server_proc();
             const BOOL ubwcFourCCOk = (surfFourCC == 0x26424741u /* '&BGA' */ ||
                                        surfFourCC == 0x42475241u /* 'BGRA' */);
             const BOOL producerEligible =
                 !wantRo && !nm_v2_is_replayd_proc() &&
+#if TARGET_OS_IPHONE
+                isWs &&
+#endif
                 (desc.usage == MTLTextureUsageUnknown ||
                  (desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0) &&
                 ubwcFourCCOk &&
@@ -41592,7 +44497,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             }
             if (pairedCompId != 0u && (wantRo || ubwcMode > 0)) {
                 dbgPairedId = pairedCompId;
-                IOSurfaceRef compSurf = IOSurfaceLookup((IOSurfaceID)pairedCompId);
+                IOSurfaceRef compSurf = [st _copyCachedUbwcCompanionSurfaceForAnchorId:surfId companionId:pairedCompId];
+                if (!compSurf) {
+                    compSurf = IOSurfaceLookup((IOSurfaceID)pairedCompId);
+                }
                 if (compSurf &&
                     IOSurfaceGetWidth(compSurf) == desc.width &&
                     IOSurfaceGetHeight(compSurf) == desc.height &&
@@ -41693,7 +44601,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                     (__bridge NSString *)kIOSurfaceAllocSize: @(ubwcScanoutLayout.total_bo_bytes),
                     (__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241u),
                     (__bridge NSString *)kIOSurfaceCacheMode: @(kIOMapWriteCombineCache),
+#if !TARGET_OS_IPHONE
                     @"IOSurfaceIsGlobal": @YES,
+#endif
                 };
                 IOSurfaceRef compSurf = IOSurfaceCreate((__bridge CFDictionaryRef)compProps);
                 if (compSurf) {
@@ -41933,6 +44843,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             CFRetain(iosurface);
             tex->_iosurface = iosurface;
             tex->_iosurfacePlane = plane;
+            tex->_rotation = rawDescRot;
             tex->_bytesPerRow = wantUbwc4 ? (NSUInteger)ubwcScanoutLayout.pixel_pitch : bpr;
             tex->_plane1BytesPerRow = plane1Bpr;
             tex->_bytesPerImage = wantUbwc4 ? (NSUInteger)ubwcScanoutLayout.total_bo_bytes : (NSUInteger)planeBytes;
@@ -41947,7 +44858,131 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                 tex->_nonNativeScanout = (!nativeSize && !nm_v2_is_window_server_proc());
             }
             nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+            if (nm_v2_scan_twin_enabled(st->_dev) && tex->_layout == NM_LAYOUT_LINEAR && planeCount <= 1u && !p0RotMode) {
+                if (NMV2Texture *twinned = nm_v2_twin_texture(tex)) return twinned;
+            }
             return tex;
+        }
+    }
+
+    if (p0RotMode != 0u && !nm_v2_is_strict_ro_texture_usage(desc.usage)) {
+        // Rotated IOSurface writes target the linear physical plane directly; clear any
+        // prior portrait UBWC4 companion tag so future wraps never reuse stale UBWC data.
+        IOSurfaceRemoveValue(iosurface, CFSTR("Opd2404UbwcSurfId"));
+        IOSurfaceRemoveValue(iosurface, CFSTR("Opd2404Ubwc4"));
+    }
+
+    if (p0GpuRotEligible) {
+        const NSUInteger expPhysW = (p0RotMode == 1u || p0RotMode == 3u) ? desc.height : desc.width;
+        const NSUInteger expPhysH = (p0RotMode == 1u || p0RotMode == 3u) ? desc.width : desc.height;
+        if (expPhysW == planeWidth && expPhysH == planeHeight) {
+            int32_t rootRc = NM_V2_OK;
+            NMV2IoSurfaceRoot *root = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
+                                                               iosurface:iosurface
+                                                         pageAlignedBase:pageAlignedBase
+                                                           totalPinBytes:totalPinBytes
+                                                             iosurfaceId:surfId
+                                                             pixelFormat:fmt
+                                                                   width:(uint32_t)planeWidth
+                                                                  height:(uint32_t)planeHeight
+                                                             strideBytes:(uint32_t)bpr
+                                                         wantGpuReadOnly:NO
+                                                                   outRc:&rootRc
+                                                        outAliasConflict:nullptr];
+            if (root && ((root->_gpuAccessMask & 2u) != 0u)) {
+                uint64_t viewBytes = planeBytes;
+                if (planeCount <= 1 && planeHeight <= (size_t)(UINT64_MAX - 3u)) {
+                    const uint64_t alignedH = ((uint64_t)planeHeight + 3ULL) & ~3ULL;
+                    if (bpr > 0 && alignedH <= UINT64_MAX / (uint64_t)bpr) {
+                        const uint64_t gmemPaddedBytes = (uint64_t)bpr * alignedH;
+                        if (gmemPaddedBytes > planeBytes &&
+                            gmemPaddedBytes <= planeRegionLimit &&
+                            planeOffsetFromPage <= root->_res.size_bytes &&
+                            gmemPaddedBytes <= root->_res.size_bytes - planeOffsetFromPage) {
+                            viewBytes = gmemPaddedBytes;
+                        }
+                    }
+                }
+                NmV2ResourceInfo physView{};
+                const int32_t pvRc = nm_v2_resource_create_view(
+                    st->_dev, root->_res.token_id, root->_res.token_generation,
+                    root->_res.token_kind, root->_res.token_flags,
+                    NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, viewBytes,
+                    fmt, (uint32_t)planeWidth, (uint32_t)planeHeight,
+                    (uint32_t)bpr, &physView);
+                if (pvRc == NM_V2_OK && physView.token_id != 0 &&
+                    physView.gpu_va != 0ULL && (physView.gpu_va & 0x3FULL) == 0ULL) {
+                    const uint64_t logicalBpr = (((uint64_t)desc.width * (uint64_t)p0Bpp) + 63ULL) & ~63ULL;
+                    const uint64_t alignedLogH = ((uint64_t)desc.height + 3ULL) & ~3ULL;
+                    const uint64_t logicalBytes = logicalBpr * alignedLogH;
+                    const uint64_t allocBytes = (logicalBytes + pageMask) & ~pageMask;
+                    NmV2ResourceInfo logicalRes{};
+                    uint64_t poolEpoch = 0ULL;
+                    BOOL fromPool = [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
+                                                allocBytes:allocBytes
+                                                    layout:NM_LAYOUT_LINEAR
+                                               pixelFormat:fmt
+                                                     width:(uint32_t)desc.width
+                                                    height:(uint32_t)desc.height
+                                               strideBytes:(uint32_t)logicalBpr
+                                               sampleCount:1u
+                                                   outInfo:&logicalRes
+                                                  outEpoch:&poolEpoch];
+                    int32_t logRc = NM_V2_OK;
+                    if (!fromPool) {
+                        logRc = nm_v2_resource_alloc_with_layout(
+                            st->_dev, NM_RES_TEXTURE_2D, allocBytes, 4096u, fmt, NM_LAYOUT_LINEAR,
+                            (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)logicalBpr,
+                            0ULL, &logicalRes);
+                        if (logRc == NM_V2_OK) {
+                            poolEpoch = [st _currentOwnedBoPoolEpoch];
+                        }
+                    }
+                    if (logRc == NM_V2_OK && logicalRes.token_id != 0 && logicalRes.gpu_va != 0ULL) {
+                        static std::atomic<uint32_t> sGpuRotLogCnt{0};
+                        if (sGpuRotLogCnt.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+                            nm_v2_diag_logf("rot_iosurf_gpu %lux%lu->%zux%zu bpr=%zu lbpr=%llu rot=%lu mode=%u fmt=%u pool=%d",
+                                            (unsigned long)desc.width, (unsigned long)desc.height,
+                                            planeWidth, planeHeight, bpr,
+                                            (unsigned long long)logicalBpr,
+                                            (unsigned long)rawDescRot, (unsigned)p0RotMode,
+                                            (unsigned)fmt, fromPool ? 1 : 0);
+                        }
+                        st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
+                        NMV2Texture *tex = [[NMV2Texture alloc] init];
+                        tex->_device = (id<MTLDevice>)self;
+                        tex->_backendBox = st->_backendBox;
+                        tex->_res = logicalRes;
+                        tex->_ownedPoolEpoch = poolEpoch;
+                        tex->_ownedPoolAllocBytes = (logicalRes.size_bytes >= allocBytes)
+                            ? logicalRes.size_bytes : allocBytes;
+                        tex->_iosurfaceRoot = root;
+                        nm_v2_inherit_iosurface_root_vmobj(p0PhysRange, root);
+                        tex->_gpuRotPhysView = physView;
+                        tex->_gpuRotPhysRange = p0PhysRange;
+                        tex->_gpuRotMode = p0RotMode;
+                        tex->_desc = [desc copy];
+                        tex->_hwSampleCount = 1u;
+                        CFRetain(iosurface);
+                        tex->_iosurface = iosurface;
+                        tex->_iosurfacePlane = plane;
+                        tex->_rotation = rawDescRot;
+                        tex->_bytesPerRow = (NSUInteger)logicalBpr;
+                        tex->_bytesPerImage = (NSUInteger)logicalBytes;
+                        tex->_bufferOffset = 0;
+                        tex->_nmPixelFormat = fmt;
+                        tex->_layout = NM_LAYOUT_LINEAR;
+                        tex->_gpuReadOnly = NO;
+                        nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+                        return tex;
+                    }
+                    nm_v2_resource_destroy(st->_dev, physView.token_id, physView.token_generation,
+                                           physView.token_kind, physView.token_flags);
+                }
+            }
+            if (root) {
+                [st _releaseIoSurfaceRoot:root];
+            }
         }
     }
 
@@ -42034,6 +45069,11 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                                origBpr:bpr
                                            planeHeight:planeHeight
                                       lastRowCopyBytes:p0LastRowBytes
+                                               rotMode:p0RotMode
+                                                rotBpp:(p0RotMode ? p0Bpp : 0u)
+                                             physWidth:(p0RotMode ? planeWidth : 0u)
+                                           shadowWidth:(p0RotMode ? (uint32_t)desc.width : 0u)
+                                          shadowHeight:(p0RotMode ? (uint32_t)desc.height : (uint32_t)planeHeight)
                                                  outRc:&srRc];
         if (!p0ShadowRoot) {
             cleanupPartial();
@@ -42137,6 +45177,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     CFRetain(iosurface);
     tex->_iosurface = iosurface;
     tex->_iosurfacePlane = plane;
+    tex->_rotation = rawDescRot;
     tex->_bytesPerRow = activeGpuBpr;
     tex->_plane1BytesPerRow = activePlane1GpuBpr;
     tex->_bytesPerImage = activeViewBytes;
@@ -42865,6 +45906,7 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
             default:                    fn->_functionType = MTLFunctionTypeVisible; break;
         }
         memcpy(fn->_bitCodeHash, funcs[i].sha256, 32);
+        memcpy(fn->_sourceHash, funcs[i].sha256, 32);
         lib->_functions[fnName] = fn;
     }
     if (funcs) nm_air_metallib_free_functions(funcs);
@@ -44973,6 +48015,7 @@ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
     }
     [fn _copyFunctionConstantMetadataFrom:src];
     memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
+    memcpy(fn->_sourceHash, src->_sourceHash, 32);
     memcpy(fn->_fcHash, src->_fcHash, 32);
     fn->_idivUboCount = src->_idivUboCount;
     memcpy(fn->_idivUboSlots, src->_idivUboSlots, sizeof(fn->_idivUboSlots));
@@ -45304,6 +48347,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         ? ((fn->_shaderFlags & (1u << 1)) ? 1u : 0u)
         : ((fn->_shaderFlags & (1u << 1)) ? 1u : (fn->_fullRegs <= 12u ? 1u : 0u));
     pso->_usesSimdgroupMatrix = ((fn->_shaderFlags & (1u << 6)) != 0u);
+    pso->_usesTier2Heaps = fn->_usesTier2Heaps;
     pso->_needsWgsSpec = ((fn->_shaderFlags & ((1u << 7) | (1u << 8))) != 0u);
     // Match NM_CS_REFLECT_* bits in ib_writer.hpp and Mesa tu_shader.cc:2220-2236:
     // EARLY_PREAMBLE(0), BINDLESS_{TEX,SAMP,UAV,UBO}(1..4), WG_Z_FIRST(5), WI_TILED(6),
@@ -45812,7 +48856,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
         // Match the storage used for both compositor scratch targets and
         // approved display surfaces when configuring GMEM and blending.
-        const MTLPixelFormat physical = nm_v2_xr10::usesFP16(ca.pixelFormat)
+        const bool xr = nm_v2_xr_format(ca.pixelFormat);
+        const MTLPixelFormat physical = xr || nm_v2_xr10::usesFP16(ca.pixelFormat)
             ? MTLPixelFormatRGBA16Float : ca.pixelFormat;
         const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)physical);
         if (mapped == NM_FMT_NONE) {
@@ -45831,7 +48876,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
         NmV2RenderPipelineMrtState &ms = mrtExt.mrts[i];
         ms.pixel_format = mapped;
-        ms.color_write_mask = synthesizedEmptyDepthFs ? 0u : (uint8_t)nm_v2_map_color_write_mask(ca.writeMask);
+        ms.color_write_mask = synthesizedEmptyDepthFs ? 0u : (uint8_t)nm_v2_map_color_write_mask(xr && !nm_v2_xr_wide(ca.pixelFormat) ? ca.writeMask & ~MTLColorWriteMaskAlpha : ca.writeMask);
         ms.blend_enable = (!synthesizedEmptyDepthFs && ca.isBlendingEnabled) ? 1u : 0u;
         ms.src_rgb_factor = (uint8_t)nm_v2_map_blend_factor(ca.sourceRGBBlendFactor);
         ms.dst_rgb_factor = (uint8_t)nm_v2_map_blend_factor(ca.destinationRGBBlendFactor);
@@ -46340,6 +49385,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_device = (id<MTLDevice>)self;
     pso->_backendBox = st->_backendBox;
     pso->_vertexFunction = vsFn;
+    pso->_plainCoverage = descriptor.isRasterizationEnabled && !descriptor.isAlphaToCoverageEnabled;
+    if (nm_v2_drop_mode()) pso->_knownVertexShader = nm_v2_known_vertex_shader(vsFn->_sourceHash);
     pso->_fragmentFunction = fsFn;
     pso->_vertexLinkedFunctions = [vsResolvedLinked copy];
     pso->_fragmentLinkedFunctions = [fsResolvedLinked copy];
@@ -46469,6 +49516,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_fsRwTexSlotMaskLo = fsFn->_rwTexSlotMaskLo;
     pso->_fsRwTexSlotMaskHi = fsFn->_rwTexSlotMaskHi;
     pso->_fsFbFetchMask = fsFn->_fbFetchMask;
+    pso->_usesTier2Heaps = vsFn->_usesTier2Heaps || fsFn->_usesTier2Heaps;
     {
         uint32_t cwMask = 0u;
         if (descriptor.isRasterizationEnabled) {
@@ -47583,6 +50631,7 @@ static Class nm_v2_metal_device_class(void) {
 @implementation NativeAdrenoMetalDevice
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+#if TARGET_OS_OSX
     // Keep this IOGPUMetalDevice discovery shell alive forever because -[IOGPUMetalDevice dealloc]
     // crashes tearing down uninitialized _deviceRef state when IOGPUMetalDevice's own private
     // initializer was not run. The registered Metal device returned to callers is our separate
@@ -47594,6 +50643,10 @@ static Class nm_v2_metal_device_class(void) {
     NMV2_LOCK_RAW(sKeptShellsLock) {
         [keptShells addObject:self];
     }
+#else
+    self = [super init];
+    if (!self) return nil;
+#endif
 
     nm_v2_kernel_mark(port, 0x4e01);  // 'N' 1: NativeMetal initWithAcceleratorPort: entered
     if (!port || !nm_check_publish_marker()) {
@@ -47635,7 +50688,8 @@ extern "C" uint32_t nm_v2_host_test_set_chip_id(id<MTLDevice> device, uint32_t c
 }
 
 extern "C" BOOL nm_v2_host_test_scheduled_present_enabled(id<MTLDevice> device) {
-    return nm_v2_scheduled_present_enabled(nm_v2_state_chip_id(nm_v2_state(device)));
+    NMV2DeviceState *st = nm_v2_state(device);
+    return nm_v2_scheduled_present_enabled_for_device(nm_v2_state_chip_id(st), st ? st->_dev : nullptr);
 }
 
 extern "C" void nm_v2_host_test_default_gpu_priorities(BOOL isCompositor,
@@ -47652,6 +50706,14 @@ extern "C" uint32_t nm_v2_host_test_air_compile_flags(id<MTLDevice> device,
     return nm_v2_air_compile_flags(nm_v2_state_chip_id(state), device, isFragment, rasterSampleCount);
 }
 #endif
+
+extern "C" uint64_t nm_v2_host_test_memory(id<MTLResource> r, void **cpu, uint64_t *bytes) {
+    if (NMV2XrStore *xr = [(id)r isKindOfClass:[NMV2Texture class]] ? ((NMV2Texture *)r)->_xr : nil) r = (id<MTLResource>)xr->_packed;
+    const NmV2ResourceInfo &i = [(id)r isKindOfClass:[NMV2Texture class]] ? ((NMV2Texture *)r)->_res : ((NMV2Buffer *)r)->_res;
+    *cpu = i.cpu_ptr;
+    *bytes = i.size_bytes;
+    return i.gpu_va;
+}
 
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void) {
     NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:0];
@@ -47893,6 +50955,46 @@ extern "C" id<MTLFunction> nm_v2_host_test_make_glir_function(id<MTLDevice> devi
     return fn;
 }
 
+// NATIVE_METAL_DROP_HIDDEN: the counters since the last call.
+extern "C" NSDictionary<NSString *, NSNumber *> *nm_v2_host_test_drop_counts(void) {
+    NSMutableDictionary *all = [NSMutableDictionary dictionary];
+    os_unfair_lock_lock(&gNMV2DropLock);
+    for (uint32_t i = 0; i < kNMV2DropCounts; ++i) all[@(kNMV2DropNames[i])] = @(gNMV2Drop[i]);
+    all[@"cb"] = @(gNMV2Drop[kNMV2DropCounts]);
+    memset(gNMV2Drop, 0, sizeof gNMV2Drop);
+    os_unfair_lock_unlock(&gNMV2DropLock);
+    return all;
+}
+extern "C" uint32_t nm_v2_host_test_color0(id<MTLRenderPipelineState> pso) {  // format and write mask
+    const NmV2RenderPipelineMrtState &m = ((NMV2RenderPipelineState *)pso)->_mrtExt.mrts[0];
+    return m.pixel_format | (uint32_t)m.color_write_mask << 16;
+}
+extern "C" void nm_v2_host_test_set_written_textures(id<MTLFunction> fn, uint64_t textures) { ((NMV2Function *)fn)->_rwTexSlotMaskLo = textures; }
+extern "C" void nm_v2_host_test_set_shader(id<MTLFunction> fn, const uint8_t sourceHash[32], uint32_t reflFlags, uint32_t fetches, uint64_t textures) {
+    NMV2Function *f = (NMV2Function *)fn;
+    if (sourceHash) memcpy(f->_sourceHash, sourceHash, 32);
+    f->_reflFlags = reflFlags;
+    f->_fbFetchMask = fetches;
+    f->_usedTexSlotMaskLo = textures;
+    f->_fsOutputConstMask |= 1u;  // nothing is compiled here, so no register says that color 0 is written
+}
+#if NM_V2_HOST_TEST
+extern "C" int32_t nm_v2_batch_test_split_pass(NmV2CommandBatch *batch);
+extern "C" BOOL nm_v2_host_test_split_pass(id<MTLRenderCommandEncoder> enc) {
+    NMV2RenderCommandEncoder *e = (NMV2RenderCommandEncoder *)enc;
+    if (e->_pendingIndexedDrawCount > 0u && ![e _flushPendingIndexedDraws]) return NO;
+    // A new pass knows nothing of the state of the one before.
+    e->_pipelineStateDirty = e->_viewportScissorDirty = e->_vertexBuffersDirty = e->_vsBindlessDirty = e->_fsBindlessDirty = YES;
+    e->_depthStencilDirty = e->_depthBiasDirty = e->_blendColorDirty = YES;
+    e->_vsDirtyBufMask = e->_fsDirtyBufMask = ~0u;
+    return nm_v2_batch_test_split_pass(e->_cmdBuf->_batch) == NM_V2_OK;
+}
+#endif
+extern "C" uint32_t nm_v2_host_test_drop_mode(void) { return nm_v2_drop_mode(); }
+extern "C" uint64_t nm_v2_host_test_watched(id<MTLDevice> device) { return nm_v2_watch_count(nm_v2_state(device)->_dev); }
+extern "C" BOOL nm_v2_host_test_has_twin(id<MTLTexture> tex) { return nm_v2_twin_of(nm_v2_as_texture(tex)) != nil; }
+extern "C" BOOL nm_v2_host_test_waited(id<MTLCommandBuffer> cb) { return ((NMV2CommandBuffer *)cb)->_hasDirectCaptureWrite; }
+
 extern "C" uint16_t nm_v2_host_test_texture_layout(id<MTLTexture> tex) {
     return [(id)tex isKindOfClass:[NMV2Texture class]] ? ((NMV2Texture *)tex)->_layout : 0u;
 }
@@ -47953,27 +51055,44 @@ extern "C" BOOL nm_v2_host_test_touch_air_compiler(id<MTLDevice> device) {
     NMV2DeviceState *st = nm_v2_state(device);
     if (!st) return NO;
 #if NM_V2_HAS_AIR_COMPILER
-    BOOL alive = NO;
-    BOOL needArmTeardown = NO;
-    NMV2_AIR_COMPILER_LOCK(st) {
-        if (!st->_airCompiler) {
-            const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
-            (void)nm_air_compiler_create(airChipId, &st->_airCompiler);
-        }
-        if (st->_airCompiler) {
-            st->_airCompilerLastUseNs = nm_v2_uptime_ns();
-            if (!st->_airCompilerTeardownPending) {
-                st->_airCompilerTeardownPending = YES;
-                needArmTeardown = YES;
-            }
-            alive = YES;
-        }
-    }
-    if (needArmTeardown) {
-        [st _armAirCompilerTeardownWithDelayNs:nm_v2_air_compiler_idle_teardown_ns()];
-    }
-    return alive;
+    std::shared_ptr<NmAirCompiler> comp = [st _acquireAirCompiler];
+    if (!comp) return NO;
+    [st _releaseAirCompiler:std::move(comp)];
+    return YES;
 #else
+    return NO;
+#endif
+}
+
+extern "C" void nm_v2_host_test_dispatch_async_compile(dispatch_block_t block) {
+    nm_v2_dispatch_async_compile(block);
+}
+
+extern "C" uint32_t nm_v2_host_test_air_compiler_active_count(id<MTLDevice> device) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    if (!st) return 0u;
+#if NM_V2_HAS_AIR_COMPILER
+    uint32_t cnt = 0u;
+    NMV2_AIR_COMPILER_LOCK(st) {
+        cnt = st->_airCompilerActiveCompiles;
+    }
+    return cnt;
+#else
+    return 0u;
+#endif
+}
+
+extern "C" BOOL nm_v2_host_test_with_air_compiler_lease(id<MTLDevice> device, void (^body)(void)) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    if (!st) return NO;
+#if NM_V2_HAS_AIR_COMPILER
+    std::shared_ptr<NmAirCompiler> comp = [st _acquireAirCompiler];
+    if (!comp) return NO;
+    if (body) body();
+    [st _releaseAirCompiler:std::move(comp)];
+    return YES;
+#else
+    (void)body;
     return NO;
 #endif
 }

@@ -34,6 +34,20 @@ bool fast_sync_disabled() {
     return sDisabled;
 }
 
+// gen8 has no double threadsize (Mesa a8xx_base supports_double_threadsize = false): shaders compile for 64 fibers, but
+// the compute registers must still say THREAD128 (Mesa tu_shader.cc tu6_emit_xs<COMPUTE>, tu6_emit_cs_config).
+// NATIVE_METAL_A810_CS_THREAD64=1 programs the compiled size, as before.
+enum a6xx_threadsize cs_reg_threadsize(bool compiled128) {
+    if constexpr (IbWriter::kGen8) {
+        static const bool compiled = []() {
+            const char *e = std::getenv("NATIVE_METAL_A810_CS_THREAD64");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        if (!compiled) return THREAD128;
+    }
+    return compiled128 ? THREAD128 : THREAD64;
+}
+
 bool fast_submit_end_disabled() {
     static const bool sDisabled = []() {
         const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SUBMIT_END");
@@ -1572,6 +1586,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         (!sDisableHazardSpFastSync && !is_explicit_untracked &&
          (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) == 0u);
     const bool heap_ok_for_sp = is_a750() ? !dirty_ccu_or_blit : ccu_ok_for_sp;
+    const bool tex_ccu_ok_for_sp = is_a750() ? !dirty_ccu_or_blit : ccu_ok_for_sp;
     const bool cs_to_cs_buf =
         fast_sync &&
         sp_buffer_stages &&
@@ -1583,9 +1598,9 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
            (((resource_hints & 8u) != 0u) &&
             heap_ok_for_sp && (!dirty_non_buf || allow_a740_ubwc_uche)) ||
            (((resource_hints & 16u) != 0u) && !dirty_non_buf))) ||
-         (!sDisableCsTexUche && !is_a750() &&
-          ((((resource_hints & 1u) != 0u) && ((resource_hints & 8u) == 0u) && ccu_ok_for_sp) ||
-           (heap_ok_for_sp && ((resource_hints & 8u) != 0u)))));
+         (!sDisableCsTexUche &&
+          ((((resource_hints & 1u) != 0u) && ((resource_hints & 8u) == 0u) && tex_ccu_ok_for_sp) ||
+           (!is_a750() && heap_ok_for_sp && ((resource_hints & 8u) != 0u)))));
     if (cs_to_cs_buf) {
         if (log_fast_sync_enabled()) {
             record_fs_hist(src_stages, dst_stages, resource_hints, dirty_domains_, false, false, true);
@@ -2962,7 +2977,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
     }
-    const enum a6xx_threadsize ts = state.thread128 ? THREAD128 : THREAD64;
+    const enum a6xx_threadsize ts = cs_reg_threadsize(state.thread128);
     enum a6xx_const_ram_mode ram_mode = CONSTLEN_128;
     if (state.constlen_vec4s > 256) {
         ram_mode = CONSTLEN_512;
@@ -3116,7 +3131,7 @@ NmEmitStatus IbWriter::sync_compute_threadsize(bool thread128, uint32_t wg_tile_
     compute_state_.thread128 = thread128;
     compute_state_.wg_tile_height = want_h;
     compute_state_.wg_rast_z_first = want_z_first;
-    const enum a6xx_threadsize ts = compute_state_.thread128 ? THREAD128 : THREAD64;
+    const enum a6xx_threadsize ts = cs_reg_threadsize(compute_state_.thread128);
     const auto cs_cntl_0 = A6XX_SP_CS_CNTL_0(
         .threadmode = MULTI,
         .halfregfootprint = compute_state_.half_regs,

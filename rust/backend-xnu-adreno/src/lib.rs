@@ -163,6 +163,19 @@ pub enum XnuAdrenoError {
     TooManyIbs(usize),
 }
 
+/// The kernel's answer to [`XnuAdrenoBackend::scan_twin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanAnswer {
+    /// The display takes the compressed buffer; for a message that only reports, it was understood.
+    Show,
+    /// Keep the IOSurface current; ask again with the next frame.
+    NotNow,
+    /// Keep the IOSurface current and do not ask again.
+    Never,
+}
+/// `SetMetadata`'s tag for [`XnuAdrenoBackend::scan_twin`]: "SCAN".
+pub const SCAN_TWIN_TAG: u32 = 0x5343_414e;
+
 #[derive(Debug)]
 struct XnuBo {
     token: NmResourceToken,
@@ -487,6 +500,13 @@ fn arm64_release_store_barrier() {
     }
 }
 
+#[inline]
+pub fn clean_dcache_range_unlocked(ptr: usize, len: usize) {
+    if ptr != 0 && len > 0 {
+        arm64_clean_dcache_range(ptr as *const u8, len);
+    }
+}
+
 pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     transport: T,
     params: NativeAdrenoAbiParams,
@@ -726,12 +746,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     /// R16-1: Clean only the cache lines covering `[byte_offset, byte_offset + byte_len)`
     /// (clamped to `[0, bo.size_bytes]`) for a CPU-modified BO (e.g., `didModifyRange:` on a
     /// 16 MiB Sodium Managed NoCopy VBO modifying 4 KiB -> 64 `dc cvac` instead of 262,144!).
-    pub fn make_gpu_visible_range(
-        &mut self,
+    pub fn prepare_gpu_visible_range(
+        &self,
         token: NmResourceToken,
         byte_offset: u64,
         byte_len: u64,
-    ) -> Result<(), XnuAdrenoError> {
+    ) -> Result<Option<(usize, usize)>, XnuAdrenoError> {
         let bo = self
             .bos
             .get(&token.id)
@@ -749,13 +769,32 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             if let Some(ptr) = bo.cpu_ptr {
                 if byte_offset < bo.size_bytes && byte_len > 0 {
                     let avail = bo.size_bytes - byte_offset;
-                    let clean_len = byte_len.min(avail);
-                    let clean_ptr = unsafe { ptr.add(byte_offset as usize) };
-                    arm64_clean_dcache_range(clean_ptr, clean_len as usize);
-                    self.cpu_clean_count += 1;
-                    self.cpu_clean_bytes = self.cpu_clean_bytes.saturating_add(clean_len);
+                    let clean_len = byte_len.min(avail) as usize;
+                    let clean_ptr = unsafe { ptr.add(byte_offset as usize) } as usize;
+                    return Ok(Some((clean_ptr, clean_len)));
                 }
             }
+        }
+        Ok(None)
+    }
+
+    #[inline]
+    pub fn record_cpu_clean(&mut self, len: usize) {
+        if len > 0 {
+            self.cpu_clean_count += 1;
+            self.cpu_clean_bytes = self.cpu_clean_bytes.saturating_add(len as u64);
+        }
+    }
+
+    pub fn make_gpu_visible_range(
+        &mut self,
+        token: NmResourceToken,
+        byte_offset: u64,
+        byte_len: u64,
+    ) -> Result<(), XnuAdrenoError> {
+        if let Some((ptr, len)) = self.prepare_gpu_visible_range(token, byte_offset, byte_len)? {
+            clean_dcache_range_unlocked(ptr, len);
+            self.record_cpu_clean(len);
         }
         Ok(())
     }
@@ -1021,6 +1060,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             self.purge_ib_pool();
         }
         Ok(pressure)
+    }
+
+    pub fn query_dpu_ubwc_scanout_mode(&mut self) -> Result<u32, XnuAdrenoError> {
+        let mut p = NativeAdrenoAbiParams::default();
+        self.transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut p))?;
+        self.params = p;
+        let mode = (p.flags >> params_flags::DPU_UBWC_MODE_SHIFT) & params_flags::DPU_UBWC_MODE_MASK;
+        Ok(if mode <= 2 { mode } else { 0 })
     }
 
     pub fn pooled_ib_count(&self) -> usize {
@@ -2124,13 +2171,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             }
         }
         let want_gpu_ro = (req.visibility.gpu_access_mask & map_perm::WRITE) == 0;
-        let allow_coherent_iosurface = req.kind
-            == native_metal_schema::ResourceKind::ExternalIoSurface as u16
-            && self.import_rw_coherent_supported();
+        let is_iosurface_import =
+            req.kind == native_metal_schema::ResourceKind::ExternalIoSurface as u16;
         let want_rw_coherent_import = !want_gpu_ro
             && self.owned_is_coherent()
             && (req.kind == native_metal_schema::ResourceKind::Buffer as u16
-                || allow_coherent_iosurface);
+                || (is_iosurface_import && self.import_rw_coherent_supported()));
         Ok(PreparedHostImport {
             req: *req,
             host_addr,
@@ -2141,7 +2187,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             owned_is_coherent: self.owned_is_coherent(),
             want_gpu_ro,
             want_rw_coherent_import,
-            import_uncached_probe: self.import_uncached_probe_supported(),
+            import_uncached_probe: is_iosurface_import && self.import_uncached_probe_supported(),
             base_vis_flags: imp_flags,
             import_ubwc_layout,
         })
@@ -2588,6 +2634,54 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             Some(comp_tok),
             [pixel_offset, pixel_pitch, flag_pitch, total_bytes],
         )
+    }
+
+    /// Direct scanout of a compressed screen buffer (asteroids, `SetMetadata` tagged `SCAN`): tells the kernel that the
+    /// frames of the imported IOSurface `surface` are in this process's own compressed buffer `twin`, and whether the
+    /// IOSurface itself is current as well. `Show` means the display will read `twin`, so nothing has to be copied to the
+    /// IOSurface. Without a surface it only asks whether the kernel has the feature.
+    pub fn scan_twin(
+        &mut self,
+        surface: Option<NmResourceToken>,
+        twin: Option<NmResourceToken>,
+        flags: u32,
+        layout: [u32; 6],
+    ) -> ScanAnswer {
+        let mut req = NativeAdrenoAbiMetadata {
+            handle: 0,
+            bytes: 0,
+            reserved: SCAN_TWIN_TAG,
+            text: [0; NATIVE_ADRENO_ABI_METADATA_BYTES],
+        };
+        if let Some(token) = surface {
+            let Some(bo) = self.bos.get(&token.id).filter(|b| b.token == token && b.is_imported) else {
+                return ScanAnswer::Never;
+            };
+            req.handle = bo.handle;
+            let mut twin_handle = 0u64;
+            if let Some(token) = twin {
+                let Some(bo) = self.bos.get(&token.id).filter(|b| b.token == token && !b.is_imported) else {
+                    return ScanAnswer::Never;
+                };
+                if u64::from(layout[3]) > bo.size_bytes {
+                    return ScanAnswer::Never;
+                }
+                twin_handle = bo.handle;
+            }
+            let words = [
+                1, flags, twin_handle as u32, (twin_handle >> 32) as u32,
+                layout[0], layout[1], layout[2], layout[3], layout[4], layout[5],
+            ];
+            for (at, word) in req.text.chunks_exact_mut(4).zip(words) {
+                at.copy_from_slice(&word.to_le_bytes());
+            }
+            req.bytes = (words.len() * 4) as u32;
+        }
+        match self.transport.call_tunnel(method::SET_METADATA, as_bytes(&req), &mut []) {
+            Ok(_) => ScanAnswer::Show,
+            Err(XnuAdrenoError::IoKitError { status, .. }) if status as u32 == 0xe000_02d8 => ScanAnswer::NotNow,
+            Err(_) => ScanAnswer::Never, // an older kernel, or one without the boot argument
+        }
     }
 
     /// Identify an IOSurface before a Metal root exists. The display needs
@@ -5464,14 +5558,13 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         // `IMPORT_RW_COHERENT` (eliminating per-frame 6-20 MiB kernel `dc civac` on client
         // drawables while keeping WindowServer / DPU scanout and WC surfaces non-coherent
         // with automatic `K_IORETURN_BAD_ARGUMENT` fallback to `writeback=0, shareability=2`).
-        let allow_coherent_iosurface = req.kind
-            == native_metal_schema::ResourceKind::ExternalIoSurface as u16
-            && self.import_rw_coherent_supported();
+        let is_iosurface_import =
+            req.kind == native_metal_schema::ResourceKind::ExternalIoSurface as u16;
         let want_rw_coherent_import = is_imported
             && !want_gpu_ro
             && self.owned_is_coherent()
             && (req.kind == native_metal_schema::ResourceKind::Buffer as u16
-                || allow_coherent_iosurface);
+                || (is_iosurface_import && self.import_rw_coherent_supported()));
         let owned_coherent_req = !is_imported && coherency == CoherencyMode::OwnedCoherent;
         let writeback = u32::from(owned_coherent_req || want_rw_coherent_import);
         let shareability = if writeback != 0 {
@@ -5484,8 +5577,10 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         } else {
             map_perm::READ | map_perm::WRITE
         };
-        let probe_uncached_first =
-            is_imported && !want_gpu_ro && !want_rw_coherent_import && self.import_uncached_probe_supported();
+        let probe_uncached_first = is_iosurface_import
+            && !want_gpu_ro
+            && !want_rw_coherent_import
+            && self.import_uncached_probe_supported();
         let mut map_req = NativeAdrenoAbiBoMap {
             handle,
             iova,
@@ -5534,7 +5629,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
             effective_rw_coherent_import = false;
             map_req.writeback = 0;
             map_req.shareability = map_perm::SHARE_OUTER;
-            if self.import_uncached_probe_supported() {
+            if is_iosurface_import && self.import_uncached_probe_supported() {
                 map_req.reserved = map_flag::REQUIRE_UNCACHED;
                 map_res = self
                     .transport
@@ -5576,7 +5671,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
             map_req.permissions = mapped_permissions;
             map_req.writeback = 0;
             map_req.shareability = map_perm::SHARE_OUTER;
-            if self.import_uncached_probe_supported() {
+            if is_iosurface_import && self.import_uncached_probe_supported() {
                 map_req.reserved = map_flag::REQUIRE_UNCACHED;
                 map_res = self
                     .transport
@@ -5868,6 +5963,63 @@ mod tests {
     use super::*;
     use crate::transport::MockXnuTransport;
     use native_metal_schema::{ImageLayout, PixelFormat, ResourceKind, ADRENO740_CHIP_ID};
+
+    #[test]
+    fn scan_twin_names_both_buffers_and_maps_the_answers() {
+        let mut b = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        let req = ResourceAllocRequest {
+            kind: ResourceKind::Buffer as u16,
+            size_bytes: 1 << 20,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: 1 << 20,
+            height: 1,
+            stride_bytes: 1 << 20,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: None,
+        };
+        let own = b.allocate_or_import(&req).unwrap().token;
+        #[repr(align(4096))]
+        struct Page([u8; 4096]);
+        let mut page = Box::new(Page([0u8; 4096]));
+        let screen = b
+            .allocate_or_import(&ResourceAllocRequest {
+                kind: ResourceKind::ExternalIoSurface as u16,
+                size_bytes: 4096,
+                width: 4096,
+                stride_bytes: 4096,
+                external_handle: Some(page.0.as_mut_ptr() as u64),
+                ..req
+            })
+            .unwrap()
+            .token;
+        let layout = [0x13000, 4352, 128, 1 << 20, 1080, 2392];
+        b.transport_mut().scan_status = None; // a kernel without the message
+        assert_eq!(b.scan_twin(None, None, 0, [0; 6]), ScanAnswer::Never);
+        b.transport_mut().scan_status = Some(0);
+        assert_eq!(b.scan_twin(None, None, 0, [0; 6]), ScanAnswer::Show);
+        assert_eq!(b.scan_twin(Some(screen), Some(own), 0, layout), ScanAnswer::Show);
+        let sent = b.transport().scan_sent.clone();
+        assert_ne!(sent.0, 0);
+        assert_eq!(sent.1[0], 1);
+        assert_ne!(sent.1[2], 0);
+        assert_ne!(u64::from(sent.1[2]), sent.0);
+        assert_eq!(&sent.1[4..10], &layout);
+        b.transport_mut().scan_status = Some(0xe000_02d8u32 as i32);
+        assert_eq!(b.scan_twin(Some(screen), Some(own), 0, layout), ScanAnswer::NotNow);
+        b.transport_mut().scan_status = Some(0xe000_02c7u32 as i32);
+        assert_eq!(b.scan_twin(Some(screen), Some(own), 0, layout), ScanAnswer::Never);
+        // Never sent: the buffers the wrong way round, or a picture larger than its buffer.
+        b.transport_mut().scan_status = Some(0);
+        assert_eq!(b.scan_twin(Some(own), Some(screen), 0, layout), ScanAnswer::Never);
+        assert_eq!(b.scan_twin(Some(screen), Some(own), 0, [0, 0, 0, (1 << 20) + 1, 0, 0]), ScanAnswer::Never);
+    }
 
     #[test]
     fn dpu_anchor_never_maps_and_releases_failed_queries() {

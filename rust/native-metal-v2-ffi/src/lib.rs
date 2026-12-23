@@ -1315,6 +1315,8 @@ pub struct NmV2Device {
     gpu_dirty_filter: Arc<AtomicBloom128K>,
     view_alias_filter: Arc<AtomicBloom128K>,
     batch_write_filter: Arc<AtomicBloom128K>,
+    /// Exact for the living buffers, see `metal_plan::WriteWatch`. Only after `nm_v2_device_watch_writes`.
+    write_watch: std::sync::OnceLock<Arc<metal_plan::WriteWatch>>,
     imported_token_filter: Arc<AtomicBloom128K>,
     /// Leaf mirror of `view_to_root` (`view_id -> root_id`); lock order `inner -> batch.plan -> view_root_mirror`.
     view_root_mirror: Arc<RwLock<metal_plan::FxHashMap<u64, u64>>>,
@@ -1567,7 +1569,20 @@ impl NmV2Device {
                     let _ = sub_va;
                     g.view_to_root.insert(sub_tok.id, root_tok);
                     if g.backend.is_imported_id(root_tok.id) {
-                        g.imported_view_ids.insert(sub_tok.id);
+                        let needs_maint = g
+                            .registry
+                            .get_live(root_tok)
+                            .ok()
+                            .map_or(true, |m| {
+                                (m.descriptor.visibility.capability_flags
+                                    & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
+                                    != 0
+                                    || m.descriptor.visibility.coherency_mode
+                                        == native_metal_schema::CoherencyMode::HostImportExplicitMaint as u32
+                            });
+                        if needs_maint {
+                            g.imported_view_ids.insert(sub_tok.id);
+                        }
                     }
                 }
                 PendingHeapOp::MakeAliasable(tok) => {
@@ -1826,6 +1841,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         gpu_dirty_filter: Arc::clone(&gpu_dirty_filter),
         view_alias_filter: Arc::clone(&view_alias_filter),
         batch_write_filter: Arc::clone(&batch_write_filter),
+        write_watch: std::sync::OnceLock::new(),
         imported_token_filter: Arc::clone(&imported_token_filter),
         view_root_mirror: Arc::clone(&view_root_mirror),
         heap_meta_mirror: Arc::clone(&heap_meta_mirror),
@@ -2563,6 +2579,27 @@ pub extern "C" fn nm_v2_device_fence_state(
     })
 }
 
+/// Lock-free read of the kernel RO shared status page `flags` word (`status_page::FLAG_*`),
+/// returning `0` when the status page is unavailable.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_status_flags(dev: *mut NmV2Device) -> u32 {
+    if dev.is_null() {
+        return 0;
+    }
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+    {
+        let d = unsafe { &*dev };
+        if let Some(sp_ptr) = d.status_page_ptr {
+            if let Some((flags, _, _, _)) =
+                XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
+            {
+                return flags;
+            }
+        }
+    }
+    0
+}
+
 /// Queries `Adreno740` kernel `NativeAdrenoParamsMemoryPressure`; if set, purges backend IB BO
 /// caches immediately and sets `*out_under_pressure = 1` so ObjC++ can trim its pools too.
 #[unsafe(no_mangle)]
@@ -2598,6 +2635,23 @@ pub extern "C" fn nm_v2_device_trim_on_pressure(
             Err(_) => NM_V2_ERR_BACKEND,
         }
     })
+}
+
+/// Queries DPU UBWC 4.0 scanout mode (0=unset/off, 1=apps, 2=all) via `NativeAdreno` IOKit
+/// `QUERY` (`params_flags` bits 10..11), avoiding `sysctl-read` sandbox denials on iOS.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_dpu_ubwc_scanout_mode(dev: *mut NmV2Device) -> i32 {
+    if dev.is_null() {
+        return 0;
+    }
+    let d = unsafe { &*dev };
+    let Ok(mut g) = d.inner.lock() else {
+        return 0;
+    };
+    match g.backend.query_dpu_ubwc_scanout_mode() {
+        Ok(mode) if mode <= 2 => mode as i32,
+        _ => 0,
+    }
 }
 
 fn resource_alloc_impl(
@@ -3476,10 +3530,16 @@ fn resource_create_view_impl(
         .unwrap_or(core::ptr::null_mut());
 
     let seq = d.next_view_seq.fetch_add(1, Ordering::Relaxed);
+    // Preserve `ExternalIoSurface` kind on views descended from an IOSurface root (e.g.
+    // `newTextureViewWithPixelFormat:` sRGB/swizzle views) so `metal-plan`'s cache sync
+    // never misclassifies them as non-IOSurface `StorageModeShared` host buffers and
+    // forces 100+ MiB redundant per-CB CPU `dc cvac` cleans.
     let view_tok = NmResourceToken {
         id: VIEW_TOKEN_TAG | seq,
         generation: parent_desc.token.generation,
-        kind: if view_kind == 0 {
+        kind: if root_tok.kind == ResourceKind::ExternalIoSurface as u16 {
+            ResourceKind::ExternalIoSurface as u16
+        } else if view_kind == 0 {
             ResourceKind::Texture2D as u16
         } else {
             view_kind
@@ -3531,7 +3591,14 @@ fn resource_create_view_impl(
     d.view_alias_filter.insert(view_tok.id);
     d.view_alias_filter.insert(root_tok.id);
     if g.backend.is_imported_id(root_tok.id) {
-        g.imported_view_ids.insert(view_tok.id);
+        let needs_maint = (parent_desc.visibility.capability_flags
+            & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
+            != 0
+            || parent_desc.visibility.coherency_mode
+                == native_metal_schema::CoherencyMode::HostImportExplicitMaint as u32;
+        if needs_maint {
+            g.imported_view_ids.insert(view_tok.id);
+        }
         d.imported_token_filter.insert(view_tok.id);
     }
     if let Some(&parent_samples) = g.tiled_sample_counts.get(&parent_desc.token.id) {
@@ -4536,6 +4603,50 @@ pub extern "C" fn nm_v2_resource_pair_ubwc_companion(
     })
 }
 
+/// Direct scanout of a compressed screen buffer (`XnuAdrenoBackend::scan_twin`): `screen_*` is the imported IOSurface,
+/// `twin_*` this process's compressed buffer with its frames. `flags` bit 0: the IOSurface is current too; bit 1: forget
+/// the pair. `layout`: pixel offset, pixel pitch, flag pitch, bytes, width, height. With `screen_id` 0 it only asks for the
+/// feature. Returns 1 when the display shows the compressed buffer (or the message was understood), 0 to keep the IOSurface
+/// current and ask again, -1 (or another error) to keep it current for good.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_scan_twin(
+    dev: *mut NmV2Device,
+    screen_id: u64,
+    screen_gen: u32,
+    screen_kind: u16,
+    screen_flags: u16,
+    twin_id: u64,
+    twin_gen: u32,
+    twin_kind: u16,
+    twin_flags: u16,
+    flags: u32,
+    layout: *const u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || (screen_id != 0 && layout.is_null()) {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let answer = if screen_id == 0 {
+            g.backend.scan_twin(None, None, 0, [0; 6])
+        } else {
+            let screen = g.root_bo_token(token_from_raw(screen_id, screen_gen, screen_kind, screen_flags));
+            let twin = (twin_id != 0).then(|| g.root_bo_token(token_from_raw(twin_id, twin_gen, twin_kind, twin_flags)));
+            let layout = unsafe { *(layout as *const [u32; 6]) };
+            g.backend.scan_twin(Some(screen), twin, flags, layout)
+        };
+        match answer {
+            backend_xnu_adreno::ScanAnswer::Show => 1,
+            backend_xnu_adreno::ScanAnswer::NotNow => 0,
+            backend_xnu_adreno::ScanAnswer::Never => NM_V2_ERR_INVALID_ARG,
+        }
+    })
+}
+
 /// 0-trap reuse gate for `nm04a` bounded `64K..2M` owned BO pool:
 /// Polls the coherent status page to retire completed batches, then sets `*out_reusable = 1`
 /// strictly iff `token` is a live non-view owned BO on the current `address_space_generation`
@@ -5170,6 +5281,87 @@ pub extern "C" fn nm_v2_batch_op_count(batch: *const NmV2CommandBatch) -> u32 {
     }
 }
 
+/// Names the draw recorded last: `*pass` is its render pass, and the number goes to `nm_v2_batch_remove_draws`. -1: there is none.
+/// # Safety
+/// `batch` and `pass` are valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_batch_mark_draw(batch: *mut NmV2CommandBatch, pass: *mut u32) -> i32 {
+    if batch.is_null() || pass.is_null() {
+        return -1;
+    }
+    let b = unsafe { &*batch };
+    let Ok(mut p) = b.plan.lock() else {
+        return -1;
+    };
+    match p.mark_last_draw() {
+        Some((number, pass_id)) if number <= i32::MAX as u32 => {
+            unsafe { *pass = pass_id };
+            number as i32
+        }
+        _ => -1,
+    }
+}
+
+/// Takes the draws with these numbers out of the batch and forgets all numbers. All of them or, on an error, none.
+/// # Safety
+/// `numbers` has `count` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_batch_remove_draws(batch: *mut NmV2CommandBatch, numbers: *const u32, count: u32) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || numbers.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.remove_marked_draws(unsafe { core::slice::from_raw_parts(numbers, count as usize) }) {
+            Some(_) => NM_V2_OK,
+            None => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+/// Passes since the last call that were not joined only because the draws taken out still count.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_take_removed_draw_flips() -> u64 {
+    metal_plan::REMOVED_DRAW_FLIPS.swap(0, core::sync::atomic::Ordering::Relaxed)
+}
+
+/// The last commit as the PM4 emitter would get it (the mock emits nothing), its address space generation and the chip.
+#[cfg(feature = "host-mock")]
+static LAST_BATCH: Mutex<(Vec<u8>, [u64; 2])> = Mutex::new((Vec::new(), [0; 2]));
+
+/// The length of the last commit's batch, and up to `room` bytes of it. `about`: generation, chip.
+/// # Safety
+/// `to` has `room` bytes, `about` two entries.
+#[cfg(feature = "host-mock")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_test_last_batch(to: *mut u8, room: usize, about: *mut u64) -> usize {
+    let Ok(last) = LAST_BATCH.lock() else {
+        return 0;
+    };
+    unsafe {
+        core::ptr::copy_nonoverlapping(last.1.as_ptr(), about, 2);
+        if room > 0 {
+            core::ptr::copy_nonoverlapping(last.0.as_ptr(), to, last.0.len().min(room));
+        }
+    }
+    last.0.len()
+}
+
+#[cfg(feature = "host-mock")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_test_split_pass(batch: *mut NmV2CommandBatch) -> i32 {
+    guard_ffi(|| match unsafe { &*batch }.plan.lock() {
+        Ok(mut p) => match p.split_active_pass() {
+            Ok(_) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        },
+        Err(_) => NM_V2_ERR_PLAN,
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_batch_merge_from(
     dst: *mut NmV2CommandBatch,
@@ -5260,6 +5452,22 @@ pub extern "C" fn nm_v2_batch_blit_copy_buffer(
     })
 }
 
+/// `end` 0: what is recorded from now on runs before the open render pass (or here, if none is open), until `end` 1.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_aside(batch: *mut NmV2CommandBatch, end: u32) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let r = if end != 0 { p.end_aside() } else { p.begin_aside() };
+        if r.is_ok() { NM_V2_OK } else { NM_V2_ERR_INVALID_ARG }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_batch_blit_copy_buffer_before_active_pass(
     batch: *mut NmV2CommandBatch,
@@ -5321,6 +5529,40 @@ pub extern "C" fn nm_v2_batch_blit_copy_texture(
             token_from_raw(dst_id, dst_gen, dst_kind, dst_flags),
             width,
             height,
+        );
+        NM_V2_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_blit_copy_texture_rotated(
+    batch: *mut NmV2CommandBatch,
+    src_id: u64,
+    src_gen: u32,
+    src_kind: u16,
+    src_flags: u16,
+    dst_id: u64,
+    dst_gen: u32,
+    dst_kind: u16,
+    dst_flags: u16,
+    width: u32,
+    height: u32,
+    rot_mode: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || src_id == 0 || dst_id == 0 || rot_mode > 3 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        p.blit_copy_texture_rotated(
+            token_from_raw(src_id, src_gen, src_kind, src_flags),
+            token_from_raw(dst_id, dst_gen, dst_kind, dst_flags),
+            width,
+            height,
+            rot_mode as u8,
         );
         NM_V2_OK
     })
@@ -7251,6 +7493,76 @@ pub extern "C" fn nm_v2_token_never_gpu_written(dev: *mut NmV2Device, token_id: 
     }
 }
 
+/// From now on `dev` keeps an exact list of the buffers given to `nm_v2_watch_begin`. For the render server.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_watch_writes(dev: *mut NmV2Device) {
+    if dev.is_null() {
+        return;
+    }
+    let d = unsafe { &*dev };
+    let watch = d.write_watch.get_or_init(Default::default);
+    // What makes `nm_v2_token_never_gpu_written` say no, except that a view counts from now on and not from before.
+    d.gpu_dirty_filter.set_watch(Arc::clone(watch), false);
+    d.batch_write_filter.set_watch(Arc::clone(watch), false);
+    d.view_alias_filter.set_watch(Arc::clone(watch), true);
+}
+
+/// A buffer was made with this token of its own. Returns a flag, null without a list: not 0 as soon as a batch writes the token, or a view
+/// of it is made (then all ones, for good). `nm_v2_watch_is_over` tells what it means. It may be read until `nm_v2_watch_end`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_watch_begin(dev: *mut NmV2Device, token_id: u64) -> *const u64 {
+    if dev.is_null() || token_id == 0 {
+        return core::ptr::null();
+    }
+    unsafe { &*dev }.write_watch.get().map_or(core::ptr::null(), |w| w.begin(token_id).cast())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_watch_end(dev: *mut NmV2Device, token_id: u64) {
+    if !dev.is_null() {
+        if let Some(w) = unsafe { &*dev }.write_watch.get() {
+            w.end(token_id);
+        }
+    }
+}
+
+fn watch_of<'a>(dev: *mut NmV2Device) -> Option<&'a Arc<metal_plan::WriteWatch>> {
+    if dev.is_null() { None } else { unsafe { &*dev }.write_watch.get() }
+}
+
+/// The job that is being encoded writes this token in a way no batch tells of (or will tell of only later).
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_watch_note(dev: *mut NmV2Device, token_id: u64) {
+    if let Some(w) = watch_of(dev) {
+        w.note(token_id);
+    }
+}
+
+/// A command buffer was made; 0 without a list. The number goes to `nm_v2_watch_job_done` when all of it is done, or if it never runs.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_watch_job_made(dev: *mut NmV2Device) -> u64 {
+    watch_of(dev).map_or(0, |w| w.job_made())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_watch_job_done(dev: *mut NmV2Device, number: u64) {
+    if let Some(w) = watch_of(dev) {
+        w.job_done(number);
+    }
+}
+
+/// 1: every command buffer that can have made the writes in this value of a flag is done.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_watch_is_over(dev: *mut NmV2Device, written: u64) -> u32 {
+    watch_of(dev).map_or(0, |w| u32::from(w.is_over(written)))
+}
+
+/// How many buffers are in the list.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_watch_count(dev: *mut NmV2Device) -> u64 {
+    if dev.is_null() { 0 } else { unsafe { &*dev }.write_watch.get().map_or(0, |w| w.len() as u64) }
+}
+
 /// Same as `nm_v2_token_never_gpu_written`, ignoring `view_alias_filter` across `token_ids`.
 /// ONLY sound for provably disjoint `_smallSlab` slices plus the complete set of their own child
 /// texture view tokens (backing slab BO is never directly GPU-written and reuse is fence-gated).
@@ -8490,6 +8802,70 @@ pub extern "C" fn nm_v2_batch_write_timestamp(
             return NM_V2_ERR_FAULT;
         };
         p.write_timestamp(token_from_raw(dst_id, dst_gen, dst_kind, dst_flags), dst_offset);
+        NM_V2_OK
+    })
+}
+
+/// The same, and the GPU's core clock cycles (CP counter 0, which the kernel sets to count always) at
+/// `dst_offset + cycles_delta`. Adreno 8xx only; elsewhere the second value is not written.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_write_timestamp_and_cycles(
+    batch: *mut NmV2CommandBatch,
+    dst_id: u64,
+    dst_gen: u32,
+    dst_kind: u16,
+    dst_flags: u16,
+    dst_offset: u64,
+    cycles_delta: u64,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || dst_id == 0 || (dst_offset & 7) != 0 || cycles_delta < 8 || (cycles_delta & 7) != 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        p.write_timestamp_and_cycles(
+            token_from_raw(dst_id, dst_gen, dst_kind, dst_flags),
+            dst_offset,
+            cycles_delta,
+        );
+        NM_V2_OK
+    })
+}
+
+/// The same, and the samples drawn so far at `samples_offset`, or 16 bytes further with `end`. The GPU wants these in pairs.
+/// Adreno 8xx only.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_write_timestamp_and_samples(
+    batch: *mut NmV2CommandBatch,
+    dst_id: u64,
+    dst_gen: u32,
+    dst_kind: u16,
+    dst_flags: u16,
+    dst_offset: u64,
+    cycles_delta: u64,
+    samples_offset: u64,
+    end: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || dst_id == 0 || (dst_offset & 7) != 0 || cycles_delta < 8 || (cycles_delta & 7) != 0
+            || samples_offset == 0 || (samples_offset & 31) != 0
+        {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        p.write_timestamp_and_samples(
+            token_from_raw(dst_id, dst_gen, dst_kind, dst_flags),
+            dst_offset,
+            cycles_delta,
+            samples_offset | u64::from(end != 0),
+        );
         NM_V2_OK
     })
 }
@@ -11458,6 +11834,12 @@ fn batch_commit_impl(
             recycled_vecs: None,
             deferred_cache_prep: Vec::new(),
         };
+        let prof_p1a_us = if prof_ts_va != 0 {
+            prof_t_plan.map_or(0u64, |t| t.elapsed().as_micros() as u64)
+        } else {
+            0u64
+        };
+        let prof_t_p1b = if prof_ts_va != 0 { Some(std::time::Instant::now()) } else { None };
         // Phase 1b (UNLOCKED): Run `prepare_batch_impl` strictly against `resolved_meta` with NO
         // `d.inner` lock held (falling back to locked live registry only if an un-leased token
         // triggers `PlanError::NeedsLiveRegistry`).
@@ -11566,6 +11948,12 @@ fn batch_commit_impl(
             build_nm_pm4_oq_config(oq_scratch),
         );
 
+        let prof_p1b_us = if prof_ts_va != 0 {
+            prof_t_p1b.map_or(0u64, |t| t.elapsed().as_micros() as u64)
+        } else {
+            0u64
+        };
+        let prof_t_dedup = if prof_ts_va != 0 { Some(std::time::Instant::now()) } else { None };
         // Phase 2 (UNLOCKED): Serialize wire batch AND emit A740/A750 PM4 IB segments via C++
         // `pm4-a740` completely outside `d.inner.lock()` so concurrent worker threads
         // (`resource_alloc`, `wait_fence`, `prepare_cpu_read`) are never stalled!
@@ -11578,6 +11966,11 @@ fn batch_commit_impl(
             });
             drop(bl_cpu_ptrs);
         }
+        let prof_dedup_us = if prof_ts_va != 0 {
+            prof_t_dedup.map_or(0u64, |t| t.elapsed().as_micros() as u64)
+        } else {
+            0u64
+        };
         let prof_plan_us = if prof_ts_va != 0 {
             prof_t_plan.map_or(0u64, |t| t.elapsed().as_micros() as u64)
         } else {
@@ -11610,6 +12003,12 @@ fn batch_commit_impl(
                 return NM_V2_ERR_PLAN;
             }
         };
+        #[cfg(feature = "host-mock")]
+        if let Ok(mut last) = LAST_BATCH.lock() {
+            last.0.clear();
+            last.0.extend_from_slice(&frozen.batch_bytes);
+            last.1 = [frozen.address_space_generation, d.chip_id as u64];
+        }
         let prof_ser_us = prof_t0.map_or(0u64, |t| t.elapsed().as_micros() as u64);
         let prof_t1 = if prof_ts_va != 0 { Some(std::time::Instant::now()) } else { None };
 
@@ -11835,8 +12234,9 @@ fn batch_commit_impl(
             None
         };
         // Phase 3 (locked): Cache maintenance, lease verification, kernel submit, and fence commit.
-        let Ok(mut g) = d.inner.lock() else {
-            return NM_V2_ERR_FAULT;
+        let mut g = match d.inner.lock() {
+            Ok(guard) => guard,
+            Err(_) => return NM_V2_ERR_FAULT,
         };
         d.drain_pending_cpu_writes(&mut g);
         // The committing queue's priorities go to the kernel while this commit holds `submit_ioctl_lock`
@@ -12099,32 +12499,45 @@ fn batch_commit_impl(
         }
         let prof_clean_cnt = clean_roots.len();
         let mut prof_clean_bytes = 0u64;
+        let mut prof_clean_top: Vec<(u64, u16, u64, u32, bool)> = Vec::new();
+        let mut pending_cleans: Vec<(NmResourceToken, Option<(u32, u64)>, usize, usize)> =
+            Vec::with_capacity(clean_roots.len());
         let mut clean_err: Option<(NmResourceToken, _)> = None;
         for &(root_tok, managed_info) in &clean_roots {
-            let (clean_res, cleaned_bytes) = if let Some((_, sz_bytes)) = managed_info {
+            let (off, req_len) = if let Some((_, _)) = managed_info {
                 match g.root_dirty_byte_range.get(&root_tok.id).copied() {
-                    Some(Some((s, e))) if e > s => (
-                        g.backend.make_gpu_visible_range(root_tok, s, e - s),
-                        e - s,
-                    ),
-                    _ => (g.backend.make_gpu_visible(root_tok), sz_bytes),
+                    Some(Some((s, e))) if e > s => (s, e - s),
+                    _ => (0u64, u64::MAX),
                 }
             } else {
-                let sz = if prof_ts_va != 0 {
-                    g.registry.get_live(root_tok).ok().map_or(0, |m| m.descriptor.gpu_addr.size_bytes)
-                } else { 0 };
-                (g.backend.make_gpu_visible(root_tok), sz)
+                (0u64, u64::MAX)
             };
-            prof_clean_bytes = prof_clean_bytes.saturating_add(cleaned_bytes);
-            if let Err(e) = clean_res {
-                clean_err = Some((root_tok, e));
-                break;
-            }
-            g.root_dirty_byte_range.remove(&root_tok.id);
-            if let Some((cur_gen, _)) = managed_info {
-                g.root_cleaned_cpu_gen.insert(root_tok.id, cur_gen);
-                g.telemetry.cache_clean_calls = g.telemetry.cache_clean_calls.saturating_add(1);
-                g.telemetry.cache_clean_bytes = g.telemetry.cache_clean_bytes.saturating_add(cleaned_bytes);
+            match g.backend.prepare_gpu_visible_range(root_tok, off, req_len) {
+                Ok(Some((ptr, len))) => {
+                    prof_clean_bytes = prof_clean_bytes.saturating_add(len as u64);
+                    if prof_ts_va != 0 {
+                        let coh = g
+                            .registry
+                            .get_live(root_tok)
+                            .ok()
+                            .map_or(0, |m| m.descriptor.visibility.coherency_mode);
+                        prof_clean_top.push((
+                            root_tok.id,
+                            root_tok.kind,
+                            len as u64,
+                            coh,
+                            managed_info.is_some(),
+                        ));
+                    }
+                    pending_cleans.push((root_tok, managed_info, ptr, len));
+                }
+                Ok(None) => {
+                    pending_cleans.push((root_tok, managed_info, 0, 0));
+                }
+                Err(e) => {
+                    clean_err = Some((root_tok, e));
+                    break;
+                }
             }
         }
         if clean_roots.capacity() <= 1024 {
@@ -12138,6 +12551,46 @@ fn batch_commit_impl(
             }
             g.last_error = format!("make_gpu_visible(tok={}) failed: {:?}", root_tok.id, e);
             return NM_V2_ERR_BACKEND;
+        }
+        // v493: Run ARM64 `dc cvac` strictly OUTSIDE `d.inner.lock()` on macOS tunnel submits
+        // (Phase 1 already pinned every leased resource/root in `g.registry` and `_submit_ioctl_guard`
+        // serializes submits), eliminating multi-ms `d.inner.lock()` stalls on WindowServer `newTex`/`newBuf`.
+        let has_real_cleans = pending_cleans.iter().any(|&(_, _, ptr, len)| ptr != 0 && len > 0);
+        if pin_in_phase1 && has_real_cleans {
+            drop(g);
+            for &(_, _, ptr, len) in &pending_cleans {
+                if ptr != 0 && len > 0 {
+                    backend_xnu_adreno::clean_dcache_range_unlocked(ptr, len);
+                }
+            }
+            g = match d.inner.lock() {
+                Ok(guard) => guard,
+                Err(_) => return NM_V2_ERR_FAULT,
+            };
+            if g.backend.address_space_generation() != as_gen {
+                let freed = g.registry.unpin_prepared_leases(&frozen.leases);
+                g.finish_retired_tokens(freed);
+                g.last_error = "address-space generation changed during unlocked dcache clean".to_string();
+                return NM_V2_ERR_BACKEND;
+            }
+        } else {
+            for &(_, _, ptr, len) in &pending_cleans {
+                if ptr != 0 && len > 0 {
+                    backend_xnu_adreno::clean_dcache_range_unlocked(ptr, len);
+                }
+            }
+        }
+        for &(root_tok, managed_info, ptr, len) in &pending_cleans {
+            if ptr != 0 && len > 0 {
+                g.backend.record_cpu_clean(len);
+            }
+            g.root_dirty_byte_range.remove(&root_tok.id);
+            if let Some((cur_gen, _)) = managed_info {
+                g.root_cleaned_cpu_gen.insert(root_tok.id, cur_gen);
+                g.telemetry.cache_clean_calls = g.telemetry.cache_clean_calls.saturating_add(1);
+                g.telemetry.cache_clean_bytes =
+                    g.telemetry.cache_clean_bytes.saturating_add(len as u64);
+            }
         }
         let prof_clean_us = prof_t2.map_or(0u64, |t| t.elapsed().as_micros() as u64);
         let prof_t3 = if prof_ts_va != 0 { Some(std::time::Instant::now()) } else { None };
@@ -12689,7 +13142,7 @@ fn batch_commit_impl(
         vsc_commit_pin.disarm_locked(&mut g);
         let prof_submit_id = g.telemetry.submit_count;
         let prof_submit_us = prof_t3.map_or(0u64, |t| t.elapsed().as_micros() as u64);
-        let _ = (prof_ser_us, prof_emit_us, prof_clean_us, prof_submit_us, prof_clean_cnt, prof_clean_bytes, prof_lease_cnt, prof_cmd_cnt);
+        let _ = (prof_ser_us, prof_emit_us, prof_clean_us, prof_submit_us, prof_p1a_us, prof_p1b_us, prof_dedup_us, prof_clean_cnt, prof_clean_bytes, prof_lease_cnt, prof_cmd_cnt);
         let _ = (prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_submit_id, prof_from_trigger, &prof_trigger_path, &fb_adapt_cfg);
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
@@ -12803,7 +13256,7 @@ fn batch_commit_impl(
                     }
                     let _ = writeln!(
                         report,
-                        "[NM-PROF pid={} sub=#{} fence={}] total={:.2}ms (gmem={:.2}ms sys={:.2}ms cs={:.2}ms cs_ind={:.2}ms blit={:.2}ms gaps={:.2}ms tail={:.2}ms other={:.2}ms) entries={} slots={} draws={} bar={} | cpu_us(plan={} ser={} emit={} clean={} sub={}) cleans={}({}KB) leases={} cmds={}",
+                        "[NM-PROF pid={} sub=#{} fence={}] total={:.2}ms (gmem={:.2}ms sys={:.2}ms cs={:.2}ms cs_ind={:.2}ms blit={:.2}ms gaps={:.2}ms tail={:.2}ms other={:.2}ms) entries={} slots={} draws={} bar={} | cpu_us(plan={}[p1a={},p1b={},dd={}] ser={} emit={} clean={} sub={}) cleans={}({}KB) leases={} cmds={}",
                         std::process::id(),
                         prof_submit_id,
                         fence.value,
@@ -12821,6 +13274,9 @@ fn batch_commit_impl(
                         total_draws,
                         total_bar,
                         prof_plan_us,
+                        prof_p1a_us,
+                        prof_p1b_us,
+                        prof_dedup_us,
                         prof_ser_us,
                         prof_emit_us,
                         prof_clean_us,
@@ -12830,6 +13286,22 @@ fn batch_commit_impl(
                         prof_lease_cnt,
                         prof_cmd_cnt
                     );
+                    if !prof_clean_top.is_empty() {
+                        prof_clean_top.sort_by(|a, b| b.2.cmp(&a.2));
+                        let mut top_s = String::from("  CLEAN_TOP:");
+                        for &(tid, kind, sz, coh, mgd) in prof_clean_top.iter().take(6) {
+                            let _ = write!(
+                                top_s,
+                                " tok={}k{}={}KB(c{},m{})",
+                                tid,
+                                kind,
+                                sz / 1024,
+                                coh,
+                                u8::from(mgd)
+                            );
+                        }
+                        let _ = writeln!(report, "{}", top_s);
+                    }
                     let mut prev_end_slot = b_start;
                     for (idx, e) in entries.iter().enumerate() {
                         if e.kind == 7 {
@@ -13562,6 +14034,13 @@ mod tests {
         assert_eq!(nm_v2_batch_write_timestamp(batch, id, g, k, f, 0), NM_V2_OK);
         assert_eq!(nm_v2_batch_barrier(batch, 1, 0), NM_V2_OK);
         assert_eq!(nm_v2_batch_write_timestamp(batch, id, g, k, f, 8), NM_V2_OK);
+        assert_eq!(nm_v2_batch_write_timestamp_and_cycles(batch, id, g, k, f, 16, 0), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(nm_v2_batch_write_timestamp_and_cycles(batch, id, g, k, f, 16, 12), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(nm_v2_batch_write_timestamp_and_cycles(batch, id, g, k, f, 16, 2048), NM_V2_OK);
+        assert_eq!(nm_v2_batch_write_timestamp_and_samples(batch, id, g, k, f, 24, 2048, 0, 0), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(nm_v2_batch_write_timestamp_and_samples(batch, id, g, k, f, 24, 2048, 3080, 0), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(nm_v2_batch_write_timestamp_and_samples(batch, id, g, k, f, 24, 2048, 4064, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_write_timestamp_and_samples(batch, id, g, k, f, 32, 2048, 4064, 1), NM_V2_OK);
         assert_ne!(nm_v2_batch_has_write_to(dev, batch, id), 0, "a timestamp is a GPU write to dst");
         let mut fence = 0u64;
         assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
@@ -17577,6 +18056,60 @@ mod tests {
                 ),
                 NM_V2_OK
             );
+        }
+        nm_v2_device_destroy(dev);
+    }
+
+    /// A frame the display shows compressed writes only the compositor's own texture. The display waits through its IOSurface, so the
+    /// submission must name that as written (NMV2CommandBuffer _twinShow): the kernel takes written surfaces from this list alone.
+    #[test]
+    fn a_surface_named_without_commands_reaches_the_kernel_as_written() {
+        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
+        mock.params_flags |= backend_xnu_adreno::abi::params_flags::SUBMIT_MANIFEST
+            | backend_xnu_adreno::abi::params_flags::SUBMIT_MANIFEST_SEED
+            | backend_xnu_adreno::abi::params_flags::STATUS_PAGE;
+        mock.auto_retire_status_page = false;
+        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect mock backend");
+        assert!(backend.manifest_submit_active());
+        assert!(backend.status_page_active());
+        let dev = device_create_with_backend(backend);
+        assert!(!dev.is_null());
+
+        let mut backing = vec![0u8; 8192];
+        let addr = ((backing.as_mut_ptr() as usize + 4095) & !4095) as u64;
+        let (mut screen, mut view, mut own, mut eff) = (NmV2ResourceInfo::default(), NmV2ResourceInfo::default(), NmV2ResourceInfo::default(), 0u32);
+        let kind = ResourceKind::Buffer as u16;
+        let (none, linear) = (PixelFormat::None as u16, ImageLayout::Linear as u16);
+        assert_eq!(
+            nm_v2_resource_alloc_ex(dev, kind, 4096, 4096, none, linear, 0, 0, 0, addr, ACCESS_READ | ACCESS_WRITE, &mut eff, &mut screen),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev, screen.token_id, screen.token_generation, screen.token_kind, screen.token_flags, kind, 0, 4096, none, 0, 0, 0, &mut view
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_resource_alloc(dev, kind, 4096, 4096, none, 0, 0, 0, 0, &mut own), NM_V2_OK);
+        for named in [false, true] {
+            let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+            assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+            assert_eq!(nm_v2_batch_blit_fill_buffer(batch, own.token_id, own.token_generation, own.token_kind, own.token_flags, 0, 256, 7), NM_V2_OK);
+            if named {
+                assert_eq!(
+                    nm_v2_batch_use_resource(batch, view.token_id, view.token_generation, view.token_kind, view.token_flags, 0x801),
+                    NM_V2_OK
+                );
+            }
+            let mut fence = 0u64;
+            assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+            assert_ne!(fence, 0);
+            let g = unsafe { &*dev }.inner.lock().unwrap();
+            let written = g.backend.transport().last_manifest_accesses.iter()
+                .filter(|a| a.2 & backend_xnu_adreno::abi::access_flags::WRITE != 0).count();
+            assert_eq!(written, usize::from(named));
+            drop(g);
+            nm_v2_batch_destroy(batch);
         }
         nm_v2_device_destroy(dev);
     }
