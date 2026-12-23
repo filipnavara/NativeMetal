@@ -218,6 +218,11 @@ int32_t nm_v2_batch_has_write_to_any_exact(NmV2Device *dev, NmV2CommandBatch *ba
 int32_t nm_v2_token_never_gpu_written(NmV2Device *dev, uint64_t token_id);
 int32_t nm_v2_tokens_never_gpu_written_exact(NmV2Device *dev, const uint64_t *token_ids,
                                              uint32_t count);
+// An exact list of the living buffers that the GPU has written since they were made; the two above say "maybe" more often with every hour.
+void nm_v2_device_watch_writes(NmV2Device *dev);
+const uint8_t *nm_v2_watch_begin(NmV2Device *dev, uint64_t token_id);  // null without a list; valid until the end
+void nm_v2_watch_end(NmV2Device *dev, uint64_t token_id);
+uint64_t nm_v2_watch_count(NmV2Device *dev);
 int32_t nm_v2_batch_snapshot_write_root_bloom(NmV2Device *dev, NmV2CommandBatch *batch,
                                               uint64_t *out_bloom8);
 

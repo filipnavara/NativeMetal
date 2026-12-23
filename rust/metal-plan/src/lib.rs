@@ -84,12 +84,53 @@ pub type FxBuildHasher = core::hash::BuildHasherDefault<FxHasher>;
 pub type FxHashMap<K, V> = std::collections::HashMap<K, V, FxBuildHasher>;
 pub type FxHashSet<K> = std::collections::HashSet<K, FxBuildHasher>;
 
+/// Which of the living buffers the GPU has written since they were made. The filters below never forget: with the age of the process more and
+/// more tokens "may be" in them, and a token that the buffer pool hands out again keeps what an earlier buffer did. Here a buffer is known from
+/// `begin` to `end` only, so the answer is exact and the size is that of the living buffers. Whoever is not known may have been written.
+/// The filters report every token they are given, a repeated one as well, so nothing that they know and that happened since `begin` is missing.
+#[derive(Debug, Default)]
+pub struct WriteWatch {
+    written: std::sync::RwLock<FxHashMap<u64, Box<core::sync::atomic::AtomicBool>>>,
+}
+
+impl WriteWatch {
+    /// A new buffer has this token. The caller has made sure that the GPU is done with an earlier one. The flag lives until `end`.
+    pub fn begin(&self, token_id: u64) -> *const core::sync::atomic::AtomicBool {
+        let mut map = self.written.write().unwrap_or_else(|e| e.into_inner());
+        let flag = map.entry(token_id).or_default();
+        flag.store(false, core::sync::atomic::Ordering::Release);
+        &raw const **flag
+    }
+
+    /// The buffer is gone, and nobody reads its flag any more.
+    pub fn end(&self, token_id: u64) {
+        self.written.write().unwrap_or_else(|e| e.into_inner()).remove(&token_id);
+    }
+
+    #[inline]
+    pub fn note(&self, token_id: u64) {
+        if let Some(flag) = self.written.read().unwrap_or_else(|e| e.into_inner()).get(&token_id) {
+            flag.store(true, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.written.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Monotonic, never-cleared 128 Ki-bit (16 KiB) 2-hash atomic Bloom filter for lock-free
 /// negative-membership fast paths (zero false negatives; false positives fall through to the exact
 /// mutex-protected check). Guards `fetch_or` with a relaxed load so repeated inserts of the same
 /// token never execute atomic RMWs or dirty the shared cache line.
 pub struct AtomicBloom128K {
     words: Box<[core::sync::atomic::AtomicU64; 2048]>,
+    /// Told of every insert, if there is one (the render server).
+    watch: std::sync::OnceLock<std::sync::Arc<WriteWatch>>,
 }
 
 impl Default for AtomicBloom128K {
@@ -114,7 +155,12 @@ impl AtomicBloom128K {
             .into_boxed_slice()
             .try_into()
             .expect("AtomicBloom128K fixed 2048 words");
-        Self { words }
+        Self { words, watch: std::sync::OnceLock::new() }
+    }
+
+    /// From now on `watch` hears of every insert. Only the first call counts.
+    pub fn set_watch(&self, watch: std::sync::Arc<WriteWatch>) {
+        let _ = self.watch.set(watch);
     }
 
     #[inline(always)]
@@ -129,6 +175,9 @@ impl AtomicBloom128K {
     #[inline(always)]
     pub fn insert(&self, key: u64) {
         use core::sync::atomic::Ordering;
+        if let Some(watch) = self.watch.get() {
+            watch.note(key);
+        }
         let (b1, b2) = Self::bit_indices(key);
         let w1 = &self.words[b1 >> 6];
         let m1 = 1u64 << (b1 & 63);
@@ -6309,5 +6358,83 @@ mod tests {
         assert_eq!(raw_vs.src_stages, stage_mask::COMPUTE);
         // After VERTEX synced sub[7], subsequent FRAGMENT read has no remaining RAW.
         assert!(ht.record_access(&reg, subs[7], stage_mask::FRAGMENT, ACCESS_READ).is_none());
+    }
+}
+
+#[cfg(test)]
+mod write_watch_tests {
+    use super::*;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    fn written(flag: *const AtomicBool) -> bool {
+        unsafe { &*flag }.load(Ordering::Acquire)
+    }
+
+    /// 100,000 jobs, each with 20 written tokens and a buffer that comes and goes. What the filter knows only grows, the list does not.
+    #[test]
+    fn stays_exact_and_small() {
+        let watch = Arc::new(WriteWatch::default());
+        let filter = AtomicBloom128K::new();
+        filter.set_watch(Arc::clone(&watch));
+        let keeps: Vec<(u64, *const AtomicBool)> = (0..200).map(|i| (1 + i, watch.begin(1 + i))).collect();
+        let mut next = 1_000u64;
+        let mut times = Vec::new();
+        for job in 0..100_000u64 {
+            let own = next;
+            let flag = watch.begin(own);
+            let t = std::time::Instant::now();
+            for _ in 0..20 {
+                next += 1;
+                filter.insert(next);
+            }
+            if job % 10_000 < 2_000 {
+                times.push((job, t.elapsed().as_nanos() as f64 / 20.0));
+            }
+            assert!(!written(flag));
+            filter.insert(own);
+            assert!(written(flag));
+            assert!(!written(watch.begin(own)), "a new buffer with the memory of the old one");
+            filter.insert(own);
+            assert!(written(flag), "a token the filter already knows is told again");
+            watch.end(own);
+            next += 1;
+        }
+        assert_eq!(watch.len(), keeps.len());
+        assert!(keeps.iter().all(|&(_, f)| !written(f)));
+        let wrong = keeps.iter().filter(|&&(id, _)| filter.may_contain(id)).count();
+        assert!(wrong > keeps.len() * 9 / 10, "the filter alone takes {wrong} of {} for written", keeps.len());
+        let mid = |from: u64| {
+            let mut v: Vec<f64> = times.iter().filter(|t| t.0 / 10_000 == from).map(|t| t.1).collect();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        println!("told of a write: {:.1} ns at first, {:.1} ns after 90,000 jobs; the filter is wrong for {wrong} of {}", mid(0), mid(9), keeps.len());
+    }
+
+    #[test]
+    fn hears_of_writes_from_other_threads() {
+        let watch = Arc::new(WriteWatch::default());
+        let filter = Arc::new(AtomicBloom128K::new());
+        filter.set_watch(Arc::clone(&watch));
+        let threads: Vec<_> = (0..4u64)
+            .map(|n| {
+                let (watch, filter) = (Arc::clone(&watch), Arc::clone(&filter));
+                std::thread::spawn(move || {
+                    for i in 0..20_000u64 {
+                        let id = n << 32 | i;
+                        let flag = watch.begin(id);
+                        assert!(!written(flag));
+                        if i % 2 == 0 {
+                            filter.insert(id);
+                        }
+                        assert_eq!(written(flag), i % 2 == 0);
+                        watch.end(id);
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        assert!(watch.is_empty());
     }
 }

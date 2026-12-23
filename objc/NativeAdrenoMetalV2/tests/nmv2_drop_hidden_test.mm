@@ -3,7 +3,8 @@
 // read from the command stream it writes for the GPU; the Mac's own GPU then draws the pass once with all draws and once with those that are left.
 // How the passes are drawn, directly or in tiles, and which are joined must not change either: two processes, one without the switch, tell
 // what the command stream does for the same passes. Runs as a program named backboardd, because only the render server drops fills.
-// Arguments: ROUNDS SEED [VALUE] for the random passes, with this value of the switch (4); bench VALUE [center|app] measures the CPU time instead.
+// A process whose GPU has done 100,000 jobs must still take the same draws out, in the same time and with a list that has not grown.
+// Arguments: ROUNDS SEED [VALUE] for the random passes, with this value of the switch (4); bench VALUE [center|app] measures the CPU time instead; history JOBS.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -32,6 +33,7 @@ static const uint8_t kSpc[32] = {0x46, 0xc5, 0xdf, 0xec, 0x46, 0xcc, 0x9f, 0x9e,
                                  0x63, 0x21, 0x7d, 0x01, 0xc2, 0x19, 0x34, 0x49, 0x57, 0x9e, 0xd7, 0x68, 0xbb, 0x05, 0x6d, 0x6b};
 static const uint8_t kGen[32] = {0xe2, 0x33, 0x2a, 0xc9, 0xde, 0xad, 0x8f, 0xf8, 0x02, 0x25, 0x1e, 0xe6, 0x45, 0xfa, 0x4e, 0x64,
                                  0xb8, 0xf9, 0xa2, 0xb3, 0xfb, 0xbd, 0x64, 0x0a, 0xc9, 0xe5, 0x00, 0x79, 0xa9, 0xe5, 0x23, 0xe8};
+extern "C" uint64_t nm_v2_host_test_watched(id<MTLDevice> device);
 static int sFailed;
 static bool sPictures;  // the switch is at 4: hidden pictures go as well
 static void check(const char *what, bool ok) { printf("%s: %s\n", ok ? "PASS" : "FAIL", what); sFailed += !ok; }
@@ -409,13 +411,58 @@ static void cases(void) {
       expect("corners made smaller before the commit", p, false); }
 }
 
+// Buffers in which the GPU may have written the corners, each in its own way. The picture would be the same: the driver cannot know.
+static void writtenCases(void) {
+    printf("== kept: corners that the GPU may have written\n");
+    for (size_t quads : {64, 512}) {  // from a slab, from the pool
+        const char *from = quads == 64 ? "slab" : "pool";
+        auto name = [&](const char *what) { static char text[200]; snprintf(text, sizeof text, "%s (%s)", what, from); return text; };
+        id<MTLBuffer> source = [dev newBufferWithLength:4096 options:0];
+        auto write = [&](id<MTLCommandBuffer> cb, id<MTLBuffer> to) {
+            id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+            [b copyFromBuffer:source sourceOffset:0 toBuffer:to destinationOffset:to.length - 64 size:64];
+            [b endEncoding];
+        };
+        auto two = [](Pass &p) { p.draw(kFill, {kAll}); p.draw(kFill, {kAll}); };
+        { Pass p(screen, quads); two(p); expect(name("a new buffer: taken out"), p, true); }
+        { Pass p(screen, quads); id<MTLCommandBuffer> c = [queue commandBuffer]; write(c, p.vb); [c commit]; [c waitUntilCompleted];
+          two(p); expect(name("written by a job that is done"), p, false, true); }
+        { Pass p(screen, quads); id<MTLCommandBuffer> c = [queue commandBuffer]; write(c, p.vb); [c commit];
+          two(p); expect(name("written by a job that is submitted"), p, false, true); }
+        { Pass p(screen, quads); id<MTLCommandBuffer> c = [queue commandBuffer]; write(c, p.vb);
+          two(p); expect(name("written by a job that is only encoded"), p, false, true); [c commit]; [c waitUntilCompleted]; }
+        { Pass p(screen, quads); two(p); id<MTLCommandBuffer> c = [queue commandBuffer]; write(c, p.vb);
+          expect(name("written by another job after the draws were encoded"), p, false, true); [c commit]; [c waitUntilCompleted]; }
+        { Pass p(screen, quads); id<MTLCommandBuffer> c = [queue commandBuffer]; write(c, p.ib); [c commit];
+          two(p); expect(name("the indices are written"), p, false, true); }
+        { Pass p(screen, quads);
+          MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:16 height:16 mipmapped:NO];
+          d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+          id<MTLTexture> view = [p.vb newTextureWithDescriptor:d offset:0 bytesPerRow:256];
+          check(name("a texture in the buffer can be made"), view != nil);
+          two(p); expect(name("a texture that lies in the buffer"), p, false, true); }
+        { MTLHeapDescriptor *h = [MTLHeapDescriptor new]; h.size = 1 << 20; h.storageMode = MTLStorageModeShared;
+          id<MTLHeap> heap = [dev newHeapWithDescriptor:h];
+          Pass p(screen, quads); p.vb = [heap newBufferWithLength:quads * 4 * sizeof(Vertex) options:MTLResourceStorageModeShared];
+          check(name("a buffer in a heap can be made"), p.vb != nil);
+          two(p); expect(name("a buffer in a heap"), p, false, true); }
+        { Pass p(screen, quads); void *own = nullptr; const size_t size = 256 * 1024; if (posix_memalign(&own, 16384, size)) exit(1);
+          id<MTLBuffer> vb = [dev newBufferWithBytesNoCopy:own length:size options:0 deallocator:nil];
+          check(name("a buffer in the program's memory can be made"), vb != nil);
+          if (vb) p.vb = vb;
+          two(p); expect(name("a buffer in the program's memory"), p, false, true); }
+    }
+}
+
+static size_t sQuads = 64;  // of the random passes' buffers: 64 come from a slab, 512 from the pool
+
 static void compare(int rounds, unsigned seed) {
     std::mt19937 rnd(seed);
     auto upTo = [&](uint32_t n) { return (uint32_t)(rnd() % n); };
     int wrong = 0, visible = 0;
     uint64_t draws = 0, removed = 0, fills = 0, lost = 0, could = 0, did = 0, pictures = 0;
     for (int round = 0; round < rounds && wrong < 5; ++round) @autoreleasepool {
-        Pass p;
+        Pass p(screen, sQuads);
         p.seed = round * 100 + 1;
         auto coordinate = [&](bool high) -> float {
             // Often the border or a few common lines, so that edges meet; then moved by nothing, a part of a pixel, or almost nothing.
@@ -476,6 +523,63 @@ static void compare(int rounds, unsigned seed) {
     check("random passes: the same picture, bit for bit", !wrong && visible > rounds / 2);
     check("random passes: pictures go only if asked for", sPictures ? pictures > (uint64_t)rounds / 10 : !pictures);
     check("random passes: at least 99 % of what could go is gone", did * 100 >= could * 99 && could > (uint64_t)rounds / 10);
+}
+
+// JOBS command buffers as a render server has them: new surfaces' views, buffers that a blit fills and that go back to the slab and the pool.
+// Tells whether the rule still works afterwards, what it costs, and how long the list is.
+static void history(int jobs) {
+    auto median = [](std::vector<double> &a) { std::sort(a.begin(), a.end()); return a[a.size() / 2]; };
+    auto look = [&](const char *when) {
+        double us[2]; int gone[2] = {}, tried = 0; uint64_t aged = 0, written = 0, asked = 0;
+        for (int large = 0; large < 2; ++large) {
+            std::vector<double> t;
+            tried = 0;
+            for (int i = 0; i < 300; ++i, ++tried) @autoreleasepool {
+                Pass p(screen, large ? 512 : 64);
+                for (int k = 0; k < 40; ++k) p.draw(kFill, {{0, 0, 20.0f + (float)k, 64}});
+                NSDictionary *got = p.end();
+                gone[large] += of(got, @"removed") == 39;
+                aged += of(got, @"aged"); written += of(got, @"written"); asked += of(got, @"asked");
+                t.push_back(of(got, @"ns") / 1000.0);
+            }
+            us[large] = median(t);
+        }
+        printf("HISTORY %s: works in %d and %d of %d (slab, pool), at the commit %.2f and %.2f us for 40 draws, list %llu, asked %llu written %llu aged %llu\n",
+               when, gone[0], gone[1], tried, us[0], us[1], nm_v2_host_test_watched(dev), asked, written, aged);
+        return std::pair<bool, double>(gone[0] == tried && gone[1] == tried, std::max(us[0], us[1]));
+    };
+    const auto young = look("new");
+    const uint64_t listed = nm_v2_host_test_watched(dev);
+    id<MTLBuffer> source = [dev newBufferWithLength:65536 options:0];
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t most = 0;
+    for (int j = 0; j < jobs; ++j) @autoreleasepool {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        id<MTLBuffer> little = [dev newBufferWithLength:256 + (NSUInteger)(j % 7) * 1024 options:0], big = [dev newBufferWithLength:(j % 3 + 2) * 49152 options:0];
+        [b copyFromBuffer:source sourceOffset:0 toBuffer:little destinationOffset:0 size:256];
+        [b copyFromBuffer:source sourceOffset:0 toBuffer:big destinationOffset:0 size:256];
+        [b endEncoding];
+        [cb commit];
+        if (j % 3 == 2) [cb waitUntilCompleted];
+        if (j % 1000 == 0) most = std::max(most, nm_v2_host_test_watched(dev));
+    }
+    id<MTLCommandBuffer> last = [queue commandBuffer];
+    [last commit]; [last waitUntilCompleted];
+    printf("HISTORY %d jobs in %.1f s, list at most %llu\n", jobs, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e9, most);
+    const auto old = look("old");
+    const uint64_t now = nm_v2_host_test_watched(dev);
+    const char *e = getenv("NATIVE_METAL_DROP_EXACT");
+    if (e && !strcmp(e, "0")) {
+        check("the filters alone: works when new, and no longer after the jobs", young.first && !old.first && !now);
+        return;
+    }
+    check("works when new and after the jobs", young.first && old.first);
+    check("the list has not grown", now <= listed + 8 && most <= listed + 400 && now > 0);
+    check("the commit takes no longer", old.second < young.second * 1.5 + 1.0);
+    // The same random passes with buffers whose memory the GPU has written in an earlier life.
+    makeMac();
+    for (size_t quads : {64, 512}) { sQuads = quads; compare(400, 11u + (unsigned)quads); }
 }
 
 // As in scrolling: 21 passes with 102 draws, 24 of them fills. Or as when the Control Center opens: 32 passes, 151 draws, 32 fills. Or like
@@ -667,7 +771,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     if (argc == 2 && !strcmp(argv[1], "mode")) return 10 + (int)nm_v2_host_test_drop_mode();
     const bool measure = argc > 2 && !strcmp(argv[1], "bench"), tellWays = argc == 2 && !strcmp(argv[1], "ways");
-    const char *value = measure ? argv[2] : argc > 3 ? argv[3] : "4";
+    const char *value = measure ? argv[2] : argc > 3 ? argv[3] : "4";  // history: 4
     if (!tellWays) setenv("NATIVE_METAL_DROP_HIDDEN", value, 1);
     sPictures = atoi(value) >= 3;
     setenv("NM_MOCK_CHIP_ID", "44010000", 1);  // the A810: the others have other limits
@@ -688,6 +792,7 @@ int main(int argc, char **argv) {
         stranger = pipeline(kFill, unknown, YES, "vs2");
         if (measure) { bench(argc > 3, argc > 3 && !strcmp(argv[3], "app")); return 0; }
         if (tellWays) { ways(); return 0; }
+        const bool old = argc == 3 && !strcmp(argv[1], "history");
         mac = MTLCreateSystemDefaultDevice();
         if (!mac) { printf("FAIL: this Mac has no GPU to draw with\n"); return 1; }
         printf("drawn by %s\n", mac.name.UTF8String);
@@ -698,6 +803,7 @@ int main(int argc, char **argv) {
         std::minstd_rand r(3);
         for (uint32_t &p : px) p = (uint32_t)r() | 0x80000000u;
         [macOther replaceRegion:MTLRegionMake2D(0, 0, N, N) mipmapLevel:0 withBytes:px.data() bytesPerRow:N * 4];
+        if (old) { history(atoi(argv[2])); return sFailed != 0; }
         if (argc < 4) {
             printf("== the switch\n");
             switches(argv[0]);
@@ -707,6 +813,7 @@ int main(int argc, char **argv) {
         makeMac();
         cases();
         pictureCases();
+        writtenCases();
         compare(argc > 1 ? atoi(argv[1]) : 1500, argc > 2 ? (unsigned)atoi(argv[2]) : 7u);
     }
     if (argc < 4) {  // the same with fills only
@@ -716,6 +823,17 @@ int main(int argc, char **argv) {
         NSError *e = nil;
         const bool ran = [t launchAndReturnError:&e];
         if (ran) [t waitUntilExit];
+        for (NSString *exact : {@"1", @"0"}) {
+            NSTask *a = [NSTask new];
+            a.executableURL = t.executableURL;
+            a.arguments = @[@"history", @"100000"];
+            NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
+            env[@"NATIVE_METAL_DROP_EXACT"] = exact;
+            a.environment = env;
+            const bool went = [a launchAndReturnError:&e];
+            if (went) [a waitUntilExit];
+            check(exact.intValue ? "after 100,000 jobs" : "after 100,000 jobs, the old way", went && a.terminationReason == NSTaskTerminationReasonExit && a.terminationStatus == 0);
+        }
         check("the same with the switch at 2", ran && t.terminationReason == NSTaskTerminationReasonExit && t.terminationStatus == 0);
     }
     printf(sFailed ? "DROP HIDDEN TEST FAILED: %d\n" : "DROP HIDDEN TEST PASSED\n", sFailed);

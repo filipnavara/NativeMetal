@@ -1315,6 +1315,8 @@ pub struct NmV2Device {
     gpu_dirty_filter: Arc<AtomicBloom128K>,
     view_alias_filter: Arc<AtomicBloom128K>,
     batch_write_filter: Arc<AtomicBloom128K>,
+    /// Exact for the living buffers, see `metal_plan::WriteWatch`. Only after `nm_v2_device_watch_writes`.
+    write_watch: std::sync::OnceLock<Arc<metal_plan::WriteWatch>>,
     imported_token_filter: Arc<AtomicBloom128K>,
     /// Leaf mirror of `view_to_root` (`view_id -> root_id`); lock order `inner -> batch.plan -> view_root_mirror`.
     view_root_mirror: Arc<RwLock<metal_plan::FxHashMap<u64, u64>>>,
@@ -1839,6 +1841,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         gpu_dirty_filter: Arc::clone(&gpu_dirty_filter),
         view_alias_filter: Arc::clone(&view_alias_filter),
         batch_write_filter: Arc::clone(&batch_write_filter),
+        write_watch: std::sync::OnceLock::new(),
         imported_token_filter: Arc::clone(&imported_token_filter),
         view_root_mirror: Arc::clone(&view_root_mirror),
         heap_meta_mirror: Arc::clone(&heap_meta_mirror),
@@ -7472,6 +7475,45 @@ pub extern "C" fn nm_v2_token_never_gpu_written(dev: *mut NmV2Device, token_id: 
     } else {
         0
     }
+}
+
+/// From now on `dev` keeps an exact list of the buffers given to `nm_v2_watch_begin`. For the render server.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_watch_writes(dev: *mut NmV2Device) {
+    if dev.is_null() {
+        return;
+    }
+    let d = unsafe { &*dev };
+    let watch = d.write_watch.get_or_init(Default::default);
+    // What makes `nm_v2_token_never_gpu_written` say no, except that a view counts from now on and not from before.
+    for f in [&d.gpu_dirty_filter, &d.batch_write_filter, &d.view_alias_filter] {
+        f.set_watch(Arc::clone(watch));
+    }
+}
+
+/// A buffer was made with this token of its own. Returns a flag, null without a list: not 0 as soon as a batch writes the token, or a view
+/// of it is made. It may be read until `nm_v2_watch_end`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_watch_begin(dev: *mut NmV2Device, token_id: u64) -> *const u8 {
+    if dev.is_null() || token_id == 0 {
+        return core::ptr::null();
+    }
+    unsafe { &*dev }.write_watch.get().map_or(core::ptr::null(), |w| w.begin(token_id).cast())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_watch_end(dev: *mut NmV2Device, token_id: u64) {
+    if !dev.is_null() {
+        if let Some(w) = unsafe { &*dev }.write_watch.get() {
+            w.end(token_id);
+        }
+    }
+}
+
+/// How many buffers are in the list.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_watch_count(dev: *mut NmV2Device) -> u64 {
+    if dev.is_null() { 0 } else { unsafe { &*dev }.write_watch.get().map_or(0, |w| w.len() as u64) }
 }
 
 /// Same as `nm_v2_token_never_gpu_written`, ignoring `view_alias_filter` across `token_ids`.

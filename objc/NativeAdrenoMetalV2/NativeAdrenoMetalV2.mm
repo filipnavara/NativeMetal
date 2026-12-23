@@ -1705,6 +1705,7 @@ static void nm_v2_tell_build(void) {
 - (void)_deferIoSurfaceReleaseUntilDeviceClose:(IOSurfaceRef)surf;
 @end
 
+static bool nm_v2_drop_exact(void);
 @implementation NMV2BackendBox
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
     self = [super init];
@@ -1752,6 +1753,7 @@ static void nm_v2_tell_build(void) {
     const bool isCompositor =
         (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0));
     (void)nm_v2_device_set_priority(_dev, isCompositor ? 0u : 1u, isCompositor ? 0u : 2u);
+    if (nm_v2_drop_exact()) nm_v2_device_watch_writes(_dev);
     return self;
 }
 - (void)_deferIoSurfaceReleaseUntilDeviceClose:(IOSurfaceRef)surf {
@@ -4116,14 +4118,17 @@ static void nm_v2_pass_list_note(const volatile uint64_t *t, const volatile uint
 // Without it NATIVE_METAL_DROP_HIDDEN_DEFAULT decides, and without both it is off.
 // 3 also takes out pictures that are hidden in the same way: what they read has no other effect, and what they need stays leased. A picture
 // may also blend, because its result is replaced as a whole; only large ones are looked at, as they are many and rarely hidden.
-// 2 is 1 and 4 is 3 with a line in the unified log five times a second, "dropped <uptime ms> cb <n>" and then the counters below by name.
+// 2 is 1 and 4 is 3 with a line in the unified log five times a second, "dropped <uptime ms> cb <n>" and then the counters below by name;
+// 1 and 3 write it once a minute.
 // While a pass is encoded only the draws that matter are noted (_noteDrop:). At the commit, when nobody may change the vertices any more,
 // their rectangles are read and compared (_dropHidden). Whatever is unknown keeps the fill:
 // - the pass has one color target, one layer, one sample, no depth or stencil; both draws are in the same pass of the same batch;
 // - the fill has no texture (or 3: is a picture) and no blending (or 3: may blend), does not read the target, writes no memory, and no visibility is counted;
 // - the later draw is accepted by the batch, does not blend or read the target, writes all channels, no discard, no sample mask of its own,
 //   no alpha to coverage, no culling, and is made of upright rectangles without perspective inside the depth range;
-// - the vertex shader is one of QuartzCore's below, and the GPU never wrote the buffers with the corners, indices or matrix;
+// - the vertex shader is one of QuartzCore's below, and the GPU never wrote the buffers with the corners, indices or matrix. A buffer counts from
+//   the moment it was made: memory comes from the pool only when the GPU is done with it, and the CPU fills it again. NATIVE_METAL_DROP_EXACT=0
+//   asks the device's filters instead, as before. They never forget: after an hour they take most buffers for written, and nothing is taken out;
 // - in between nothing samples the target, writes memory, counts visibility or is drawn indirectly. Blending with the fill and reading its
 //   own pixel is fine: below the later draw the result is replaced as well, and elsewhere there was no fill.
 enum NMV2DropCount : uint32_t {
@@ -4131,12 +4136,14 @@ enum NMV2DropCount : uint32_t {
     kNMV2DropPictures, kNMV2DropPictureKpx,  // of the removed ones: pictures
     kNMV2DropUnread,   // fills and covering draws whose place is unknown
     kNMV2DropWritten,  // of these: the GPU may have written the buffers
+    kNMV2DropAsked,    // draws whose place was looked up; many "written" of these: the rule has stopped working
+    kNMV2DropAged,     // buffers that only the filters take for written
     kNMV2DropStops,    // draws that keep all fills before them
     kNMV2DropFlips,    // passes that would be drawn differently, or joined, if the draws taken out did not count any more; one command buffer late
     kNMV2DropNs,       // the CPU time at the commits
     kNMV2DropCounts
 };
-static const char *const kNMV2DropNames[kNMV2DropCounts] = {"fills", "removed", "kpx", "pictures", "picturekpx", "unread", "written", "stops", "flips", "ns"};
+static const char *const kNMV2DropNames[kNMV2DropCounts] = {"fills", "removed", "kpx", "pictures", "picturekpx", "unread", "written", "asked", "aged", "stops", "flips", "ns"};
 static uint32_t nm_v2_drop_mode(void) {
     static const uint32_t sMode = []() -> uint32_t {
         if (!nm_v2_is_compositor_name(getprogname())) return 0u;
@@ -4150,6 +4157,10 @@ static uint32_t nm_v2_drop_mode(void) {
     return sMode;
 }
 static inline bool nm_v2_drop_pictures(void) { return nm_v2_drop_mode() >= 3u; }
+static bool nm_v2_drop_exact(void) {
+    static const bool sExact = []() { const char *e = getenv("NATIVE_METAL_DROP_EXACT"); return nm_v2_drop_mode() && !(e && !strcmp(e, "0")); }();
+    return sExact;
+}
 static os_unfair_lock gNMV2DropLock = OS_UNFAIR_LOCK_INIT;
 static uint64_t gNMV2Drop[kNMV2DropCounts + 1u];  // the last: command buffers
 static void nm_v2_drop_note(const uint64_t *add) {
@@ -4162,12 +4173,12 @@ static void nm_v2_drop_note(const uint64_t *add) {
 #if NM_V2_HOST_TEST
     const bool due = false;  // the test reads them
 #else
-    const bool due = now - sSentAt >= 200000000ULL;
+    const bool due = now - sSentAt >= (nm_v2_drop_mode() & 1u ? 60000000000ULL : 200000000ULL);
 #endif
     if (due) { sSentAt = now; memcpy(out, gNMV2Drop, sizeof out); memset(gNMV2Drop, 0, sizeof gNMV2Drop); }
     os_unfair_lock_unlock(&gNMV2DropLock);
     if (!due) return;
-    char row[400];
+    char row[440];
     int len = snprintf(row, sizeof row, "dropped %llu cb %llu", (unsigned long long)(now / 1000000ULL), (unsigned long long)out[kNMV2DropCounts]);
     for (uint32_t i = 0; i < kNMV2DropCounts && len < (int)sizeof row; ++i)
         len += snprintf(row + len, sizeof row - (size_t)len, " %s %llu", kNMV2DropNames[i], (unsigned long long)(i == kNMV2DropKpx || i == kNMV2DropPictureKpx ? out[i] / 1000ULL : out[i]));
@@ -11328,6 +11339,8 @@ static void nm_v2_register_spi_protocols(void);
     BOOL _isGpuRo;               // nm04a Pillar 3: YES iff mapped RO (gpu_access_mask == 1)
     std::atomic<bool> _contentsTouched;
     std::atomic<bool> _gpuEverWritten;
+    uint8_t *_gpuWrites;         // nm_v2_watch_begin's flag for the memory this buffer was made with, or null
+    uint64_t _watchedToken;
     uint64_t _ownedPoolEpoch;    // nm04a Pillar 3: non-zero when eligible for 64K..2M owned BO pool
     uint64_t _ownedPoolBucketBytes;
     NMV2PhysRange _physRange; // #510: populated for IOSurface / bytesNoCopy host buffers
@@ -15472,6 +15485,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
 }
 static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) {
     if (!buf) return;
+    if (buf->_gpuWrites) __atomic_store_n(buf->_gpuWrites, uint8_t(1), __ATOMIC_RELEASE);  // from now on it can be written under another token
     os_unfair_lock_lock(&buf->_childViewLock);
     if (viewTok == 0ULL) {
         buf->_childViewOverflow.store(true, std::memory_order_release);
@@ -15732,6 +15746,8 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
         [st _invalidateShadowRootsOverlappingRange:_physRange];
     }
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+    if (_gpuWrites && dev) nm_v2_watch_end(dev, _watchedToken);  // before the pool can give the memory to another buffer
+    _gpuWrites = nullptr;
     uint32_t hostDestroyStatus = NM_V2_DESTROY_FREED;
     if (_smallSlab) {
         // nm03 P0-3: Dual-gate small-buffer slab slice teardown (ObjC dealloc + 0-trap status-page retire).
@@ -29456,6 +29472,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     NMV2DeviceState *st = nm_v2_cb_device_state(self);
     const uint8_t *memory[4] = {};
     to.n = 0u;
+    counts[kNMV2DropAsked] += 1u;
     for (uint32_t i = 0; i < 4u; ++i) {
         __unsafe_unretained NMV2Buffer *b = d.buffers[i];
         if (!b) {  // setVertexBytes: the driver's own copy
@@ -29465,11 +29482,18 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         uint64_t tokens[9];
         const uint32_t n = nm_v2_buffer_collect_disjoint_tokens(b, tokens);
         if (!st || !st->_dev || b->_res.token_id == 0ULL || b->_iosurface || b->_physRange.byteExtent != 0ULL ||
-            b->_gpuEverWritten.load(std::memory_order_acquire) || (_queue && _queue->_pendingCpuBlitCount.load(std::memory_order_acquire) != 0u) ||
-            !(n ? nm_v2_tokens_never_gpu_written_exact(st->_dev, tokens, n) : nm_v2_token_never_gpu_written(st->_dev, b->_res.token_id))) {
+            b->_gpuEverWritten.load(std::memory_order_acquire) || (_queue && _queue->_pendingCpuBlitCount.load(std::memory_order_acquire) != 0u)) {
             counts[kNMV2DropWritten] += 1u;
             return NO;
         }
+        const bool filters = n ? nm_v2_tokens_never_gpu_written_exact(st->_dev, tokens, n) : nm_v2_token_never_gpu_written(st->_dev, b->_res.token_id);
+        // Buffers in a heap, in somebody else's memory or with new memory after a purge are not watched, so they count as written.
+        const bool watched = b->_gpuWrites && b->_watchedToken == b->_res.token_id && !__atomic_load_n(b->_gpuWrites, __ATOMIC_ACQUIRE);
+        if (!(nm_v2_drop_exact() ? watched : filters)) {
+            counts[kNMV2DropWritten] += 1u;
+            return NO;
+        }
+        counts[kNMV2DropAged] += !filters;
         if (b->_backingPurged || !b->_res.cpu_ptr) return NO;
         memory[i] = (const uint8_t *)b->_res.cpu_ptr + d.offsets[i];
     }
@@ -29566,7 +29590,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     _dropDraws.clear();
     if (gone && nm_v2_batch_remove_draws(_batch, numbers, gone) != NM_V2_OK) gone = 0u, counts[kNMV2DropKpx] = counts[kNMV2DropPictures] = counts[kNMV2DropPictureKpx] = 0ULL;
     counts[kNMV2DropRemoved] = gone;
-    if (nm_v2_drop_mode() & 1u) return;  // 1, 3: silent
+    if ((nm_v2_drop_mode() & 1u) && !nm_v2_drop_exact()) return;  // as before: silent
     counts[kNMV2DropFlips] = nm_v2_take_removed_draw_flips() + nm_pm4_a740_take_removed_draw_flips();
     counts[kNMV2DropNs] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began;
     nm_v2_drop_note(counts);
@@ -41237,6 +41261,13 @@ static NMV2Texture *nm_v2_twin_texture(NMV2Texture *lin) {
     return tex;
 }
 
+// The rule of nm_v2_drop_mode reads the corners of a buffer that the GPU has not written since it was made. For memory that is the buffer's own.
+static void nm_v2_watch_buffer(__unsafe_unretained NMV2DeviceState *st, __unsafe_unretained NMV2Buffer *buf) {
+    if (!nm_v2_drop_exact()) return;
+    buf->_watchedToken = buf->_res.token_id;
+    buf->_gpuWrites = const_cast<uint8_t *>(nm_v2_watch_begin(st->_dev, buf->_watchedToken));
+}
+
 @implementation NMV2DeviceMethods
 
 - (BOOL)respondsToSelector:(SEL)selector {
@@ -41971,6 +42002,7 @@ static NMV2Texture *nm_v2_twin_texture(NMV2Texture *lin) {
                 buf->_smallSliceAllocSize = allocBytes;
                 buf->_length = length;
                 buf->_options = options;
+                nm_v2_watch_buffer(st, buf);
                 [st _registerBufferVa:viewInfo.gpu_va length:length res:viewInfo owner:buf];
                 return buf;
             }
@@ -42056,6 +42088,7 @@ static NMV2Texture *nm_v2_twin_texture(NMV2Texture *lin) {
         buf->_options = options;
         buf->_ownedPoolEpoch = poolEpoch;
         buf->_ownedPoolBucketBytes = bucketBytes;
+        nm_v2_watch_buffer(st, buf);
         [st _registerBufferVa:info.gpu_va length:length res:info owner:buf];
         return buf;
     }
@@ -42093,6 +42126,7 @@ static NMV2Texture *nm_v2_twin_texture(NMV2Texture *lin) {
     buf->_res = info;
     buf->_length = length;
     buf->_options = options;
+    nm_v2_watch_buffer(st, buf);
     [st _registerBufferVa:info.gpu_va length:length res:info owner:buf];
     return buf;
 }
@@ -50275,6 +50309,7 @@ extern "C" BOOL nm_v2_host_test_split_pass(id<MTLRenderCommandEncoder> enc) {
 }
 #endif
 extern "C" uint32_t nm_v2_host_test_drop_mode(void) { return nm_v2_drop_mode(); }
+extern "C" uint64_t nm_v2_host_test_watched(id<MTLDevice> device) { return nm_v2_watch_count(nm_v2_state(device)->_dev); }
 extern "C" BOOL nm_v2_host_test_has_twin(id<MTLTexture> tex) { return nm_v2_twin_of(nm_v2_as_texture(tex)) != nil; }
 extern "C" BOOL nm_v2_host_test_waited(id<MTLCommandBuffer> cb) { return ((NMV2CommandBuffer *)cb)->_hasDirectCaptureWrite; }
 
