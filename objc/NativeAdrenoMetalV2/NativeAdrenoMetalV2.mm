@@ -11198,7 +11198,8 @@ static void nm_v2_register_spi_protocols(void);
 // draws its screen buffers in a private compressed texture. The IOSurface that every other reader uses stays linear; before a
 // command buffer ends, signals an event or presents, the rectangle it changed is copied there. The copy is left out while the
 // kernel answers that the display shows the compressed texture itself (nm_v2_scan_twin, asked for every such command buffer);
-// the IOSurface is stale then, and the first copy after that is a full one. NATIVE_METAL_SCANOUT_TWIN=0: linear as ever.
+// the IOSurface is stale then, and the first copy after that is a full one. NATIVE_METAL_SCANOUT_TWIN=0: linear as ever, also when
+// NATIVE_METAL_SCANOUT_TWIN_DEFAULT=1 makes it the image's default.
 @class NMV2Texture;
 @interface NMV2ScanTwin : NSObject {
 @public
@@ -13704,7 +13705,10 @@ static BOOL nm_v2_scan_twin_enabled(NmV2Device *dev) {
     int on = sOn.load(std::memory_order_relaxed);
     if (__builtin_expect(on >= 0, 1)) return on != 0;
     const char *e = getenv("NATIVE_METAL_SCANOUT_TWIN");
+    // The image's own choice, in the launchd job. A job's variables win over `launchctl setenv`, so it needs a name of its own to stay switchable.
+    const char *d = getenv("NATIVE_METAL_SCANOUT_TWIN_DEFAULT");
     if (e && (e[0] == '0' || e[0] == '1')) on = (e[0] == '1');
+    else if (d && d[0] == '1') on = 1;
     else on = (nm_v2_is_window_server_proc() && dev && nm_v2_scan_twin(dev, 0, 0, 0, 0, 0, 0, 0, 0, 0, nullptr) == 1);
     sOn.store(on, std::memory_order_relaxed);
     return on != 0;
