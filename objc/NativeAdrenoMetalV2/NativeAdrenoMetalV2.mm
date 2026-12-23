@@ -157,6 +157,7 @@ static inline void nm_v2_msg_send_void(id obj, SEL sel) { ((void (*)(id, SEL))ob
 
 #include "NativeMetalV2FFI.h"
 #include "NativeMetalXR10.h"
+#include "NMV2ScreenRules.h"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
@@ -1912,7 +1913,8 @@ typedef NS_ENUM(uint8_t, NMV2IoSurfaceRootState) {
     uint32_t _gpuAccessMask; // 1 = RO (import ro coherent), 3 = RW (import rw)
     uint32_t _lastSyncedSeed; // IOSurfaceGetSeed() snapshot at last CPU-dirty sync for RW idle LRU reuse
     uint32_t _refCount;
-    std::atomic<uint8_t> _screen; // 1: the display shows this surface, 2: the kernel cannot tell; 0: not known yet, ask again
+    std::atomic<uint8_t> _screen; // kNMV2Shown...: whether the display shows this surface; NotYet: ask again
+    std::atomic<bool> _captureNoted;
     NMV2IoSurfaceRootState _state;
     BOOL _chargedToIdleBudget;
     BOOL _destroyInFlight;
@@ -13696,6 +13698,12 @@ static inline NMV2Texture *nm_v2_as_texture(__unsafe_unretained id obj) {
     return [obj isKindOfClass:sCls] ? (NMV2Texture *)obj : nil;
 }
 
+#ifdef NM_V2_HOST_TEST
+// The mock kernel has no display: the test says what it answers.
+extern "C" { int32_t nm_v2_host_test_scan_answer = -1; }
+template <class... Args> static int32_t nm_v2_host_test_scan(const Args &...) { return nm_v2_host_test_scan_answer; }
+#define nm_v2_scan_twin nm_v2_host_test_scan
+#endif
 // 1 the display shows the compressed copy (or the message was understood), 0 not now, negative never.
 static int32_t nm_v2_twin_tell(NMV2ScanTwin *twin, uint32_t flags) {
     NMV2Texture *lin = twin->_linear, *comp = twin->_comp;
@@ -13961,35 +13969,30 @@ static inline void nm_v2_sync_buffer_shadow_tex(__unsafe_unretained NMV2Texture 
     }
 }
 
-// The display holds every flip until the GPU has finished what was submitted for it, so its own surfaces need no such wait; on iOS they are
-// plain BGRA, and the kernel says which they are. NATIVE_METAL_SCREEN_SYNC=1: wait for them too, as before.
-static BOOL nm_v2_display_shows(__unsafe_unretained NMV2Texture *base) {
-    static const bool sOff = []() { const char *e = getenv("NATIVE_METAL_SCREEN_SYNC"); return e && e[0] == '1'; }();
+// Whether the display shows this surface; on iOS the screen buffers are plain BGRA, and only the kernel can tell them from others.
+static uint8_t nm_v2_display_shows(__unsafe_unretained NMV2Texture *base) {
     __unsafe_unretained NMV2IoSurfaceRoot *root = base->_iosurfaceRoot;
     uint8_t known = root->_screen.load(std::memory_order_relaxed);
-    if (known == 0u && !sOff) {
+    if (known == kNMV2ShownNotYet) {
         static const uint32_t none[6] = {};
         NmV2Device *dev = nm_v2_dev_ptr(base->_device, base->_backendBox);
-        if (!dev || root->_res.token_id == 0) return NO;
+        if (!dev || root->_res.token_id == 0) return kNMV2ShownCannotTell;
         const int32_t r = nm_v2_scan_twin(dev, root->_res.token_id, root->_res.token_generation, root->_res.token_kind,
                                           root->_res.token_flags, 0, 0, 0, 0, NM_V2_SCAN_ASK, none);
-        known = r == 1 ? 1u : r < 0 ? 2u : 0u;
+        known = r == 1 ? kNMV2ShownYes : r < 0 ? kNMV2ShownCannotTell : kNMV2ShownNotYet;
         root->_screen.store(known, std::memory_order_relaxed);
     }
-    return known == 1u;
+    return known;
 }
 // WindowServer / replayd return linear capture IOSurfaces (screencapture, ScreenCaptureKit,
 // CGDisplayCreateImage) over IPC after commit/scheduled without waiting for GPU completion,
 // relying on IOGPUFamily's implicit write-fence sync inside IOSurfaceLock (absent on UniXNU).
 // Detect direct writes to non-swapchain linear IOSurfaces so the compositor waits for GPU
-// retirement + cache invalidation before signaling scheduled/returning.
+// retirement + cache invalidation before signaling scheduled/returning. The rule: NMV2ScreenRules.h.
+// NATIVE_METAL_SCREEN_SYNC=1: wait for the display's own surfaces too.
 static inline BOOL nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Texture *tex) {
     const BOOL isWs = nm_v2_is_window_server_proc();
     if (__builtin_expect(!isWs && !nm_v2_is_replayd_proc(), 1)) return NO;
-    // Mid-frame compositor passes inside `CAWindowServerDisplay beginExternalUpdate..finishExternalUpdate`
-    // are synchronized with GPU/DPU fences (not synchronous IPC screen captures); never stall WindowServer's
-    // main thread in `nm_v2_wait_fence` during fullscreen/window transition composition.
-    if (isWs && nm_v2_is_ws_in_external_update()) return NO;
     static const bool sDisableCaptureSync = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_CAPTURE_SYNC");
         return e && e[0] != '\0' && e[0] != '0';
@@ -14001,12 +14004,18 @@ static inline BOOL nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Te
     if (base->_layout == NM_LAYOUT_UBWC_4) return NO;
     const OSType fourcc = IOSurfaceGetPixelFormat(base->_iosurface);
     if (fourcc == 0x26424741u /* '&BGA' */ || fourcc == 0x26773461u /* '&w4a' */) return NO;
-    // Active compositor surfaces retained by SkyLight/CoreAnimation (e.g. menu bar 3000x90 and
-    // fullscreen window transition snapshots) have IOSurfaceIsInUse == true and are consumed on
-    // the GPU ring; one-shot IPC captures (screencapture -x / -R / CGDisplayCreateImage) have
-    // IOSurfaceIsInUse == false and retain full synchronous fence wait. Always keep replayd synced.
-    if (isWs && IOSurfaceIsInUse(base->_iosurface)) return NO;
-    if (isWs && nm_v2_display_shows(base)) return NO;
+    // Where the kernel cannot tell (macOS): active compositor surfaces retained by SkyLight/CoreAnimation (e.g. menu bar
+    // 3000x90 and fullscreen window transition snapshots) are in use and consumed on the GPU ring, and passes inside
+    // `CAWindowServerDisplay beginExternalUpdate..finishExternalUpdate` are synchronized with GPU/DPU fences.
+    static const bool sScreenSync = []() { const char *e = getenv("NATIVE_METAL_SCREEN_SYNC"); return e && e[0] == '1'; }();
+    uint8_t shown = isWs ? nm_v2_display_shows(base) : (uint8_t)kNMV2ShownCannotTell;
+    if (sScreenSync && shown == kNMV2ShownYes) shown = kNMV2ShownNotYet;
+    if (!nm_v2_surface_write_waits(isWs, shown, isWs && IOSurfaceIsInUse(base->_iosurface),
+                                   isWs && nm_v2_is_ws_in_external_update())) return NO;
+    if (isWs && shown == kNMV2ShownNotYet && !base->_iosurfaceRoot->_captureNoted.exchange(true, std::memory_order_relaxed)) {
+        os_log(nm_v2_os_log(), "nmv2 waits for surface %u %zux%zu in use %d", (unsigned)IOSurfaceGetID(base->_iosurface),
+               IOSurfaceGetWidth(base->_iosurface), IOSurfaceGetHeight(base->_iosurface), (int)IOSurfaceIsInUse(base->_iosurface));
+    }
     if (__builtin_expect(isWs && gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
         gNmCpuProf.lastCapW.store((uint32_t)IOSurfaceGetWidth(base->_iosurface), std::memory_order_relaxed);
         gNmCpuProf.lastCapH.store((uint32_t)IOSurfaceGetHeight(base->_iosurface), std::memory_order_relaxed);
@@ -40754,6 +40763,10 @@ static NMV2Texture *nm_v2_twin_texture(NMV2Texture *lin) {
         }
         if (!twin) {
             if (!draws) return nil;
+            if (!nm_v2_surface_gets_twin(nm_v2_display_shows(lin), IOSurfaceIsInUse(surface))) {
+                nm_v2_twin_note(lin, "no twin, not a screen buffer");
+                return nil;
+            }
             if (lin->_iosurfaceRoot->_refCount > 1u) {  // an older texture would go on reading the IOSurface in mid-frame
                 gNmTwinStats.refusedShared.fetch_add(1u, std::memory_order_relaxed);
                 nm_v2_twin_note(lin, "no twin, older texture on the surface");
@@ -49822,6 +49835,9 @@ extern "C" id<MTLFunction> nm_v2_host_test_make_glir_function(id<MTLDevice> devi
     fn->_glirCompiled = NO;
     return fn;
 }
+
+extern "C" BOOL nm_v2_host_test_has_twin(id<MTLTexture> tex) { return nm_v2_twin_of(nm_v2_as_texture(tex)) != nil; }
+extern "C" BOOL nm_v2_host_test_waited(id<MTLCommandBuffer> cb) { return ((NMV2CommandBuffer *)cb)->_hasDirectCaptureWrite; }
 
 extern "C" uint16_t nm_v2_host_test_texture_layout(id<MTLTexture> tex) {
     return [(id)tex isKindOfClass:[NMV2Texture class]] ? ((NMV2Texture *)tex)->_layout : 0u;

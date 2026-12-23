@@ -6,7 +6,7 @@ The test binary links:
   * `native-metal-v2-ffi` built with `--features host-mock` (Rust `MockXnuTransport`, NOP-IB submits),
   * the pm4-a740 sources,
   * NativeAdrenoMetalV2.mm compiled with `-DNM_V2_HOST_TEST=1 -DNM_V2_NO_AIR_COMPILER=1`,
-  * objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm,
+  * objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm, and in a second program nmv2_screen_surface_test.mm,
 against the host SDK's Metal.framework, so no Adreno hardware or kernel extension is needed.
 
 With --mesa-src/--mesa-build (or NM_MESA_SRC/NM_MESA_BUILD, as for cpp/air-to-nir/tools/run_air_tests.py)
@@ -125,17 +125,23 @@ def main() -> int:
             f"-I{objc_dir}",
             *([f"-I{repo_root / 'cpp/air-to-nir/include'}"] if with_air else []),
         ]
-        objc_flags = ["-fobjc-arc", "-Wno-deprecated-declarations"]
+        # What only an iOS build uses is unused here.
+        objc_flags = ["-fobjc-arc", "-Wno-deprecated-declarations", "-Wno-unused-function", "-Wno-unused-variable",
+                      "-Wno-unused-const-variable", "-Wno-unused-but-set-variable"]
 
         objs: list[str] = []
         for src_rel in PM4_SOURCES:
             obj = td_path / (Path(src_rel).stem + ".o")
             run(clang + ["-c", str(pm4_dir / src_rel), "-o", str(obj)])
             objs.append(str(obj))
-        for src in (objc_dir / "NativeAdrenoMetalV2.mm", objc_dir / "tests/nmv2_objc_runtime_test.mm"):
+        for src in (objc_dir / "NativeAdrenoMetalV2.mm", objc_dir / "tests/nmv2_objc_runtime_test.mm",
+                    objc_dir / "tests/nmv2_screen_surface_test.mm"):
             obj = td_path / (src.stem + ".o")
             run(clang + objc_flags + ["-c", str(src), "-o", str(obj)])
             objs.append(str(obj))
+        # Its own process, and by its name the render server.
+        screen_obj = objs.pop()
+        runtime_obj = objs.pop()
 
         mesa_libs: list[str] = []
         if with_air:
@@ -166,34 +172,36 @@ def main() -> int:
                     mesa_libs += [f"-L{zdir}", "-lzstd"]
                     break
 
-        bin_path = td_path / "nmv2_objc_runtime_test"
-        run(
-            [
-                "xcrun",
-                "clang++",
-                "-isysroot",
-                sdk,
-                # NativeAdrenoMetalDevice subclasses IOGPU.framework's private IOGPUMetalDevice.
-                f"-F{sdk}/System/Library/PrivateFrameworks",
-                *objs,
-                str(ffi_a),
-                *mesa_libs,
-                "-framework",
-                "Foundation",
-                "-framework",
-                "Metal",
-                "-framework",
-                "IOSurface",
-                "-framework",
-                "IOKit",
-                "-framework",
-                "OSLog",
-                "-Wl,-weak_framework,IOGPU",
-                "-o",
-                str(bin_path),
-            ]
-        )
-        run([str(bin_path)])
+        for name, test_obj in (("backboardd", screen_obj), ("nmv2_objc_runtime_test", runtime_obj)):
+            bin_path = td_path / name
+            run(
+                [
+                    "xcrun",
+                    "clang++",
+                    "-isysroot",
+                    sdk,
+                    # NativeAdrenoMetalDevice subclasses IOGPU.framework's private IOGPUMetalDevice.
+                    f"-F{sdk}/System/Library/PrivateFrameworks",
+                    test_obj,
+                    *objs,
+                    str(ffi_a),
+                    *mesa_libs,
+                    "-framework",
+                    "Foundation",
+                    "-framework",
+                    "Metal",
+                    "-framework",
+                    "IOSurface",
+                    "-framework",
+                    "IOKit",
+                    "-framework",
+                    "OSLog",
+                    "-Wl,-weak_framework,IOGPU",
+                    "-o",
+                    str(bin_path),
+                ]
+            )
+            run([str(bin_path)])
     return 0
 
 
