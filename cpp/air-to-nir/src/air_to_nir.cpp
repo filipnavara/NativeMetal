@@ -3116,6 +3116,7 @@ private:
 
     nir_def *make_tex_bindless_handle(const PointerRef &p) {
         if (p.kind == PtrKind::GlobalAddr) {
+            meta_.uses_tier2_heaps = true;
             return make_bindless_handle_dynamic(2u, make_clamped_tier2_slot(p, kTier2MaxTexSlots));
         }
         return make_bindless_handle(stage_desc_set(), p.desc_slot);
@@ -3146,6 +3147,7 @@ private:
 
     nir_def *make_sampler_bindless_handle(const PointerRef &p) {
         if (p.kind == PtrKind::GlobalAddr) {
+            meta_.uses_tier2_heaps = true;
             return make_bindless_handle_dynamic(3u, make_clamped_tier2_slot(p, kTier2MaxSmpSlots));
         }
         return make_bindless_handle(stage_desc_set(), p.desc_slot);

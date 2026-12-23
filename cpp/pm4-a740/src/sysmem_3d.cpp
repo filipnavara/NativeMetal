@@ -4357,6 +4357,59 @@ NmEmitStatus emit_sysmem_lrz_clear_event_only(IbWriter &writer) {
     return writer.emit_pkt7(CP_EVENT_WRITE7, &w_clr, 1);
 }
 
+// Whether emit_sysmem_lrz_begin() sets up an LRZ buffer for this pass. A caller that records draws before it calls
+// begin (GMEM) must ask first: draws recorded with LRZ enabled and no buffer make the GPU read a stale or zero base.
+bool sysmem_lrz_supported(const NmRenderPassBeginPayload &rp, uint32_t lrz_scratch_bytes, bool is_reuse) {
+    if (!rp.has_depth_stencil || (rp.sample_count > 1u) || (rp.reserved > 1u)) {
+        return false;
+    }
+    const auto &ds = rp.depth_stencil;
+    if (ds.pixel_format == NM_FMT_STENCIL8) {
+        return false;
+    }
+    if (!is_reuse && ds.load_action != NM_LOAD_ACTION_CLEAR) {
+        return false;
+    }
+    if (is_reuse && ds.load_action != NM_LOAD_ACTION_LOAD) {
+        return false;
+    }
+    const enum a6xx_depth_format dfmt = map_depth_format(ds.pixel_format);
+    if (dfmt == DEPTH6_NONE) {
+        return false;
+    }
+    const uint32_t w = rp.render_width;
+    const uint32_t h = rp.render_height;
+    if (w == 0u || h == 0u) {
+        return false;
+    }
+    if constexpr (IbWriter::kGen8) {
+        // Adreno 810 bring-up: no LRZ yet. gen8 lays the LRZ buffer out otherwise (fdl6_lrz_layout_init<A8XX>, plus
+        // GRAS_LRZ_BUFFER_SLICE_PITCH); without it the pass renders as any pass whose LRZ does not fit.
+        return false;
+    }
+    // Exact Mesa fdl6_lrz_layout_init<A7XX> & fdl6_lrz_get_fc_size<A7XX> (1x, 1 layer).
+    const uint32_t blk_w = (w + 7u) / 8u;
+    const uint32_t blk_h = (h + 7u) / 8u;
+    const uint32_t nbx = (blk_w + 15u) / 16u;
+    const uint32_t nby = (blk_h + 3u) / 4u;
+    const uint32_t lrz_fc_bytes = (nbx * nby + 7u) / 8u;
+    if (lrz_fc_bytes == 0u || lrz_fc_bytes > 1024u) {
+        return false;
+    }
+    const uint32_t lrz_pitch = (blk_w + 31u) & ~31u;
+    const uint32_t lrz_height = (blk_h + 31u) & ~31u;
+    if (((lrz_height - 1u) >> 14u) != 0u) {
+        return false;
+    }
+    const uint64_t lrz_layer_size = static_cast<uint64_t>(lrz_pitch) * lrz_height * 2ULL;
+    const uint64_t lrz_dbl_size = lrz_layer_size * 2ULL;
+    const uint64_t lrz_total_size = lrz_dbl_size + 0x1800ULL; // sizeof(fd_lrzfc_layout<A7XX>)
+    if (lrz_total_size > static_cast<uint64_t>(lrz_scratch_bytes)) {
+        return false;
+    }
+    return true;
+}
+
 NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
                                    uint32_t lrz_scratch_bytes,
                                    const NmRenderPassBeginPayload &rp,
@@ -4368,53 +4421,18 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
     if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFu) != 0ULL || lrz_scratch_bytes < 0x2000u) {
         return NM_EMIT_OK;
     }
-    if (!rp.has_depth_stencil || (rp.sample_count > 1u) || (rp.reserved > 1u)) {
+    if (!sysmem_lrz_supported(rp, lrz_scratch_bytes, is_reuse)) {
         return NM_EMIT_OK;
     }
     const auto &ds = rp.depth_stencil;
-    if (ds.pixel_format == NM_FMT_STENCIL8) {
-        return NM_EMIT_OK;
-    }
-    if (!is_reuse && ds.load_action != NM_LOAD_ACTION_CLEAR) {
-        return NM_EMIT_OK;
-    }
-    if (is_reuse && ds.load_action != NM_LOAD_ACTION_LOAD) {
-        return NM_EMIT_OK;
-    }
     const enum a6xx_depth_format dfmt = map_depth_format(ds.pixel_format);
-    if (dfmt == DEPTH6_NONE) {
-        return NM_EMIT_OK;
-    }
-    const uint32_t w = rp.render_width;
-    const uint32_t h = rp.render_height;
-    if (w == 0u || h == 0u) {
-        return NM_EMIT_OK;
-    }
-    if constexpr (IbWriter::kGen8) {
-        // Adreno 810 bring-up: no LRZ yet. gen8 lays the LRZ buffer out otherwise (fdl6_lrz_layout_init<A8XX>, plus
-        // GRAS_LRZ_BUFFER_SLICE_PITCH); without it the pass renders as any pass whose LRZ does not fit.
-        return NM_EMIT_OK;
-    }
-    // Exact Mesa fdl6_lrz_layout_init<A7XX> & fdl6_lrz_get_fc_size<A7XX> (1x, 1 layer).
-    const uint32_t blk_w = (w + 7u) / 8u;
-    const uint32_t blk_h = (h + 7u) / 8u;
-    const uint32_t nbx = (blk_w + 15u) / 16u;
-    const uint32_t nby = (blk_h + 3u) / 4u;
-    const uint32_t lrz_fc_bytes = (nbx * nby + 7u) / 8u;
-    if (lrz_fc_bytes == 0u || lrz_fc_bytes > 1024u) {
-        return NM_EMIT_OK;
-    }
+    // Exact Mesa fdl6_lrz_layout_init<A7XX> (1x, 1 layer).
+    const uint32_t blk_w = (rp.render_width + 7u) / 8u;
+    const uint32_t blk_h = (rp.render_height + 7u) / 8u;
     const uint32_t lrz_pitch = (blk_w + 31u) & ~31u;
     const uint32_t lrz_height = (blk_h + 31u) & ~31u;
-    if (((lrz_height - 1u) >> 14u) != 0u) {
-        return NM_EMIT_OK;
-    }
     const uint64_t lrz_layer_size = static_cast<uint64_t>(lrz_pitch) * lrz_height * 2ULL;
     const uint64_t lrz_dbl_size = lrz_layer_size * 2ULL;
-    const uint64_t lrz_total_size = lrz_dbl_size + 0x1800ULL; // sizeof(fd_lrzfc_layout<A7XX>)
-    if (lrz_total_size > static_cast<uint64_t>(lrz_scratch_bytes)) {
-        return NM_EMIT_OK;
-    }
 
     const uint64_t lrz_va = lrz_scratch_va;
     const uint64_t lrz_fc_va = lrz_scratch_va + lrz_dbl_size;

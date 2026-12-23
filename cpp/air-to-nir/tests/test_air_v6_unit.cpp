@@ -7610,6 +7610,10 @@ static bool test_v39_tier2_bindless_slot_bounds_clamp(ir3_compiler *ir3) {
                                 res.nir_text.find("4096") != std::string::npos);
     const bool has_base2_sam = (res.disasm_text.find("sam.s2en") != std::string::npos &&
                                 res.disasm_text.find("base2") != std::string::npos);
+    if ((res.reflection.flags & NM_AIR_REFL_USES_TIER2_HEAPS) == 0u) {
+        std::fprintf(stderr, "[FAIL] v39 tier2 heaps: a shader that samples through desc_set 2/3 does not report NM_AIR_REFL_USES_TIER2_HEAPS\n");
+        return false;
+    }
     if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || !has_tex_clamp || !has_smp_clamp || !has_base2_sam) {
         std::fprintf(stderr,
                      "[FAIL] v39 tier2 bindless slot bounds clamp failed: st=%d err=%s tex_clamp=%d smp_clamp=%d base2_sam=%d\nNIR:\n%s\nIR3:\n%s\n",

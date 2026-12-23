@@ -4854,6 +4854,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 }
                             }
                         }
+                        // The body is recorded before emit_sysmem_lrz_begin() runs: do not enable LRZ in it when begin will
+                        // set up no buffer (gen8, or a pass whose LRZ does not fit the slot).
+                        if (gmem_lrz_eligible &&
+                            !sysmem_lrz_supported(rp, limits.lrz_tracker->slot_bytes, gmem_lrz_is_reuse)) {
+                            gmem_lrz_eligible = false;
+                            gmem_lrz_is_reuse = false;
+                            gmem_lrz_reuse_slot = -1;
+                            gmem_lrz_init_prev_dir = 0u;
+                        }
                         std::vector<NmOqSlotDesc> gmem_oq_slots = cur_pass_oq.slots;
                         // Hoist leading WAIT_FENCE (before first draw/barrier) and trailing SIGNAL_FENCE
                         // (after last draw/barrier) out of GMEM per-tile body replay so they execute once
