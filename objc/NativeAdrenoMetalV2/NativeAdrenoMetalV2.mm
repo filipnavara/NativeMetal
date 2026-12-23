@@ -4183,8 +4183,8 @@ static uint32_t nm_v2_drop_exact(void) {
     return sExact;
 }
 // NATIVE_METAL_LOOSE_SHAPES: from how many vertices on a draw that does not read the framebuffer leaves the GPU's ordering of overlapping
-// triangles (nm_pm4_a740_set_loose_shapes). 0: never. Without it 64 in the render server and 0 elsewhere: Control Center's round shapes have
-// hundreds and spend 0.2 ms waiting for themselves, the many rounded rectangles have up to 54 and do not overlap themselves.
+// triangles (nm_pm4_a740_set_loose_shapes). 0: never. Without it 48 in the render server and 0 elsewhere: Control Center's round shapes have
+// hundreds and spend 0.2 ms waiting for themselves; the many rounded rectangles, up to 54, cost 0.6 ms per frame there. 24 brought no more.
 // 64/3, for a comparison of pictures in one running UI: 64 and 0 in turns of 3 seconds, 64 while the uptime divided by 3 is even. After each
 // turn a line in the unified log: "loose <uptime ms> limit <that of the turn> draws <that left the ordering in it>".
 static void nm_v2_set_loose_shapes(bool compositor) {
@@ -4193,7 +4193,7 @@ static void nm_v2_set_loose_shapes(bool compositor) {
     const char *e = getenv("NATIVE_METAL_LOOSE_SHAPES");
     char *rest = nullptr;
     const bool given = e && e[0] >= '0' && e[0] <= '9';
-    const uint32_t limit = given ? (uint32_t)MIN(strtoul(e, &rest, 10), 0xFFFFFFFFul) : compositor ? 64u : 0u;
+    const uint32_t limit = given ? (uint32_t)MIN(strtoul(e, &rest, 10), 0xFFFFFFFFul) : compositor ? 48u : 0u;
     nm_pm4_a740_set_loose_shapes(limit);
     const uint64_t turn = given && *rest == '/' ? strtoul(rest + 1, nullptr, 10) * NSEC_PER_SEC : 0ULL;
     if (!turn || turn > 3600ULL * NSEC_PER_SEC) return;

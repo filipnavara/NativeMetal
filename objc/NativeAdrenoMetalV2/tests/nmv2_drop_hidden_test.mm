@@ -911,8 +911,9 @@ static void switches(const char *self) {
     }
     // NATIVE_METAL_LOOSE_SHAPES, see looseShapes().
     struct { const char *what; NSString *path, *own; int loose; } shapes[] = {
-        {"shapes of 72 indices leave the GPU's order in the render server", path, nil, 2}, {"0: none", path, @"0", 0}, {"60: those of 60 as well", path, @"60", 3},
-        {"73: none", path, @"73", 0}, {"in turns of a second", path, @"64/1", 1}, {"nonsense does not count", path, @"yes", 2}, {"not in another program", copy, nil, 0}, {"there only if asked for", copy, @"64", 2}};
+        {"shapes of 72 and 60 indices leave the GPU's order in the render server", path, nil, 3}, {"0: none", path, @"0", 0}, {"60: the same", path, @"60", 3},
+        {"61: not those of 60", path, @"61", 2},
+        {"73: none", path, @"73", 0}, {"in turns of a second", path, @"64/1", 1}, {"nonsense does not count", path, @"yes", 3}, {"not in another program", copy, nil, 0}, {"there only if asked for", copy, @"64", 2}};
     for (auto &c : shapes) {
         NSTask *t = [NSTask new];
         t.executableURL = [NSURL fileURLWithPath:c.path];
@@ -1025,7 +1026,7 @@ static void together(int rounds, unsigned seed) {
         for (size_t d = 0; d < p.draws.size(); ++d)  // large, taken out, and it would have left the order
             if (large_(d) && p.draws[d].kind != kFetch && std::none_of(now.begin(), now.end(), [&](const Seen &s) { return s.draw == d; })) instead += 1;
     }
-    nm_pm4_a740_set_loose_shapes(64);
+    nm_pm4_a740_set_loose_shapes(48);
     printf("both together: %d passes (%llu not drawn directly), %llu draws left, %llu taken out, %llu of these large; %llu read their pixel, %llu left the order; broken rules %llu %llu %llu %llu %llu %llu\n",
            rounds, other, left, removed, instead, reading, loosened, bad[1], bad[2], bad[3], bad[4], bad[5], bad[6]);
     check("both together: every rule holds", !bad[1] && !bad[2] && !bad[3] && !bad[4] && !bad[5] && !bad[6]);
@@ -1094,7 +1095,7 @@ int main(int argc, char **argv) {
         if (way() == 2) anyOrder(argc > 1 ? atoi(argv[1]) : 3000, argc > 2 ? (unsigned)atoi(argv[2]) : 7u);
         together(argc > 1 ? atoi(argv[1]) : 1500, argc > 2 ? (unsigned)atoi(argv[2]) : 7u);
         const char *shapes = getenv("NATIVE_METAL_LOOSE_SHAPES");
-        nm_pm4_a740_set_loose_shapes(shapes ? (uint32_t)atoi(shapes) : 64u);
+        nm_pm4_a740_set_loose_shapes(shapes ? (uint32_t)atoi(shapes) : 48u);
         compare(argc > 1 ? atoi(argv[1]) : 1500, argc > 2 ? (unsigned)atoi(argv[2]) : 7u);
     }
     if (argc < 4) {  // what needs a process of its own, all at the same time
