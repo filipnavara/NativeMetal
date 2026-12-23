@@ -449,6 +449,139 @@ bool random_passes(uint32_t limit) {
     return pass;
 }
 
+// LRZ in a tiled pass: gen8 has none yet, so no draw may have it on. With it on and no buffer the GPU reads at whatever base address is
+// left over (page faults at 0x2c00 on the phone). The second color target, which nobody keeps, holds the pass in tile memory. `size` 64: one
+// tile; 256: several.
+bool lrz_without_buffer(uint32_t size, bool load, bool stencil) {
+    constexpr uint64_t gen = 7;
+    const uint16_t format = stencil ? NM_FMT_DEPTH32_FLOAT_STENCIL8 : NM_FMT_DEPTH32_FLOAT;
+    NmA740Tiled63Layout t63{};
+    assert(nm_a740_compute_tiled63_layout(size, size, format, 1u, 1u, &t63) == NM_EMIT_OK);
+    std::vector<NmResourceDescriptor> ress = {
+        make_res(1, NM_RES_TEXTURE_2D, 0x1C0000000ull, size * size * 4ull, gen, NM_FMT_BGRA8_UNORM, size, size, size * 4u),
+        make_res(2, NM_RES_TEXTURE_2D, 0x1C1000000ull, t63.total_bo_bytes, gen, format, size, size, t63.pixel_pitch, NM_LAYOUT_TILED_6_3),
+        make_res(3, NM_RES_TEXTURE_2D, 0x1C2000000ull, size * size * 4ull, gen, NM_FMT_RG16_FLOAT, size, size, size * 4u),
+        make_res(4, NM_RES_SHADER_BINARY, 0x1C3000000ull, 4096, gen),
+        make_res(5, NM_RES_SHADER_BINARY, 0x1C3010000ull, 4096, gen),
+    };
+    NmRenderPassBeginPayload rp{};
+    rp.render_width = rp.render_height = size;
+    rp.sample_count = rp.reserved = 1;
+    rp.render_mode = NM_RENDER_MODE_GMEM;
+    rp.color_count = 2u;
+    auto fill = [&](auto &a, const NmResourceDescriptor &r) {
+        a.va = r.gpu_addr.va;
+        a.width = a.height = size;
+        a.pixel_format = r.pixel_format;
+        a.layout = r.layout;
+        a.stride_bytes = r.stride_bytes;
+        a.size_bytes = r.gpu_addr.size_bytes;
+        a.store_action = NM_STORE_ACTION_STORE;
+    };
+    fill(rp.colors[0], ress[0]);
+    fill(rp.colors[1], ress[2]);
+    rp.colors[0].load_action = rp.colors[1].load_action = NM_LOAD_ACTION_CLEAR;
+    rp.colors[1].store_action = NM_STORE_ACTION_DONT_CARE;
+    rp.has_depth_stencil = 1u;
+    fill(rp.depth_stencil, ress[1]);
+    rp.depth_stencil.load_action = load ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_CLEAR;
+    NmRenderPipelinePayload pso{};
+    pso.vs_va = ress[3].gpu_addr.va;
+    pso.fs_va = ress[4].gpu_addr.va;
+    pso.vs_constlen_vec4s = pso.fs_constlen_vec4s = 4;
+    pso.vs_instrlen = pso.fs_instrlen = 2;
+    pso.vs_full_regs = pso.fs_full_regs = 2;
+    pso.vpc_stride = 4;
+    pso.psize_loc = 255;
+    pso.vs_out_count = 1;
+    pso.ps_ij_persp_pixel_regid = 0xFC;
+    pso.sample_count = 1;
+    pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+    pso.color_write_mask = 0xFu;
+    NmDepthStencilPayload ds{};
+    ds.depth_test_enable = ds.depth_write_enable = 1u;
+    ds.depth_compare_func = NM_COMPARE_LESS;
+    ds.stencil_read_write_mask = 0xFFFFFFFFu;
+
+    std::vector<uint8_t> pay;
+    std::vector<NmCommandRecord> cmds;
+    auto cmd = [&](uint16_t op) -> NmCommandRecord & {
+        NmCommandRecord r{};
+        r.opcode = op;
+        r.flags = op == NM_CMD_END_PASS ? NM_CMD_FLAG_SAFE_SPLIT_POINT : NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        r.pass_id = 1;
+        cmds.push_back(r);
+        return cmds.back();
+    };
+    auto with = [&](NmCommandRecord &r, const auto &v) {
+        while (pay.size() % 8u) pay.push_back(0u);
+        r.payload_offset = static_cast<uint32_t>(pay.size());
+        r.payload_bytes = sizeof(v);
+        pay.resize(pay.size() + sizeof(v));
+        std::memcpy(pay.data() + r.payload_offset, &v, sizeof(v));
+    };
+    auto &bp = cmd(NM_CMD_BEGIN_PASS);
+    bp.resource_count = 3;
+    bp.inline_args[0] = bp.inline_args[1] = 1;
+    with(bp, rp);
+    auto &bind = cmd(NM_CMD_BIND_RENDER_PIPELINE);
+    bind.resource_start = 3;
+    bind.resource_count = 2;
+    with(bind, pso);
+    with(cmd(NM_CMD_SET_DEPTH_STENCIL_STATE), ds);
+    for (uint32_t i = 0; i < 2u; ++i) {
+        auto &d = cmd(NM_CMD_DRAW_PRIMITIVES);
+        d.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+        d.inline_args[1] = 3ull << 32u;
+        d.inline_args[2] = 1;
+    }
+    cmd(NM_CMD_END_PASS).inline_args[0] = 1;
+
+    NmPm4LrzTracker lrz{};
+    lrz.slot_bytes = 512u * 1024u;
+    for (uint32_t i = 0; i < NM_PM4_LRZ_MAX_SLOTS; ++i) lrz.slots[i].lrz_buf_va = 0x1D1000000ull + i * 512ull * 1024ull;
+    if (load) {  // as if a pass before had left its LRZ
+        auto &s = lrz.slots[0];
+        s.valid = 1u;
+        s.depth_va = rp.depth_stencil.va;
+        s.width = s.height = size;
+        s.pixel_format = format;
+    }
+    nm::pm4::IbLimits lim{};
+    lim.emit_ib1_preamble = false;
+    lim.lrz_scratch_va = lrz.slots[0].lrz_buf_va;
+    lim.lrz_scratch_bytes = NM_PM4_LRZ_MAX_SLOTS * lrz.slot_bytes;
+    lim.lrz_tracker = &lrz;
+    lim.vsc_bo_va = 0x1D4000000ull;
+    lim.vsc_bo_bytes = 8u * 1024u * 1024u;
+    NmPm4PassEmitStats stats{};
+    nm_pm4_a740_reset_pass_emit_stats();
+    const auto batch = build_batch(gen, cmds, ress, {}, {}, pay);
+    nm::pm4::SegmentedBatch sb{};
+    assert(nm::pm4::emit_command_batch(batch.data(), batch.size(), gen, lim, sb) == NM_EMIT_OK);
+    nm_pm4_a740_get_pass_emit_stats(&stats);
+
+    const uint32_t gras = GRAS_LRZ_CNTL(A8XX, .dword = 0u).reg, rb = A6XX_RB_LRZ_CNTL(.dword = 0u).reg;
+    uint32_t on = 0, off = 0, draws = 0;
+    for (size_t i = 0; i < sb.words.size();) {
+        const uint32_t hdr = sb.words[i], type = hdr >> 28u;
+        const uint32_t cnt = type == 4u ? (hdr & 0x7Fu) : (hdr & 0x7FFFu), op = (hdr >> 16u) & 0x7Fu;
+        auto see = [&](uint32_t reg, uint32_t val) { if (reg == gras || reg == rb) ++((val & 1u) ? on : off); };
+        if (type == 4u) {
+            for (uint32_t k = 0; k < cnt; ++k) see(((hdr >> 8u) & 0x3FFFFu) + k, sb.words[i + 1u + k]);
+        } else if (type == 7u && op == CP_CONTEXT_REG_BUNCH) {
+            for (uint32_t k = 0; k + 1u < cnt; k += 2u) see(sb.words[i + 1u + k], sb.words[i + 2u + k]);
+        } else if (type == 7u && op == CP_DRAW_INDX_OFFSET) {
+            ++draws;
+        }
+        i += 1u + cnt;
+    }
+    const bool pass = stats.gmem_emitted == 1u && stats.sysmem_emitted == 0u && draws >= 2u && on == 0u && off > 0u;
+    std::printf("%s tiled pass %ux%u, depth%s %s: LRZ switched on %u times, off %u times, %u draws, %llu passes tiled, %llu direct\n", pass ? "PASS" : "FAIL", size, size,
+                stencil ? " and stencil" : "", load ? "loaded" : "cleared", on, off, draws, (unsigned long long)stats.gmem_emitted, (unsigned long long)stats.sysmem_emitted);
+    return pass;
+}
+
 }  // namespace
 
 int main() {
@@ -513,5 +646,6 @@ int main() {
         ok = ok && pass;
     }
     ok = compute_threadsize() && ok;
+    for (uint32_t size : {64u, 256u}) for (bool load : {false, true}) for (bool stencil : {false, true}) ok = lrz_without_buffer(size, load, stencil) && ok;
     return ok ? 0 : 1;
 }
