@@ -246,6 +246,7 @@ int32_t nm_v2_batch_blit_copy_buffer(NmV2CommandBatch *batch, uint64_t src_id, u
                                      uint16_t src_kind, uint16_t src_flags, uint64_t src_offset,
                                      uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind,
                                      uint16_t dst_flags, uint64_t dst_offset, uint64_t size_bytes);
+int32_t nm_v2_batch_aside(NmV2CommandBatch *batch, uint32_t end);
 int32_t nm_v2_batch_blit_copy_buffer_before_active_pass(
     NmV2CommandBatch *batch, uint64_t src_id, uint32_t src_gen, uint16_t src_kind,
     uint16_t src_flags, uint64_t src_offset, uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind,

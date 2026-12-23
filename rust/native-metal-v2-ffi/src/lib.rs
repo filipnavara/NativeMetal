@@ -5452,6 +5452,22 @@ pub extern "C" fn nm_v2_batch_blit_copy_buffer(
     })
 }
 
+/// `end` 0: what is recorded from now on runs before the open render pass (or here, if none is open), until `end` 1.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_aside(batch: *mut NmV2CommandBatch, end: u32) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let r = if end != 0 { p.end_aside() } else { p.begin_aside() };
+        if r.is_ok() { NM_V2_OK } else { NM_V2_ERR_INVALID_ARG }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_batch_blit_copy_buffer_before_active_pass(
     batch: *mut NmV2CommandBatch,

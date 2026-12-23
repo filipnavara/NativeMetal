@@ -646,6 +646,8 @@ pub struct CommandPlan {
     ubo_patch_entries: Vec<(u32, usize)>,
     /// Where the draws named by `mark_last_draw` are in `ops`.
     marked_draws: Vec<usize>,
+    /// Between `begin_aside` and `end_aside`: the open pass, its descriptor, and where `ops` ended.
+    aside: Option<(u32, Option<u32>, usize)>,
     /// Conservative emitter IB budget limits used to ensure planner GMEM fusion never exceeds
     /// `pm4-a740` `IbLimits` (#250.1). Defaults match `IbLimits::default()` (`16384 / 256 / 1024`).
     max_ib_dwords: u32,
@@ -744,6 +746,7 @@ impl CommandPlan {
             oq_scratch: None,
             ubo_patch_entries: Vec::new(),
             marked_draws: Vec::new(),
+            aside: None,
             max_ib_dwords: 16384,
             max_ib_bo_refs: 256,
             max_ib_relocs: 1024,
@@ -777,6 +780,7 @@ impl CommandPlan {
             oq_scratch: None,
             ubo_patch_entries: Vec::new(),
             marked_draws: Vec::new(),
+            aside: None,
             max_ib_dwords: 16384,
             max_ib_bo_refs: 256,
             max_ib_relocs: 1024,
@@ -832,6 +836,7 @@ impl CommandPlan {
         self.oq_scratch = None;
         self.ubo_patch_entries.clear();
         self.marked_draws.clear();
+        self.aside = None;
         self.committed = false;
     }
 
@@ -3138,6 +3143,54 @@ impl CommandPlan {
             }
         }
         self.ops.push(op);
+    }
+
+    /// What is recorded until `end_aside` runs before the open render pass, or here if none is open: work that a pass needs
+    /// and that turns up only while it is recorded, such as the conversion of a texture that is bound in it.
+    pub fn begin_aside(&mut self) -> Result<(), PlanError> {
+        if self.committed {
+            return Err(PlanError::BatchAlreadyCommitted);
+        }
+        if self.aside.is_some() {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        self.aside = Some((self.active_pass_id, self.active_pass_desc.take(), self.ops.len()));
+        self.active_pass_id = 0;
+        Ok(())
+    }
+
+    /// Ends what `begin_aside` began and opens the pass again. An error leaves the plan with the pass open and nothing moved.
+    pub fn end_aside(&mut self) -> Result<(), PlanError> {
+        let Some((pass, desc, from)) = self.aside.take() else {
+            return Err(EmitStatus::InvalidArgument.into());
+        };
+        let left_open = self.active_pass_id != 0;
+        self.active_pass_id = pass;
+        self.active_pass_desc = desc;
+        if left_open || from > self.ops.len() {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        if pass == 0 || from == self.ops.len() {
+            return Ok(());
+        }
+        let Some(to) = self.ops[..from]
+            .iter()
+            .rposition(|o| matches!(o, PlannedOp::BeginPass { pass_id, .. } if *pass_id == pass))
+        else {
+            return Err(EmitStatus::InvalidArgument.into());
+        };
+        let added = self.ops.len() - from;
+        self.ops[to..].rotate_right(added);
+        let moved = |at: &mut usize| {
+            if *at >= from {
+                *at -= from - to;
+            } else if *at >= to {
+                *at += added;
+            }
+        };
+        self.ubo_patch_entries.iter_mut().for_each(|(_, at)| moved(at));
+        self.marked_draws.iter_mut().for_each(moved);
+        Ok(())
     }
 
     /// Prepend a `BlitCopyBuffer` at the very start of this batch (before command 0).
@@ -13058,6 +13111,62 @@ mod occlusion_query_tests {
         assert_eq!(merge_barrier_res_hints(4 | 64, 4 | 64), 4 | 64);
         assert_eq!(merge_barrier_res_hints(1 | 2 | 128, 4), 1 | 2 | 128);
         assert_eq!(merge_barrier_res_hints(1 | 32, 1 | 2 | 128), 1 | 2 | 128);
+    }
+
+    #[test]
+    fn what_is_recorded_aside_runs_before_the_open_pass() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let buf = reg_buf(&mut reg, 10, 4096);
+        // The same commands twice: put aside while the pass is open, and simply recorded before it.
+        let record = |late: bool| {
+            let mut plan = CommandPlan::new(78, BackendKind::XnuAdreno, 0, 0);
+            let convert = |plan: &mut CommandPlan, at: u64| {
+                plan.blit_copy_buffer(buf, 0, buf, at, 16);
+                plan.blit_copy_buffer(buf, at, buf, at + 64, 16);
+            };
+            plan.blit_copy_buffer(buf, 0, buf, 1024, 16);
+            if !late {
+                convert(&mut plan, 256);
+                convert(&mut plan, 512);
+            }
+            plan.begin_render_pass(false).unwrap();
+            let pass = plan.active_pass_id();
+            let mut numbers = Vec::new();
+            for n in 0..4u32 {
+                if late && n % 2 == 1 {
+                    plan.begin_aside().unwrap();
+                    assert!(plan.begin_aside().is_err());
+                    assert_eq!(plan.active_pass_id(), 0);
+                    convert(&mut plan, if n == 1 { 256 } else { 512 });
+                    plan.end_aside().unwrap();
+                    assert!(plan.end_aside().is_err());
+                    assert_eq!(plan.active_pass_id(), pass);
+                }
+                plan.ubo_patch_entries.push((n, plan.ops.len()));
+                plan.draw_primitives(PrimitiveType::TriangleList, n, 3, 1, 0).unwrap();
+                numbers.push(plan.mark_last_draw().unwrap().0);
+            }
+            plan.end_render_pass().unwrap();
+            for &(n, at) in &plan.ubo_patch_entries {
+                assert!(matches!(plan.ops[at], PlannedOp::DrawPrimitives { vertex_start, .. } if vertex_start == n));
+            }
+            assert_eq!(plan.remove_marked_draws(&[numbers[0], numbers[2]]), Some(2));
+            format!("{:?}", plan.ops)
+        };
+        assert_eq!(record(true), record(false));
+
+        // With no pass open it stays in its place; a pass left open inside is an error, and the outer one is open again.
+        let mut plan = CommandPlan::new(79, BackendKind::XnuAdreno, 0, 0);
+        plan.begin_aside().unwrap();
+        plan.blit_copy_buffer(buf, 0, buf, 64, 16);
+        plan.end_aside().unwrap();
+        assert_eq!(plan.ops.len(), 1);
+        plan.begin_render_pass(false).unwrap();
+        let pass = plan.active_pass_id();
+        plan.begin_aside().unwrap();
+        plan.begin_render_pass(false).unwrap();
+        assert!(plan.end_aside().is_err());
+        assert_eq!(plan.active_pass_id(), pass);
     }
 
     #[test]
