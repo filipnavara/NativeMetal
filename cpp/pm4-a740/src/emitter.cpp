@@ -2024,7 +2024,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     auto estimate_inner_cmd_dwords = [&](uint32_t idx) -> uint32_t {
         const auto &c = commands[idx];
         switch (c.opcode) {
-            case NM_CMD_NOP: return is_removed_draw(c) ? 46u : 2u;  // as the draw that was here
+            case NM_CMD_NOP: return is_removed_draw(c) ? 49u : 2u;  // as the draw that was here
             case NM_CMD_BIND_RENDER_PIPELINE:
                 // + SYSMEM SB6_FS_TEX load (9 dwords) after a framebuffer-fetch pipeline
                 // + optional SYSMEM GRAS_SC_CNTL single_prim_mode toggle (2 dwords)

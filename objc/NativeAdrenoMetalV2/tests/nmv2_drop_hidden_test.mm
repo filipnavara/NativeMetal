@@ -948,6 +948,90 @@ static int looseShapes(void) {
     return is.sysmem_emitted == was.sysmem_emitted + 1 ? (int)(nm_pm4_a740_get_loosened_shapes() - before) : -10;
 }
 
+// Hidden draws are taken out and large shapes leave the GPU's order, in the same direct passes. Read from the command stream, against what the
+// picture needs; what is taken out is not there and must neither hide a wait that is needed nor count.
+// 1. The limit does not change which draws are left.   2. A draw that reads its pixel runs in the GPU's order.
+// 3. It sees every overlapping draw before it: a barrier between, or both in the order.   4. A draw outside the order waits for those that read.
+// 5. The counter is the number of times the draws that are left leave the order.   6. With the limit 0 none does.
+static void together(int rounds, unsigned seed) {
+    struct Seen { size_t draw; bool ordered; uint32_t waits, barriers; };
+    auto read = [](Pass &p) {
+        const std::vector<uint32_t> w = p.stream();
+        const uint32_t reg = 0x8230;  // GRAS_SC_CNTL of the A8xx, bits 3 and 4: single_prim_mode
+        std::vector<Seen> out;
+        uint32_t mode = 0, waits = 0, barriers = 0;
+        bool cleaned = false;
+        for (size_t i = 0; i < w.size();) {
+            const uint32_t type = w[i] >> 28, op = w[i] >> 16 & 0x7f;
+            const size_t count = type == 7 ? w[i] & 0x3fff : w[i] & 0x7f;
+            if (type == 4) { const uint32_t first = w[i] >> 8 & 0x3ffff; if (reg >= first && reg < first + count) mode = w[i + 1 + reg - first] >> 3 & 3; }
+            else if (op == 0x5c) { for (size_t k = 0; k + 1 < count; k += 2) if (w[i + 1 + k] == reg) mode = w[i + 2 + k] >> 3 & 3; }
+            else if (op == 0x46) { const uint32_t event = w[i + 1] & 0xff; cleaned |= event == 29 || event == 33; }  // the color cache
+            else if (op == 0x26) { waits += 1; barriers += cleaned; }
+            else if (op == 0x38 && count == 7) {
+                const uint64_t at = (w[i + 5] | (uint64_t)w[i + 6] << 32) - p.ib.gpuAddress;
+                for (size_t d = 0; d < p.draws.size(); ++d) if (!p.draws[d].refused && at == (uint64_t)p.draws[d].corners[0].at[0] * 2) out.push_back({d, mode != 0, waits, barriers});
+                waits = barriers = 0; cleaned = false;
+            }
+            i += count + 1;
+        }
+        return out;
+    };
+    auto direct = [] { NmPm4PassEmitStats s; nm_pm4_a740_get_pass_emit_stats(&s); return s.sysmem_emitted; };
+    std::mt19937 rnd(seed);
+    uint64_t bad[7] = {}, left = 0, removed = 0, reading = 0, loosened = 0, instead = 0, other = 0;
+    for (int round = 0; round < rounds; ++round) @autoreleasepool {
+        Pass p(large, 256);
+        std::vector<Quad> before;
+        for (uint32_t i = 0, n = 4 + rnd() % 9; i < n; ++i) {
+            static const Kind often[8] = {kFill, kFill, kPicture, kPicture, kBlended, kBlended, kFetch, kFetch};
+            Quad q = {(float)(rnd() % 10 * 100), (float)(rnd() % 10 * 170), 0, 0};
+            q.x1 = q.x0 + (float)(100 + rnd() % 10 * 100); q.y1 = q.y0 + (float)(170 + rnd() % 10 * 170);
+            if (rnd() % 4 == 0) q = {0, 0, 1100, 1900};
+            else if (!before.empty() && rnd() % 2) q = before[rnd() % before.size()];
+            before.push_back(q);
+            p.draw(often[rnd() % 8], std::vector<Quad>(rnd() % 2 ? 12 : 1, q));  // 72 indices or 6
+        }
+        p.end();
+        const uint32_t limit = (uint32_t[]){64, 1, 73}[round % 3];
+        nm_pm4_a740_set_loose_shapes(0);
+        const uint64_t d0 = direct(), none = nm_pm4_a740_get_loosened_shapes();
+        const std::vector<Seen> plain = read(p);
+        bad[6] += nm_pm4_a740_get_loosened_shapes() != none;
+        nm_pm4_a740_set_loose_shapes(limit);
+        const std::vector<Seen> now = read(p);
+        const uint64_t counted = nm_pm4_a740_get_loosened_shapes() - none;
+        if (direct() != d0 + 2) { other += 1; continue; }
+        auto reads = [&](const Seen &s) { return p.draws[s.draw].kind == kFetch; };
+        auto large_ = [&](size_t d) { return p.draws[d].corners[0].at[1] >= (float)limit; };
+        auto meet = [&](size_t a, size_t b) { const Quad x = p.draws[a].quads[0], y = p.draws[b].quads[0]; return x.x0 < y.x1 && y.x0 < x.x1 && x.y0 < y.y1 && y.y0 < x.y1; };
+        bool same = now.size() == plain.size();
+        for (size_t i = 0; same && i < now.size(); ++i) same = now[i].draw == plain[i].draw;
+        bad[1] += !same;
+        uint64_t leaves = 0;
+        for (size_t i = 0; i < now.size(); ++i) {
+            reading += reads(now[i]);
+            bad[2] += reads(now[i]) && !now[i].ordered;
+            leaves += i && now[i - 1].ordered && !now[i].ordered;
+            uint32_t waits = now[i].waits, barriers = now[i].barriers;
+            for (size_t k = i; k-- > 0;) {
+                if (reads(now[i]) && !barriers && !(now[k].ordered && now[i].ordered) && meet(now[k].draw, now[i].draw)) bad[3] += 1;
+                if (!now[i].ordered && reads(now[k]) && !waits) bad[4] += 1;
+                waits += now[k].waits; barriers += now[k].barriers;
+            }
+        }
+        bad[5] += counted != leaves;
+        left += now.size(); removed += p.draws.size() - now.size(); loosened += leaves;
+        for (size_t d = 0; d < p.draws.size(); ++d)  // large, taken out, and it would have left the order
+            if (large_(d) && p.draws[d].kind != kFetch && std::none_of(now.begin(), now.end(), [&](const Seen &s) { return s.draw == d; })) instead += 1;
+    }
+    nm_pm4_a740_set_loose_shapes(64);
+    printf("both together: %d passes (%llu not drawn directly), %llu draws left, %llu taken out, %llu of these large; %llu read their pixel, %llu left the order; broken rules %llu %llu %llu %llu %llu %llu\n",
+           rounds, other, left, removed, instead, reading, loosened, bad[1], bad[2], bad[3], bad[4], bad[5], bad[6]);
+    check("both together: every rule holds", !bad[1] && !bad[2] && !bad[3] && !bad[4] && !bad[5] && !bad[6]);
+    check("both together: enough of each", other < (uint64_t)rounds / 10 && loosened > (uint64_t)rounds / 5 && reading > (uint64_t)rounds && (nm_v2_host_test_drop_mode() < 3 || instead > (uint64_t)rounds / 5));
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     if (argc == 2 && !strcmp(argv[1], "mode")) return 10 + (int)nm_v2_host_test_drop_mode();
@@ -1008,6 +1092,9 @@ int main(int argc, char **argv) {
         pictureCases();
         writtenCases();
         if (way() == 2) anyOrder(argc > 1 ? atoi(argv[1]) : 3000, argc > 2 ? (unsigned)atoi(argv[2]) : 7u);
+        together(argc > 1 ? atoi(argv[1]) : 1500, argc > 2 ? (unsigned)atoi(argv[2]) : 7u);
+        const char *shapes = getenv("NATIVE_METAL_LOOSE_SHAPES");
+        nm_pm4_a740_set_loose_shapes(shapes ? (uint32_t)atoi(shapes) : 64u);
         compare(argc > 1 ? atoi(argv[1]) : 1500, argc > 2 ? (unsigned)atoi(argv[2]) : 7u);
     }
     if (argc < 4) {  // what needs a process of its own, all at the same time
