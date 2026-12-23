@@ -4,7 +4,7 @@
 // How the passes are drawn, directly or in tiles, and which are joined must not change either: two processes, one without the switch, tell
 // what the command stream does for the same passes. Runs as a program named backboardd, because only the render server drops fills.
 // A process whose GPU has done 100,000 jobs must still take the same draws out, in the same time and with a list that has not grown.
-// Arguments: ROUNDS SEED [VALUE] for the random passes, with this value of the switch (4); bench VALUE [center|app] measures the CPU time instead; history JOBS.
+// Arguments: ROUNDS SEED [VALUE] for the random passes, with this value of the switch (4); bench VALUE [center|app] measures the CPU time instead; history JOBS; ring JOBS.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -411,47 +411,182 @@ static void cases(void) {
       expect("corners made smaller before the commit", p, false); }
 }
 
-// Buffers in which the GPU may have written the corners, each in its own way. The picture would be the same: the driver cannot know.
+// Buffers in which the GPU may write or has written the corners, each in its own way. Where it is kept the picture would be the same: the
+// driver cannot know. Jobs that are not done wait for an event, in a queue of their own.
+static void write(id<MTLCommandBuffer> cb, id<MTLBuffer> to) {
+    static id<MTLBuffer> source = [dev newBufferWithLength:4096 options:0];
+    id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+    [b copyFromBuffer:source sourceOffset:0 toBuffer:to destinationOffset:to.length - 64 size:64];
+    [b endEncoding];
+}
+static uint32_t way(void) { const char *e = getenv("NATIVE_METAL_DROP_EXACT"); return e ? (uint32_t)atoi(e) : 2u; }
 static void writtenCases(void) {
-    printf("== kept: corners that the GPU may have written\n");
+    const bool over = way() == 2;  // a write that is over does not count
+    printf("== corners that the GPU has written or may write, %s\n", over ? "until the writer is done" : "for good");
+    id<MTLCommandQueue> aside = [dev newCommandQueue];
+    id<MTLSharedEvent> event = [dev newSharedEvent];
+    uint64_t value = 0;
     for (size_t quads : {64, 512}) {  // from a slab, from the pool
         const char *from = quads == 64 ? "slab" : "pool";
         auto name = [&](const char *what) { static char text[200]; snprintf(text, sizeof text, "%s (%s)", what, from); return text; };
-        id<MTLBuffer> source = [dev newBufferWithLength:4096 options:0];
-        auto write = [&](id<MTLCommandBuffer> cb, id<MTLBuffer> to) {
-            id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
-            [b copyFromBuffer:source sourceOffset:0 toBuffer:to destinationOffset:to.length - 64 size:64];
-            [b endEncoding];
-        };
         auto two = [](Pass &p) { p.draw(kFill, {kAll}); p.draw(kFill, {kAll}); };
-        { Pass p(screen, quads); two(p); expect(name("a new buffer: taken out"), p, true); }
-        { Pass p(screen, quads); id<MTLCommandBuffer> c = [queue commandBuffer]; write(c, p.vb); [c commit]; [c waitUntilCompleted];
-          two(p); expect(name("written by a job that is done"), p, false, true); }
-        { Pass p(screen, quads); id<MTLCommandBuffer> c = [queue commandBuffer]; write(c, p.vb); [c commit];
-          two(p); expect(name("written by a job that is submitted"), p, false, true); }
-        { Pass p(screen, quads); id<MTLCommandBuffer> c = [queue commandBuffer]; write(c, p.vb);
-          two(p); expect(name("written by a job that is only encoded"), p, false, true); [c commit]; [c waitUntilCompleted]; }
+        id<MTLBuffer> vb = nil, ib = nil;  // live as long as the UI
+        auto fresh = [&] { vb = [dev newBufferWithLength:quads * 4 * sizeof(Vertex) options:0]; ib = [dev newBufferWithLength:quads * 32 options:0]; };
+        auto pass = [&](const char *what, bool drop) { Pass p(screen, quads); p.vb = vb; p.ib = ib; two(p); expect(name(what), p, drop, !drop); };
+        auto held = [&](id<MTLBuffer> to) {  // submitted, but it waits
+            id<MTLCommandBuffer> c = [aside commandBuffer];
+            [c encodeWaitForEvent:event value:++value];
+            write(c, to); [c commit];
+            return c;
+        };
+        auto finish = [&](id<MTLCommandBuffer> c) { event.signaledValue = value; [c waitUntilCompleted]; check(name("the writer is done"), c.status == MTLCommandBufferStatusCompleted); };
+        fresh();
+        pass("a new buffer: taken out", true);
+        for (int turn = 0; turn < 3; ++turn) {
+            id<MTLCommandBuffer> c = held(vb);
+            pass("the corners, the writer is not done", false);
+            finish(c);
+            pass("the corners, the writer is done", over);
+        }
+        fresh();
+        { id<MTLCommandBuffer> c = held(ib); pass("the indices, the writer is not done", false); finish(c); pass("the indices, the writer is done", over); }
+        fresh();
+        { id<MTLCommandBuffer> a = held(vb), b = [queue commandBuffer]; write(b, vb); [b commit]; [b waitUntilCompleted];
+          pass("two writers, only the later one is done", false); finish(a); pass("two writers, both are done", over); }
+        fresh();
+        { id<MTLCommandBuffer> c = [queue commandBuffer]; write(c, vb); pass("the writer is only encoded", false);
+          [c commit]; [c waitUntilCompleted]; pass("then it is done", over); }
+        fresh();
+        @autoreleasepool { id<MTLCommandBuffer> c = [queue commandBuffer]; write(c, vb); pass("the writer is only encoded, then dropped", false); }
+        pass("nobody writes any more", over);
+        fresh();
+        { id<MTLCommandBuffer> c = [aside commandBuffer]; pass("another job was made earlier and writes nothing", true); write(c, vb); [c commit]; [c waitUntilCompleted]; }
         { Pass p(screen, quads); two(p); id<MTLCommandBuffer> c = [queue commandBuffer]; write(c, p.vb);
           expect(name("written by another job after the draws were encoded"), p, false, true); [c commit]; [c waitUntilCompleted]; }
-        { Pass p(screen, quads); id<MTLCommandBuffer> c = [queue commandBuffer]; write(c, p.ib); [c commit];
-          two(p); expect(name("the indices are written"), p, false, true); }
-        { Pass p(screen, quads);
-          MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:16 height:16 mipmapped:NO];
+        fresh();
+        { id<MTLCommandBuffer> c = [queue commandBuffer]; id<MTLBlitCommandEncoder> b = [c blitCommandEncoder]; [b fillBuffer:vb range:NSMakeRange(0, 256) value:0]; [b endEncoding];
+          [c commit]; [c waitUntilCompleted]; pass("filled by a job that is done", over); }
+        fresh();
+        { Pass p(screen, quads); [p.enc endEncoding]; write(p.cb, vb); p.vb = vb; p.ib = ib; p.open(); two(p); expect(name("written by the same job before"), p, false, true); }
+        pass("and in the next job", over);
+        // Nobody has told of a write yet, but it can still come first.
+        fresh();
+        { Pass p(screen, quads); [p.enc endEncoding]; [p.cb encodeWaitForEvent:event value:++value]; p.open(); p.vb = vb; p.ib = ib; two(p);
+          const uint64_t v = value;
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC), dispatch_get_global_queue(0, 0), ^{ event.signaledValue = v; });
+          expect(name("this job waits for an event"), p, !over, over); }
+        { Pass p(screen, quads); [p.enc endEncoding]; [p.cb encodeWaitForEvent:event value:value]; p.open(); p.vb = vb; p.ib = ib; two(p); expect(name("the event has come already"), p, true); }
+        { id<MTLCommandBuffer> before = [queue commandBuffer]; [before enqueue];
+          Pass p(screen, quads); p.vb = vb; p.ib = ib; two(p);
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC), dispatch_get_global_queue(0, 0), ^{ [before commit]; });
+          expect(name("a job with its place before this one is still open"), p, !over, over); }
+        pass("a buffer nobody wrote, after all that", true);
+        fresh();
+        { MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:16 height:16 mipmapped:NO];
           d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-          id<MTLTexture> view = [p.vb newTextureWithDescriptor:d offset:0 bytesPerRow:256];
-          check(name("a texture in the buffer can be made"), view != nil);
-          two(p); expect(name("a texture that lies in the buffer"), p, false, true); }
+          @autoreleasepool {
+              id<MTLTexture> view = [vb newTextureWithDescriptor:d offset:0 bytesPerRow:256];
+              check(name("a texture in the buffer can be made"), view != nil);
+              pass("a texture lies in the buffer", false);
+          }
+          pass("a texture lay in the buffer", false); }
+        fresh();
         { MTLHeapDescriptor *h = [MTLHeapDescriptor new]; h.size = 1 << 20; h.storageMode = MTLStorageModeShared;
           id<MTLHeap> heap = [dev newHeapWithDescriptor:h];
-          Pass p(screen, quads); p.vb = [heap newBufferWithLength:quads * 4 * sizeof(Vertex) options:MTLResourceStorageModeShared];
-          check(name("a buffer in a heap can be made"), p.vb != nil);
-          two(p); expect(name("a buffer in a heap"), p, false, true); }
-        { Pass p(screen, quads); void *own = nullptr; const size_t size = 256 * 1024; if (posix_memalign(&own, 16384, size)) exit(1);
-          id<MTLBuffer> vb = [dev newBufferWithBytesNoCopy:own length:size options:0 deallocator:nil];
-          check(name("a buffer in the program's memory can be made"), vb != nil);
-          if (vb) p.vb = vb;
-          two(p); expect(name("a buffer in the program's memory"), p, false, true); }
+          vb = [heap newBufferWithLength:quads * 4 * sizeof(Vertex) options:MTLResourceStorageModeShared];
+          check(name("a buffer in a heap can be made"), vb != nil);
+          pass("a buffer in a heap", false); }
+        fresh();
+        { void *own = nullptr; const size_t size = 256 * 1024; if (posix_memalign(&own, 16384, size)) exit(1);
+          id<MTLBuffer> foreign = [dev newBufferWithBytesNoCopy:own length:size options:0 deallocator:nil];
+          check(name("a buffer in the program's memory can be made"), foreign != nil);
+          if (foreign) vb = foreign;
+          pass("a buffer in the program's memory", false); }
     }
+}
+
+// Jobs in any order, some held by an event, that write into six buffers, and passes that read them. A fill may go only if no job that is not
+// done has written the corners or the indices, and must go when all jobs are done.
+static void anyOrder(int rounds, unsigned seed) {
+    std::mt19937 rnd(seed);
+    struct Job { id<MTLCommandBuffer> cb; id<MTLSharedEvent> event; uint32_t writes; };
+    std::vector<Job> jobs;
+    id<MTLCommandQueue> aside[4];
+    for (id<MTLCommandQueue> __strong &q : aside) q = [dev newCommandQueue];
+    id<MTLBuffer> six[6];
+    for (int i = 0; i < 6; ++i) six[i] = [dev newBufferWithLength:i % 2 ? 16384 : 262144 options:0];
+    int wrong = 0, missed = 0, went = 0, kept = 0, idle = 0;
+    for (int round = 0; round < rounds; ++round) @autoreleasepool {
+        if (jobs.size() < 4 && rnd() % 3 == 0) {
+            Job j = {nil, [dev newSharedEvent], 0};
+            for (id<MTLCommandQueue> q : aside) if (std::none_of(jobs.begin(), jobs.end(), [&](const Job &o) { return o.cb.commandQueue == q; })) { j.cb = [q commandBuffer]; break; }
+            [j.cb encodeWaitForEvent:j.event value:1];
+            for (uint32_t i = rnd() % 3; i; --i) { const uint32_t to = rnd() % 6; write(j.cb, six[to]); j.writes |= 1u << to; }
+            if (rnd() % 4) [j.cb commit];
+            jobs.push_back(j);
+        }
+        if (!jobs.empty() && rnd() % 3 == 0) {
+            const size_t i = rnd() % jobs.size();
+            jobs[i].event.signaledValue = 1;
+            if (jobs[i].cb.status < MTLCommandBufferStatusCommitted) [jobs[i].cb commit];
+            [jobs[i].cb waitUntilCompleted];
+            jobs.erase(jobs.begin() + (long)i);
+        }
+        const uint32_t v = rnd() % 6, x = rnd() % 6;
+        if (v == x) continue;
+        uint32_t busy = 0;
+        for (const Job &j : jobs) busy |= j.writes;
+        Pass p(screen); p.vb = six[v]; p.ib = six[x];
+        p.draw(kFill, {kAll}); p.draw(kFill, {kAll});
+        const bool gone = of(p.end(), @"removed") == 1;
+        if (busy >> v & 1 || busy >> x & 1) { wrong += gone; kept += !gone; } else went += gone;
+        if (jobs.empty()) { idle += 1; missed += !gone; }
+    }
+    for (Job &j : jobs) { j.event.signaledValue = 1; if (j.cb.status < MTLCommandBufferStatusCommitted) [j.cb commit]; [j.cb waitUntilCompleted]; }
+    printf("jobs in any order: %d gone although a writer was not done, %d kept for that, %d gone; %d without any job, %d of them kept\n", wrong, kept, went, idle, missed);
+    check("jobs in any order: nothing goes while a writer is not done", !wrong && kept > rounds / 20);
+    check("jobs in any order: everything goes when all are done", !missed && idle > rounds / 20);
+}
+
+// QuartzCore's pool of corners: buffers of 256 KiB that are never freed, the one given back last comes first, and now and then a job writes a
+// result into one of them. What part of the fills goes at first and in the end?
+static void ring(int jobs) {
+    struct Job { id<MTLCommandBuffer> cb; std::vector<id<MTLBuffer>> used; };
+    std::vector<id<MTLBuffer>> pool;
+    std::vector<Job> flying;
+    std::mt19937 rnd(5);
+    size_t made = 0;
+    auto take = [&] { if (pool.empty()) { made += 1; return [dev newBufferWithLength:262144 options:0]; } id<MTLBuffer> b = pool.back(); pool.pop_back(); return b; };
+    const int part = jobs / 10;
+    int gone[2] = {};
+    uint64_t sum[2][3] = {};
+    for (int j = 0; j < jobs; ++j) @autoreleasepool {
+        while (flying.size() > rnd() % 3) {
+            [flying[0].cb waitUntilCompleted];
+            for (id<MTLBuffer> b : flying[0].used) pool.push_back(b);
+            flying.erase(flying.begin());
+        }
+        Pass p(screen, 1);
+        p.vb = take(); p.ib = take();
+        std::vector<id<MTLBuffer>> used = {p.vb, p.ib};
+        for (int k = 0; k < 9; ++k) p.draw(kFill, {{0, 0, 20.0f + (float)k, 64}});
+        [p.enc endEncoding];
+        if (j > part && rnd() % 20 == 0) { used.push_back(take()); write(p.cb, used.back()); }  // the brightness behind a layer
+        [p.cb commit];
+        NSDictionary *got = nm_v2_host_test_drop_counts();
+        if (j < part || j >= jobs - part) {
+            const int late = j >= part;
+            gone[late] += of(got, @"removed") == 8;
+            const NSString *names[3] = {@"written", @"finished", @"open"};
+            for (int k = 0; k < 3; ++k) sum[late][k] += of(got, (NSString *)names[k]);
+        }
+        flying.push_back({p.cb, used});
+    }
+    for (Job &f : flying) [f.cb waitUntilCompleted];
+    for (int late = 0; late < 2; ++late)
+        printf("RING way %u, %s %d jobs: all fills gone in %d; written %llu finished %llu open %llu; %zu buffers\n", way(), late ? "last" : "first", part, gone[late], sum[late][0], sum[late][1], sum[late][2], made);
+    if (way() == 1) check("a pool that lives as long as the UI: the fault, nothing goes any more", gone[0] == part && gone[1] < part / 20 && sum[1][1] > 0);
+    else check("a pool that lives as long as the UI: all still goes", gone[0] == part && gone[1] > part * 95 / 100 && sum[1][1] > 0);
 }
 
 static size_t sQuads = 64;  // of the random passes' buffers: 64 come from a slab, 512 from the pool
@@ -462,7 +597,17 @@ static void compare(int rounds, unsigned seed) {
     int wrong = 0, visible = 0;
     uint64_t draws = 0, removed = 0, fills = 0, lost = 0, could = 0, did = 0, pictures = 0;
     for (int round = 0; round < rounds && wrong < 5; ++round) @autoreleasepool {
+        const bool again = round % 4 == 1 && way() == 2;  // buffers that live long and were written by a job that is done
+        static id<MTLBuffer> longVb[2], longIb[2];
+        const int size = sQuads == 512;
+        if (again) {
+            if (!longVb[size]) { longVb[size] = [dev newBufferWithLength:sQuads * 4 * sizeof(Vertex) options:0]; longIb[size] = [dev newBufferWithLength:sQuads * 32 options:0]; }
+            id<MTLCommandBuffer> c = [queue commandBuffer];
+            write(c, longVb[size]); write(c, longIb[size]);
+            [c commit]; [c waitUntilCompleted];
+        }
         Pass p(screen, sQuads);
+        if (again) { p.vb = longVb[size]; p.ib = longIb[size]; }
         p.seed = round * 100 + 1;
         auto coordinate = [&](bool high) -> float {
             // Often the border or a few common lines, so that edges meet; then moved by nothing, a part of a pixel, or almost nothing.
@@ -793,6 +938,7 @@ int main(int argc, char **argv) {
         if (measure) { bench(argc > 3, argc > 3 && !strcmp(argv[3], "app")); return 0; }
         if (tellWays) { ways(); return 0; }
         const bool old = argc == 3 && !strcmp(argv[1], "history");
+        if (argc == 3 && !strcmp(argv[1], "ring")) { ring(atoi(argv[2])); return sFailed != 0; }
         mac = MTLCreateSystemDefaultDevice();
         if (!mac) { printf("FAIL: this Mac has no GPU to draw with\n"); return 1; }
         printf("drawn by %s\n", mac.name.UTF8String);
@@ -814,27 +960,30 @@ int main(int argc, char **argv) {
         cases();
         pictureCases();
         writtenCases();
+        if (way() == 2) anyOrder(argc > 1 ? atoi(argv[1]) : 3000, argc > 2 ? (unsigned)atoi(argv[2]) : 7u);
         compare(argc > 1 ? atoi(argv[1]) : 1500, argc > 2 ? (unsigned)atoi(argv[2]) : 7u);
     }
-    if (argc < 4) {  // the same with fills only
-        NSTask *t = [NSTask new];
-        t.executableURL = [NSURL fileURLWithPath:@(argv[0])];
-        t.arguments = @[@(argc > 1 ? argv[1] : "1500"), @(argc > 2 ? argv[2] : "7"), @"2"];
-        NSError *e = nil;
-        const bool ran = [t launchAndReturnError:&e];
-        if (ran) [t waitUntilExit];
-        for (NSString *exact : {@"1", @"0"}) {
-            NSTask *a = [NSTask new];
-            a.executableURL = t.executableURL;
-            a.arguments = @[@"history", @"100000"];
+    if (argc < 4) {  // what needs a process of its own, all at the same time
+        NSString *rounds = @(argc > 1 ? argv[1] : "1500"), *seed = @(argc > 2 ? argv[2] : "7");
+        struct { NSString *exact; NSArray *arguments; const char *what; NSTask *task; } more[] = {
+            {nil, @[rounds, seed, @"2"], "the same with the switch at 2", nil},
+            {@"1", @[@"1500", @"7", @"4"], "all cases, written for good", nil},
+            {@"2", @[@"history", @"100000"], "after 100,000 jobs", nil}, {@"1", @[@"history", @"100000"], "after 100,000 jobs, written for good", nil},
+            {@"0", @[@"history", @"100000"], "after 100,000 jobs, the filters", nil}, {@"2", @[@"ring", @"20000"], "a pool that lives long", nil},
+            {@"1", @[@"ring", @"20000"], "a pool that lives long, written for good", nil}};
+        for (auto &m : more) {
+            m.task = [NSTask new];
+            m.task.executableURL = [NSURL fileURLWithPath:@(argv[0])];
+            m.task.arguments = m.arguments;
             NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
-            env[@"NATIVE_METAL_DROP_EXACT"] = exact;
-            a.environment = env;
-            const bool went = [a launchAndReturnError:&e];
-            if (went) [a waitUntilExit];
-            check(exact.intValue ? "after 100,000 jobs" : "after 100,000 jobs, the old way", went && a.terminationReason == NSTaskTerminationReasonExit && a.terminationStatus == 0);
+            env[@"NATIVE_METAL_DROP_EXACT"] = m.exact;
+            m.task.environment = env;
+            if (![m.task launchAndReturnError:nil]) m.task = nil;
         }
-        check("the same with the switch at 2", ran && t.terminationReason == NSTaskTerminationReasonExit && t.terminationStatus == 0);
+        for (auto &m : more) {
+            [m.task waitUntilExit];
+            check(m.what, m.task && m.task.terminationReason == NSTaskTerminationReasonExit && m.task.terminationStatus == 0);
+        }
     }
     printf(sFailed ? "DROP HIDDEN TEST FAILED: %d\n" : "DROP HIDDEN TEST PASSED\n", sFailed);
     return sFailed != 0;

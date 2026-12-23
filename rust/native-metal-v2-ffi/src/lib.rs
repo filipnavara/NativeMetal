@@ -7486,15 +7486,15 @@ pub extern "C" fn nm_v2_device_watch_writes(dev: *mut NmV2Device) {
     let d = unsafe { &*dev };
     let watch = d.write_watch.get_or_init(Default::default);
     // What makes `nm_v2_token_never_gpu_written` say no, except that a view counts from now on and not from before.
-    for f in [&d.gpu_dirty_filter, &d.batch_write_filter, &d.view_alias_filter] {
-        f.set_watch(Arc::clone(watch));
-    }
+    d.gpu_dirty_filter.set_watch(Arc::clone(watch), false);
+    d.batch_write_filter.set_watch(Arc::clone(watch), false);
+    d.view_alias_filter.set_watch(Arc::clone(watch), true);
 }
 
 /// A buffer was made with this token of its own. Returns a flag, null without a list: not 0 as soon as a batch writes the token, or a view
-/// of it is made. It may be read until `nm_v2_watch_end`.
+/// of it is made (then all ones, for good). `nm_v2_watch_is_over` tells what it means. It may be read until `nm_v2_watch_end`.
 #[unsafe(no_mangle)]
-pub extern "C" fn nm_v2_watch_begin(dev: *mut NmV2Device, token_id: u64) -> *const u8 {
+pub extern "C" fn nm_v2_watch_begin(dev: *mut NmV2Device, token_id: u64) -> *const u64 {
     if dev.is_null() || token_id == 0 {
         return core::ptr::null();
     }
@@ -7508,6 +7508,37 @@ pub extern "C" fn nm_v2_watch_end(dev: *mut NmV2Device, token_id: u64) {
             w.end(token_id);
         }
     }
+}
+
+fn watch_of<'a>(dev: *mut NmV2Device) -> Option<&'a Arc<metal_plan::WriteWatch>> {
+    if dev.is_null() { None } else { unsafe { &*dev }.write_watch.get() }
+}
+
+/// The job that is being encoded writes this token in a way no batch tells of (or will tell of only later).
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_watch_note(dev: *mut NmV2Device, token_id: u64) {
+    if let Some(w) = watch_of(dev) {
+        w.note(token_id);
+    }
+}
+
+/// A command buffer was made; 0 without a list. The number goes to `nm_v2_watch_job_done` when all of it is done, or if it never runs.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_watch_job_made(dev: *mut NmV2Device) -> u64 {
+    watch_of(dev).map_or(0, |w| w.job_made())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_watch_job_done(dev: *mut NmV2Device, number: u64) {
+    if let Some(w) = watch_of(dev) {
+        w.job_done(number);
+    }
+}
+
+/// 1: every command buffer that can have made the writes in this value of a flag is done.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_watch_is_over(dev: *mut NmV2Device, written: u64) -> u32 {
+    watch_of(dev).map_or(0, |w| u32::from(w.is_over(written)))
 }
 
 /// How many buffers are in the list.
