@@ -6,7 +6,8 @@ The test binary links:
   * `native-metal-v2-ffi` built with `--features host-mock` (Rust `MockXnuTransport`, NOP-IB submits),
   * the pm4-a740 sources,
   * NativeAdrenoMetalV2.mm compiled with `-DNM_V2_HOST_TEST=1 -DNM_V2_NO_AIR_COMPILER=1`,
-  * objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm, and in a second program nmv2_screen_surface_test.mm,
+  * objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm, and in programs of their own nmv2_screen_surface_test.mm and
+    nmv2_drop_hidden_test.mm (which also needs this Mac's own GPU),
 against the host SDK's Metal.framework, so no Adreno hardware or kernel extension is needed.
 
 With --mesa-src/--mesa-build (or NM_MESA_SRC/NM_MESA_BUILD, as for cpp/air-to-nir/tools/run_air_tests.py)
@@ -87,6 +88,8 @@ def main() -> int:
         env = os.environ.copy()
         cargo_target = Path(env.get("CARGO_TARGET_DIR") or (td_path / "cargo-target"))
         env["CARGO_TARGET_DIR"] = str(cargo_target)
+        # Without it a commit needs more stack than the queue threads of the tests have.
+        env.setdefault("CARGO_PROFILE_DEV_OPT_LEVEL", "1")
 
         run(
             [
@@ -135,11 +138,12 @@ def main() -> int:
             run(clang + ["-c", str(pm4_dir / src_rel), "-o", str(obj)])
             objs.append(str(obj))
         for src in (objc_dir / "NativeAdrenoMetalV2.mm", objc_dir / "tests/nmv2_objc_runtime_test.mm",
-                    objc_dir / "tests/nmv2_screen_surface_test.mm"):
+                    objc_dir / "tests/nmv2_screen_surface_test.mm", objc_dir / "tests/nmv2_drop_hidden_test.mm"):
             obj = td_path / (src.stem + ".o")
             run(clang + objc_flags + ["-c", str(src), "-o", str(obj)])
             objs.append(str(obj))
-        # Its own process, and by its name the render server.
+        # Their own processes, and by their name the render server.
+        drop_obj = objs.pop()
         screen_obj = objs.pop()
         runtime_obj = objs.pop()
 
@@ -172,8 +176,9 @@ def main() -> int:
                     mesa_libs += [f"-L{zdir}", "-lzstd"]
                     break
 
-        for name, test_obj in (("backboardd", screen_obj), ("nmv2_objc_runtime_test", runtime_obj)):
+        for name, test_obj in (("backboardd", screen_obj), ("drop/backboardd", drop_obj), ("nmv2_objc_runtime_test", runtime_obj)):
             bin_path = td_path / name
+            bin_path.parent.mkdir(exist_ok=True)
             run(
                 [
                     "xcrun",

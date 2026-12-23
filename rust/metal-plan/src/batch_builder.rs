@@ -642,6 +642,8 @@ pub struct CommandPlan {
     oq_scratch: Option<(NmResourceToken, u64, u32)>,
     /// Commit-time patchable direct ST6_UBO entries: `(patch_id, ops_index)`.
     ubo_patch_entries: Vec<(u32, usize)>,
+    /// Where the draws named by `mark_last_draw` are in `ops`.
+    marked_draws: Vec<usize>,
     /// Conservative emitter IB budget limits used to ensure planner GMEM fusion never exceeds
     /// `pm4-a740` `IbLimits` (#250.1). Defaults match `IbLimits::default()` (`16384 / 256 / 1024`).
     max_ib_dwords: u32,
@@ -739,6 +741,7 @@ impl CommandPlan {
             pass_separate_stencil: Vec::new(),
             oq_scratch: None,
             ubo_patch_entries: Vec::new(),
+            marked_draws: Vec::new(),
             max_ib_dwords: 16384,
             max_ib_bo_refs: 256,
             max_ib_relocs: 1024,
@@ -771,6 +774,7 @@ impl CommandPlan {
             pass_separate_stencil: Vec::new(),
             oq_scratch: None,
             ubo_patch_entries: Vec::new(),
+            marked_draws: Vec::new(),
             max_ib_dwords: 16384,
             max_ib_bo_refs: 256,
             max_ib_relocs: 1024,
@@ -825,6 +829,7 @@ impl CommandPlan {
         self.pass_separate_stencil.clear();
         self.oq_scratch = None;
         self.ubo_patch_entries.clear();
+        self.marked_draws.clear();
         self.committed = false;
     }
 
@@ -959,6 +964,8 @@ impl CommandPlan {
         if other.ops.is_empty() && other.explicit_leases.is_empty() {
             return Ok(());
         }
+        self.marked_draws.clear();
+        other.marked_draws.clear();
         if self.ops.is_empty()
             && self.explicit_leases.is_empty()
             && self.next_pass_id == 1
@@ -1269,6 +1276,9 @@ impl CommandPlan {
             Err(e) => {
                 self.ops.truncate(ops_len);
                 self.ubo_patch_entries.truncate(patch_len);
+                while self.marked_draws.last().is_some_and(|&at| at >= ops_len) {
+                    self.marked_draws.pop();
+                }
                 self.arenas.truncate_to(arena_mark);
                 self.explicit_leases.rollback_tx();
                 Err(e)
@@ -2507,6 +2517,60 @@ impl CommandPlan {
         Ok(())
     }
 
+    /// Names the draw recorded last, for `remove_marked_draws`: its number and its pass. None if the last operation is no draw or
+    /// that draw already has a number, so a draw that was refused never gets one.
+    pub fn mark_last_draw(&mut self) -> Option<(u32, u32)> {
+        let at = self.ops.len().checked_sub(1)?;
+        if self.active_pass_id == 0 || !is_draw_op(&self.ops[at]) || self.marked_draws.last().is_some_and(|&last| last >= at) {
+            return None;
+        }
+        self.marked_draws.push(at);
+        Some((self.marked_draws.len() as u32 - 1, self.active_pass_id))
+    }
+
+    /// Takes the named draws out and forgets all names. Everything else stays: state set for them, barriers, leases. Changes nothing
+    /// and returns None if one of the numbers is wrong.
+    pub fn remove_marked_draws(&mut self, numbers: &[u32]) -> Option<usize> {
+        let mut gone = Vec::with_capacity(numbers.len());
+        for &n in numbers {
+            let at = *self.marked_draws.get(n as usize)?;
+            if self.committed || !self.ops.get(at).is_some_and(is_draw_op) {
+                return None;
+            }
+            gone.push(at);
+        }
+        self.marked_draws.clear();
+        gone.sort_unstable();
+        gone.dedup();
+        let Some(&first) = gone.first() else {
+            return Some(0);
+        };
+        let (mut to, mut next) = (first, 0);
+        for from in first..self.ops.len() {
+            if gone.get(next) == Some(&from) {
+                next += 1;
+            } else {
+                self.ops[to] = self.ops[from];
+                to += 1;
+            }
+        }
+        self.ops.truncate(to);
+        for (_, op_idx) in &mut self.ubo_patch_entries {
+            *op_idx -= gone.partition_point(|&g| g < *op_idx);
+        }
+        Some(gone.len())
+    }
+
+    /// For tests: ends the open pass and goes on in a new one with the same targets.
+    pub fn split_active_pass(&mut self) -> Result<u32, PlanError> {
+        let Some(at) = self.active_pass_desc else {
+            return Err(PlanError::PassNotOpen);
+        };
+        let desc = self.arenas.pass_descs[at as usize].clone();
+        self.end_render_pass()?;
+        self.begin_render_pass_with_desc(desc, false)
+    }
+
     pub fn draw_primitives(
         &mut self,
         prim_type: PrimitiveType,
@@ -3074,6 +3138,11 @@ impl CommandPlan {
                         *op_idx += 1;
                     }
                 }
+                for op_idx in &mut self.marked_draws {
+                    if *op_idx >= pos {
+                        *op_idx += 1;
+                    }
+                }
                 return;
             }
         }
@@ -3104,6 +3173,9 @@ impl CommandPlan {
             },
         );
         for &mut (_, ref mut op_idx) in &mut self.ubo_patch_entries {
+            *op_idx += 1;
+        }
+        for op_idx in &mut self.marked_draws {
             *op_idx += 1;
         }
     }
@@ -12947,6 +13019,51 @@ mod occlusion_query_tests {
         assert_eq!(merge_barrier_res_hints(4 | 64, 4 | 64), 4 | 64);
         assert_eq!(merge_barrier_res_hints(1 | 2 | 128, 4), 1 | 2 | 128);
         assert_eq!(merge_barrier_res_hints(1 | 32, 1 | 2 | 128), 1 | 2 | 128);
+    }
+
+    #[test]
+    fn marked_draws_are_removed_wherever_they_moved() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let buf = reg_buf(&mut reg, 10, 4096);
+        let mut plan = CommandPlan::new(77, BackendKind::XnuAdreno, 0, 0);
+        assert_eq!(plan.mark_last_draw(), None); // nothing recorded
+        plan.begin_render_pass(false).unwrap();
+        assert_eq!(plan.mark_last_draw(), None); // no draw
+        let mut numbers = Vec::new();
+        for n in 0..6 {
+            plan.set_blend_color([n as f32; 4]).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, n, 3, 1, 0).unwrap();
+            if n % 2 == 0 {
+                numbers.push(plan.mark_last_draw().unwrap().0);
+                assert_eq!(plan.mark_last_draw(), None); // it has a number already
+            }
+        }
+        // An operation put before the pass and one put before everything move the draws.
+        plan.blit_copy_buffer_before_active_pass(buf, 0, buf, 64, 16);
+        plan.prepend_blit_copy_buffer(buf, 0, buf, 128, 16);
+        plan.end_render_pass().unwrap();
+        plan.ubo_patch_entries = (0..plan.ops.len()).map(|at| (at as u32, at)).collect();
+        let before = plan.ops.clone();
+        assert_eq!(plan.remove_marked_draws(&[0, 3]), None); // number 3 was never given
+        assert_eq!(plan.ops.len(), before.len());
+        assert_eq!(plan.remove_marked_draws(&[numbers[2], numbers[0], numbers[2]]), Some(2));
+        let draws = |ops: &[PlannedOp]| -> Vec<u32> {
+            ops.iter()
+                .filter_map(|op| match op {
+                    PlannedOp::DrawPrimitives { vertex_start, .. } => Some(*vertex_start),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(draws(&before), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(draws(&plan.ops), [1, 2, 3, 5]);
+        assert_eq!(plan.ops.len(), before.len() - 2);
+        for &(was, at) in &plan.ubo_patch_entries {
+            if !is_draw_op(&before[was as usize]) {
+                assert_eq!(format!("{:?}", plan.ops[at]), format!("{:?}", before[was as usize]));
+            }
+        }
+        assert_eq!(plan.remove_marked_draws(&[0]), None); // the numbers are forgotten
     }
 
     #[test]

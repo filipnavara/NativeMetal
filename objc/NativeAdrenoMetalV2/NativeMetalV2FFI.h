@@ -224,6 +224,9 @@ int32_t nm_v2_batch_snapshot_write_root_bloom(NmV2Device *dev, NmV2CommandBatch 
 int32_t nm_v2_batch_create(NmV2Device *dev, NmV2CommandBatch **out_batch);
 void nm_v2_batch_destroy(NmV2CommandBatch *batch);
 uint32_t nm_v2_batch_op_count(const NmV2CommandBatch *batch);
+// Names the draw recorded last (its render pass goes to *pass), or returns -1; and takes named draws out again before the commit.
+int32_t nm_v2_batch_mark_draw(NmV2CommandBatch *batch, uint32_t *pass);
+int32_t nm_v2_batch_remove_draws(NmV2CommandBatch *batch, const uint32_t *numbers, uint32_t count);
 int32_t nm_v2_batch_merge_from(NmV2CommandBatch *dst, NmV2CommandBatch *src);
 
 int32_t nm_v2_batch_blit_fill_buffer(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,

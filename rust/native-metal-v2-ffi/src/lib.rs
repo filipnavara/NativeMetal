@@ -5278,6 +5278,81 @@ pub extern "C" fn nm_v2_batch_op_count(batch: *const NmV2CommandBatch) -> u32 {
     }
 }
 
+/// Names the draw recorded last: `*pass` is its render pass, and the number goes to `nm_v2_batch_remove_draws`. -1: there is none.
+/// # Safety
+/// `batch` and `pass` are valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_batch_mark_draw(batch: *mut NmV2CommandBatch, pass: *mut u32) -> i32 {
+    if batch.is_null() || pass.is_null() {
+        return -1;
+    }
+    let b = unsafe { &*batch };
+    let Ok(mut p) = b.plan.lock() else {
+        return -1;
+    };
+    match p.mark_last_draw() {
+        Some((number, pass_id)) if number <= i32::MAX as u32 => {
+            unsafe { *pass = pass_id };
+            number as i32
+        }
+        _ => -1,
+    }
+}
+
+/// Takes the draws with these numbers out of the batch and forgets all numbers. All of them or, on an error, none.
+/// # Safety
+/// `numbers` has `count` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_batch_remove_draws(batch: *mut NmV2CommandBatch, numbers: *const u32, count: u32) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || numbers.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.remove_marked_draws(unsafe { core::slice::from_raw_parts(numbers, count as usize) }) {
+            Some(_) => NM_V2_OK,
+            None => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+/// The last commit as the PM4 emitter would get it (the mock emits nothing), its address space generation and the chip.
+#[cfg(feature = "host-mock")]
+static LAST_BATCH: Mutex<(Vec<u8>, [u64; 2])> = Mutex::new((Vec::new(), [0; 2]));
+
+/// The length of the last commit's batch, and up to `room` bytes of it. `about`: generation, chip.
+/// # Safety
+/// `to` has `room` bytes, `about` two entries.
+#[cfg(feature = "host-mock")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_test_last_batch(to: *mut u8, room: usize, about: *mut u64) -> usize {
+    let Ok(last) = LAST_BATCH.lock() else {
+        return 0;
+    };
+    unsafe {
+        core::ptr::copy_nonoverlapping(last.1.as_ptr(), about, 2);
+        if room > 0 {
+            core::ptr::copy_nonoverlapping(last.0.as_ptr(), to, last.0.len().min(room));
+        }
+    }
+    last.0.len()
+}
+
+#[cfg(feature = "host-mock")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_test_split_pass(batch: *mut NmV2CommandBatch) -> i32 {
+    guard_ffi(|| match unsafe { &*batch }.plan.lock() {
+        Ok(mut p) => match p.split_active_pass() {
+            Ok(_) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        },
+        Err(_) => NM_V2_ERR_PLAN,
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_batch_merge_from(
     dst: *mut NmV2CommandBatch,
@@ -11833,6 +11908,12 @@ fn batch_commit_impl(
                 return NM_V2_ERR_PLAN;
             }
         };
+        #[cfg(feature = "host-mock")]
+        if let Ok(mut last) = LAST_BATCH.lock() {
+            last.0.clear();
+            last.0.extend_from_slice(&frozen.batch_bytes);
+            last.1 = [frozen.address_space_generation, d.chip_id as u64];
+        }
         let prof_ser_us = prof_t0.map_or(0u64, |t| t.elapsed().as_micros() as u64);
         let prof_t1 = if prof_ts_va != 0 { Some(std::time::Instant::now()) } else { None };
 
