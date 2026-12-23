@@ -3613,7 +3613,7 @@ struct NMV2BufVaEntry {
 - (void)_freeTier2TexSlot:(uint32_t)slot;
 - (uint32_t)_allocTier2SmpSlotWithDwords:(const uint32_t[16])dwords;
 - (void)_freeTier2SmpSlot:(uint32_t)slot;
-- (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp;
+- (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp create:(BOOL)create;
 - (NMV2TransientBO *)_popTransientBOForKind:(uint16_t)kind alignedBytes:(uint64_t)alignedBytes;
 - (void)_recycleTransientBO:(NMV2TransientBO *)bo;
 - (NMV2TransientBO *)_allocSharedArenaSliceForDevice:(id<MTLDevice>)device
@@ -9406,9 +9406,14 @@ nmv2_ios_root_unlocked:
         }
     }
 }
-- (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp {
+// The heaps exist from the first texture or sampler handle on. A shader that reads them can run before that, when every handle it is given
+// is nil: with `create` they are made then, so that its slot 0 is the null descriptor and not a read through a stale base address.
+- (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp create:(BOOL)create {
     if (!_tier2HeapsReady.load(std::memory_order_acquire)) {
-        return NO;
+        if (!create) return NO;
+        NMV2_LOCK_RAW(_tier2HeapLock) {
+            if (![self _ensureTier2HeapsLocked]) return NO;
+        }
     }
     if (outTex) *outTex = _tier2TexHeap;
     if (outSmp) *outSmp = _tier2SmpHeap;
@@ -10926,6 +10931,7 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     uint32_t _vsDriverParamDwords;
     BOOL _vsWritesPsize;
     uint32_t _vsClipMask;
+    BOOL _usesTier2Heaps; // NM_AIR_REFL_USES_TIER2_HEAPS
     uint32_t _shaderFlags;
     uint32_t _idivUboCount;
     uint32_t _idivUboSlots[8];
@@ -11198,6 +11204,7 @@ struct NMV2FastSpecEntry {
     uint32_t _sharedSizeBytes;
     uint32_t _threadsizeMode;
     BOOL _usesSimdgroupMatrix;
+    BOOL _usesTier2Heaps;
     uint32_t _reflectFlags;
     uint32_t _localIdRegid;
     uint32_t _wgidConstid;
@@ -11370,6 +11377,7 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
     uint64_t _fsRwTexSlotMaskLo;
     uint64_t _fsRwTexSlotMaskHi;
     uint32_t _fsFbFetchMask;
+    BOOL _usesTier2Heaps;
     uint32_t _fsColorWriteMask;
     uint32_t _maxBindlessSlot;   // max of the VS and FS reflected slots (shared descriptor set 0)
     uint32_t _vsMaxBindlessSlot;
@@ -20117,6 +20125,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         fn->_constantDataOffset = r.constant_data_offset;
         fn->_constantDataSize = r.constant_data_size;
         fn->_shaderFlags = 0;
+        fn->_usesTier2Heaps = (r.flags & NM_AIR_REFL_USES_TIER2_HEAPS) ? YES : NO;
         if (r.flags & NM_AIR_REFL_EARLY_PREAMBLE) fn->_shaderFlags |= 1u << 0;
         if (r.flags & NM_AIR_REFL_DOUBLE_THREADSIZE) fn->_shaderFlags |= 1u << 1;
         if (r.flags & NM_AIR_REFL_CS_ROUND_ROBIN) fn->_shaderFlags |= 1u << 3;
@@ -22166,6 +22175,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_vsWritesPsize = src->_vsWritesPsize;
     fn->_vsClipMask = src->_vsClipMask;
     fn->_shaderFlags = src->_shaderFlags;
+    fn->_usesTier2Heaps = src->_usesTier2Heaps;
     fn->_csLocalIdRegid = src->_csLocalIdRegid;
     fn->_csWgidConstid = src->_csWgidConstid;
     fn->_csWgsizeConstid = src->_csWgsizeConstid;
@@ -34616,12 +34626,17 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (!_tier2HeapsBound) {
         NMV2DeviceState *devSt = _cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device);
         NmV2ResourceInfo t2Tex{}, t2Smp{};
-        if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
+        if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp create:_pipeline->_usesTier2Heaps]) {
             (void)nm_v2_batch_set_compute_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
                                                    t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
             (void)nm_v2_batch_set_compute_bindless(_cmdBuf->_batch, 3u, t2Smp.token_id,
                                                    t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags);
             _tier2HeapsBound = YES;
+        } else if (_pipeline->_usesTier2Heaps) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"no memory for the texture and sampler heaps");
+            }
+            return;
         }
     }
 
@@ -37086,13 +37101,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (!_tier2HeapsBound) {
         NMV2DeviceState *devSt = nm_v2_cb_device_state(_cmdBuf);
         NmV2ResourceInfo t2Tex{}, t2Smp{};
-        if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
+        if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp create:_pipeline->_usesTier2Heaps]) {
             (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
                                                     t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
             (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 3u, t2Smp.token_id,
                                                     t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags);
             _tier2HeapsBound = YES;
             tier2JustBound = YES;
+        } else if (_pipeline->_usesTier2Heaps) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"no memory for the texture and sampler heaps");
+            }
+            return NO;
         }
     }
 
@@ -45304,6 +45324,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         ? ((fn->_shaderFlags & (1u << 1)) ? 1u : 0u)
         : ((fn->_shaderFlags & (1u << 1)) ? 1u : (fn->_fullRegs <= 12u ? 1u : 0u));
     pso->_usesSimdgroupMatrix = ((fn->_shaderFlags & (1u << 6)) != 0u);
+    pso->_usesTier2Heaps = fn->_usesTier2Heaps;
     pso->_needsWgsSpec = ((fn->_shaderFlags & ((1u << 7) | (1u << 8))) != 0u);
     // Match NM_CS_REFLECT_* bits in ib_writer.hpp and Mesa tu_shader.cc:2220-2236:
     // EARLY_PREAMBLE(0), BINDLESS_{TEX,SAMP,UAV,UBO}(1..4), WG_Z_FIRST(5), WI_TILED(6),
@@ -46469,6 +46490,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_fsRwTexSlotMaskLo = fsFn->_rwTexSlotMaskLo;
     pso->_fsRwTexSlotMaskHi = fsFn->_rwTexSlotMaskHi;
     pso->_fsFbFetchMask = fsFn->_fbFetchMask;
+    pso->_usesTier2Heaps = vsFn->_usesTier2Heaps || fsFn->_usesTier2Heaps;
     {
         uint32_t cwMask = 0u;
         if (descriptor.isRasterizationEnabled) {

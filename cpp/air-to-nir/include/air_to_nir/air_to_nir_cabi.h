@@ -96,6 +96,7 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_CS_WGS_LOOP        = 1u << 28, /* Compute loop step/bound depends on workgroup_size */
     NM_AIR_REFL_CS_WG_MAX_512      = 1u << 29, /* compiled for workgroups of at most 512 threads (it spilled at 1024) */
     NM_AIR_REFL_CS_WG_MAX_256      = 1u << 30, /* compiled for workgroups of at most 256 threads */
+    NM_AIR_REFL_USES_TIER2_HEAPS   = 1u << 31, /* Reads the device's texture/sampler heaps (desc_set 2/3): both must be bound */
 };
 
 typedef enum NmAirBindingKind {
