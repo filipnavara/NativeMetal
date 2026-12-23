@@ -4254,6 +4254,9 @@ static void nm_v2_base0_found(const NmPm4Base0Case *c) {
 }
 #if NM_V2_HOST_TEST
 extern "C" size_t nm_v2_test_last_batch(uint8_t *to, size_t room, uint64_t about[2]);
+// A test that plays the GPU gets the command stream of every commit, before anything that waits for it goes on.
+static void (*gNMV2HostGpu)(const uint32_t *words, uint32_t count);
+extern "C" void nm_v2_host_test_set_gpu(void (*gpu)(const uint32_t *words, uint32_t count)) { gNMV2HostGpu = gpu; }
 static void nm_v2_host_test_emit_last(void) {
     uint64_t about[2];
     std::vector<uint8_t> batch(nm_v2_test_last_batch(nullptr, 0, about));
@@ -4262,7 +4265,8 @@ static void nm_v2_host_test_emit_last(void) {
     config.max_dwords_per_ib = 1000000; config.max_bo_refs_per_ib = 65536; config.max_relocs_per_ib = 1048576; config.max_segments = 128;
     config.chip_id = (uint32_t)about[1];
     NmPm4SegmentedResult pm4 = {};
-    (void)nm_pm4_a740_emit_batch_inprocess(batch.data(), batch.size(), about[0], &config, &pm4);
+    const NmEmitStatus rc = nm_pm4_a740_emit_batch_inprocess(batch.data(), batch.size(), about[0], &config, &pm4);
+    if (gNMV2HostGpu) gNMV2HostGpu(rc == NM_EMIT_OK ? pm4.words : nullptr, pm4.word_count);
     nm_pm4_a740_result_free(&pm4);
 }
 #endif
@@ -4273,6 +4277,13 @@ static void nm_v2_base0_start(void) {
     os_log(nm_v2_os_log(), "nmv2 base0 %{public}s on", getprogname() ?: "?");
 }
 static int32_t nm_v2_base0_commit(const void *batch, int32_t (^commit)(void)) {
+#if NM_V2_HOST_TEST
+    if (gNMV2HostGpu) {
+        const int32_t played = commit();
+        if (played == NM_V2_OK) nm_v2_host_test_emit_last();
+        return played;
+    }
+#endif
     if (!nm_v2_base0_on()) return commit();
     tNMV2Base0Batch = batch;
     const int32_t rc = commit();
@@ -32577,7 +32588,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     if (![t _resolveMipLevel:level slice:slice outOffset:outOff outPitch:outPitch outWidth:outW outHeight:outH]) return NO;
     return (((uint64_t)*outPitch & 63ULL) == 0ULL) && (((t->_res.gpu_va + *outOff) & 63ULL) == 0ULL);
 }
-- (BOOL)_stagedTiledCopyFromTexture:(NMV2Texture *)s
+- (BOOL)_stagedCopyFromTexture:(NMV2Texture *)s
                         sourceSlice:(NSUInteger)sourceSlice
                         sourceLevel:(NSUInteger)sourceLevel
                        sourceOrigin:(MTLOrigin)sourceOrigin
@@ -33093,7 +33104,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     // source region into a 64B-pitched staging BO with the A2D blit, then blit the staging BO into the
     // destination region. The planner orders the two blits through the staging BO's write->read hazard.
     if ((s->_layout != NM_LAYOUT_LINEAR || d->_layout != NM_LAYOUT_LINEAR) &&
-        [self _stagedTiledCopyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel
+        [self _stagedCopyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel
                              sourceOrigin:sourceOrigin sourceSize:sourceSize
                                 toTexture:d destinationSlice:destinationSlice
                          destinationLevel:destinationLevel destinationOrigin:destinationOrigin]) {
@@ -33276,6 +33287,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         const uint64_t srcSpan = (copyBy > 1ULL ? (copyBy - 1ULL) * (uint64_t)srcPitch : 0ULL) + rowBytes;
         const uint64_t dstSpan = (copyBy > 1ULL ? (copyBy - 1ULL) * (uint64_t)dstPitch : 0ULL) + rowBytes;
         BOOL canGpuLinearBlit = YES;
+        BOOL allA2d = YES;
         uint64_t sMinVa = UINT64_MAX, sMaxVa = 0ULL;
         uint64_t dMinVa = UINT64_MAX, dMaxVa = 0ULL;
         for (NSUInteger z = 0; z < sourceSize.depth; ++z) {
@@ -33303,13 +33315,21 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                 canGpuLinearBlit = NO;
                 break;
             }
+            allA2d = allA2d && a2dOk;
             if (sVa < sMinVa) sMinVa = sVa;
             if (sVa + srcSpan > sMaxVa) sMaxVa = sVa + srcSpan;
             if (dStartVa < dMinVa) dMinVa = dStartVa;
             if (dStartVa + dstSpan > dMaxVa) dMaxVa = dStartVa + dstSpan;
         }
         if (canGpuLinearBlit && (sMinVa < dMaxVa && dMinVa < sMaxVa)) {
-            canGpuLinearBlit = NO;
+            // Two parts of one level can share rows without sharing a pixel (MapKit's atlas: the border of every letter comes from the page's
+            // empty first column). One blit does that; it reads and writes different texels.
+            const BOOL sameLevel = sourceSize.depth == 1 && srcPitch == dstPitch &&
+                s->_res.gpu_va + srcBase + (uint64_t)sourceOrigin.z * srcSliceStride ==
+                d->_res.gpu_va + dstBase + (uint64_t)destinationOrigin.z * dstSliceStride;
+            const BOOL apart = srcXOff + rowBytes <= dstXOff || dstXOff + rowBytes <= srcXOff ||
+                srcYOff + copyBy * srcPitch <= dstYOff || dstYOff + copyBy * dstPitch <= srcYOff;
+            canGpuLinearBlit = allA2d && sameLevel && apart;
         }
         if (canGpuLinearBlit) {
             std::vector<NMV2CmdPhysAccess> acc;
@@ -33345,6 +33365,15 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         }
     }
 
+    // What one blit cannot do (rows that do not start on 4 bytes, pixels that overlap) goes through a buffer, still on the GPU and in order. The CPU
+    // below would wait for the GPU, and it cannot reach a Private texture.
+    if (!d->_gpuReadOnly &&
+        [self _stagedCopyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel
+                             sourceOrigin:sourceOrigin sourceSize:sourceSize
+                                toTexture:d destinationSlice:destinationSlice destinationLevel:destinationLevel
+                        destinationOrigin:destinationOrigin]) {
+        return;
+    }
     if (!s->_res.cpu_ptr || !d->_res.cpu_ptr) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"sub-rect linear copyFromTexture requires CPU-mapped textures");
@@ -50257,6 +50286,13 @@ extern "C" uint32_t nm_v2_host_test_air_compile_flags(id<MTLDevice> device,
     return nm_v2_air_compile_flags(nm_v2_state_chip_id(state), device, isFragment, rasterSampleCount);
 }
 #endif
+
+extern "C" uint64_t nm_v2_host_test_memory(id<MTLResource> r, void **cpu, uint64_t *bytes) {
+    const NmV2ResourceInfo &i = [(id)r isKindOfClass:[NMV2Texture class]] ? ((NMV2Texture *)r)->_res : ((NMV2Buffer *)r)->_res;
+    *cpu = i.cpu_ptr;
+    *bytes = i.size_bytes;
+    return i.gpu_va;
+}
 
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void) {
     NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:0];
