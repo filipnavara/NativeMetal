@@ -3017,6 +3017,23 @@ __attribute__((constructor)) static void nm_v2_vectorkit_fixed_blending(void) {
     setenv("GGL_DISABLE_FBF", "1", 0);
 }
 
+#if !TARGET_OS_OSX
+// On an Apple GPU QuartzCore samples YCbCr surfaces through the private formats 500 to 505, whose texture unit returns RGB, so its shader gets the
+// identity matrix. Here they return Y, Cb, Cr: video and Photos thumbnails were salmon where white and cyan where black. (4:2:2, format 501, has no
+// mapping and drew black.)
+// Bit 30 of QuartzCore's global feature flags selects the path of the GPUs without these formats: one texture per plane (or GBGR422 / BGRG422)
+// and the surface's matrix in the shader. Every context takes the flags over when it is prepared.
+static void nm_v2_ca_convert_ycbcr_in_shader(void) {
+    static std::atomic<bool> sDone{false};
+    if (sDone.load(std::memory_order_relaxed)) return;
+    auto getFlags = reinterpret_cast<uint32_t (*)(void)>(dlsym(RTLD_DEFAULT, "CARenderGetGlobalFeatureFlags"));
+    auto setFlags = reinterpret_cast<void (*)(uint32_t)>(dlsym(RTLD_DEFAULT, "CARenderSetGlobalFeatureFlags"));
+    if (!getFlags || !setFlags) return;  // QuartzCore is not loaded (yet)
+    setFlags(getFlags() | (1u << 30));
+    sDone.store(true, std::memory_order_relaxed);
+}
+#endif
+
 __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
     if (!nm_v2_is_compositor_name(getprogname())) return;
 
@@ -42535,6 +42552,8 @@ static void nm_v2_watch_buffer(__unsafe_unretained NMV2DeviceState *st, __unsafe
         // (asteroids: without Apple2 [[CIContext alloc] init] is nil, so CoreUI could draw no SF Symbol; told Apple2, RenderBox binds
         // constant buffers at 4-byte offsets inside render passes, staged by nm_v2_pack_ubo_or_stage's in-pass GPU copy.)
         case MTLGPUFamilyApple1:
+            nm_v2_ca_convert_ycbcr_in_shader();  // QuartzCore asks this for each context, and uses the YCbCr formats on a YES
+            return YES;
         case MTLGPUFamilyApple2:
             return YES;
         case MTLGPUFamilyApple3: {
@@ -44140,6 +44159,11 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         return nil;
     }
     if (nm_v2_xr_format(desc.pixelFormat)) return nm_v2_xr_new((id<MTLDevice>)self, desc, iosurface, plane);
+#if !TARGET_OS_OSX
+    // Private YCbCr formats (500 420v/420f .. 519) promise RGB when sampled, which this GPU's texture unit cannot give. Tungsten (the Photos grid)
+    // tries them first, whatever the device supports; on nil it takes a texture per plane and converts in its shader.
+    if ((uint64_t)desc.pixelFormat >= 500u && (uint64_t)desc.pixelFormat < 520u) return nil;
+#endif
 
     const size_t planeCount = IOSurfaceGetPlaneCount(iosurface);
     if ((planeCount == 0 && plane != 0) || (planeCount > 0 && plane >= planeCount)) {
