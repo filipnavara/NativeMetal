@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// NATIVE_METAL_DROP_HIDDEN: the picture must stay the same, bit for bit. The driver encodes a pass and commits it; the draws that are left are
+// NATIVE_METAL_DROP_HIDDEN, fills only (2) and fills and pictures (4): the picture must stay the same, bit for bit. The driver encodes a pass and commits it; the draws that are left are
 // read from the command stream it writes for the GPU; the Mac's own GPU then draws the pass once with all draws and once with those that are left.
 // How the passes are drawn, directly or in tiles, and which are joined must not change either: two processes, one without the switch, tell
 // what the command stream does for the same passes. Runs as a program named backboardd, because only the render server drops fills.
-// Arguments: ROUNDS SEED for the random passes; bench 0|1 [center] measures the CPU time instead.
+// Arguments: ROUNDS SEED [VALUE] for the random passes, with this value of the switch (4); bench VALUE [center|app] measures the CPU time instead.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 #include "pm4_a740/pm4_a740_cabi.h"
 extern "C" const char *nm_pm4_a740_last_error_detail(void);
@@ -32,13 +33,14 @@ static const uint8_t kSpc[32] = {0x46, 0xc5, 0xdf, 0xec, 0x46, 0xcc, 0x9f, 0x9e,
 static const uint8_t kGen[32] = {0xe2, 0x33, 0x2a, 0xc9, 0xde, 0xad, 0x8f, 0xf8, 0x02, 0x25, 0x1e, 0xe6, 0x45, 0xfa, 0x4e, 0x64,
                                  0xb8, 0xf9, 0xa2, 0xb3, 0xfb, 0xbd, 0x64, 0x0a, 0xc9, 0xe5, 0x00, 0x79, 0xa9, 0xe5, 0x23, 0xe8};
 static int sFailed;
+static bool sPictures;  // the switch is at 4: hidden pictures go as well
 static void check(const char *what, bool ok) { printf("%s: %s\n", ok ? "PASS" : "FAIL", what); sFailed += !ok; }
 
 enum Kind { kFill, kPicture, kBlended, kMasked, kFetch, kSamples, kWrites, kDiscards, kMaskOut, kKinds };
 static const NSUInteger N = 64;
 static id<MTLDevice> dev, mac;
 static id<MTLCommandQueue> queue, macQueue;
-static id<MTLTexture> screen, screenView, other, macScreen, macCopy, macOther;
+static id<MTLTexture> screen, screenView, other, small, large, macScreen, macCopy, macOther;
 static id<MTLRenderPipelineState> pipes[kKinds], general, stranger, macPipes[kKinds];
 
 static id<MTLRenderPipelineState> pipeline(Kind k, const uint8_t *hash, BOOL attributes, const char *name = "vs") {
@@ -126,6 +128,7 @@ struct Pass {
     id<MTLRenderCommandEncoder> enc;
     id<MTLBuffer> vb, ib;
     id<MTLRenderPipelineState> instead = nil;
+    id<MTLTexture> with = other;
     int seed = 1;
     bool gen = false, badIndex = false;
     id<MTLTexture> target;
@@ -167,7 +170,7 @@ struct Pass {
         memcpy(vb.contents, vertices.data(), vertices.size() * sizeof(Vertex));
         memcpy(ib.contents, indices.data(), indices.size() * 2);
         [enc setRenderPipelineState:instead ?: pipes[kind]];
-        [enc setFragmentTexture:kind == kSamples ? screenView : other atIndex:0];
+        [enc setFragmentTexture:kind == kSamples ? screenView : with atIndex:0];
         [enc setViewport:view];
         [enc setScissorRect:clip];
         [enc setCullMode:cull];
@@ -280,7 +283,7 @@ static bool couldGo(const Pass &p, size_t f) {
         return true;
     };
     auto straight = [&](const Draw &d) { return !d.quads.empty() && clear(d) && d.view.width == N && d.view.height == N && d.cull == MTLCullModeNone; };
-    if (p.draws[f].kind != kFill || !straight(p.draws[f])) return false;
+    if (!(p.draws[f].kind == kFill || (sPictures && (p.draws[f].kind == kPicture || p.draws[f].kind == kBlended))) || !straight(p.draws[f])) return false;
     const std::vector<bool> mine = pixels(p.draws[f]);
     if (std::find(mine.begin(), mine.end(), true) == mine.end()) return false;  // draws nothing anyway
     for (size_t r = f + 1; r < p.draws.size() && p.draws[r].kind != kSamples; ++r) {
@@ -307,6 +310,40 @@ static void expect(const char *what, Pass &p, bool drop, bool same = false) {
     check(what, ok);
 }
 static Vertex at(float x, float y, float z = 0, float w = 1) { return {{x, y, z, w}, {}}; }
+
+// The first draw is a picture. With the switch at 2 it stays in any case.
+static void picture(const char *what, Pass &p, bool drop, bool same = false) { expect(what, p, drop && sPictures, same || (drop && !sPictures)); }
+static void pictureCases(void) {
+    printf("== hidden pictures, %s\n", sPictures ? "the switch at 4" : "the switch at 2: all stay");
+    { Pass p; p.draw(kPicture, {kAll}); p.draw(kFill, {kAll}); picture("a picture under a fill", p, true); }
+    { Pass p; p.draw(kPicture, {{3, 4, 30, 40}}); p.draw(kPicture, {{3, 4, 30, 40}}); picture("a picture under a picture", p, true); }
+    { Pass p; p.draw(kPicture, {kAll}); p.draw(kBlended, {{5, 5, 50, 50}}); p.draw(kPicture, {kAll}); picture("a draw in between blends over the picture", p, true); }
+    { Pass p; p.draw(kPicture, {kAll}); p.draw(kFetch, {{5, 5, 50, 50}}); p.draw(kFill, {kAll}); picture("a draw in between reads its own pixel of the picture", p, true); }
+    { Pass p; p.gen = true; p.draw(kPicture, {{8, 8, 40, 40}}); p.instead = general; p.draw(kFill, {{8, 8, 40, 40}}); picture("a picture under the shader that reads the vertices itself", p, true); }
+    { Pass p; p.draw(kPicture, {kAll}); p.draw(kFill, {{0, 0, 64, 63}}); picture("a picture with one row not covered", p, false); }
+    { Pass p; p.draw(kPicture, {kAll}); p.draw(kBlended, {kAll}); picture("a picture under one that blends", p, false); }
+    { Pass p; p.draw(kPicture, {kAll}); p.draw(kDiscards, {kAll}); picture("a picture under a draw that discards", p, false); }
+    { Pass p; p.draw(kPicture, {{0, 0, 40, 64}}); p.draw(kSamples, {{0, 0, 64, 64}}); p.draw(kFill, {{0, 0, 40, 64}}); picture("a draw in between samples the target with the picture", p, false); }
+    { Pass p; p.draw(kPicture, {kAll}); p.draw(kWrites, {{0, 0, 10, 10}}); p.draw(kFill, {kAll}); picture("a picture before a draw that may write memory", p, false, true); }
+    { Pass p; p.draw(kSamples, {kAll}); p.draw(kFill, {kAll}); picture("a picture made of the target itself", p, false, true); }
+    { Pass p; p.draw(kBlended, {kAll}); p.draw(kFill, {kAll}); picture("a hidden picture that blends", p, true); }
+    { Pass p; p.draw(kBlended, {kAll}); p.draw(kPicture, {kAll}); p.draw(kBlended, {kAll}); picture("a blended picture under a picture, another one on top", p, true); }
+    { Pass p;  // the wallpaper as iOS 27.0.1 puts it together when an app closes, eleven layers of the same size
+      for (Kind k : {kPicture, kFill, kFill, kPicture, kBlended, kPicture, kPicture, kFill, kFill, kPicture, kBlended}) p.draw(k, {{2, 2, 60, 62}});
+      p.end();
+      const std::vector<size_t> left = p.left();
+      check("the wallpaper of eleven layers", left == (sPictures ? std::vector<size_t>{9, 10} : std::vector<size_t>{0, 3, 4, 5, 6, 9, 10}) && p.show(left) == p.show(p.all())); }
+    { Pass p; p.draw(kBlended, {kAll}); p.draw(kBlended, {kAll}); picture("two that blend", p, false); }
+    { Pass p; p.draw(kPicture, {kAll}); p.draw(kBlended, {kAll}); p.draw(kBlended, {{0, 0, 40, 40}}); picture("a picture under two that blend", p, false); }
+    { Pass p; p.draw(kBlended, {kAll}); p.draw(kFill, {{0, 1, 64, 64}}); picture("one that blends, one row not covered", p, false); }
+    { Pass p; p.with = small; p.draw(kBlended, {kAll}); p.draw(kFill, {kAll}); picture("one that blends, with a small texture: not looked at", p, false, true); }
+    { Pass p; p.draw(kPicture, {kAll}); [p.enc endEncoding]; p.open(); p.draw(kFill, {kAll}); picture("a picture in the pass before", p, false, true); }
+    { Pass p; p.draw(kPicture, {kAll}); nm_v2_host_test_refuse_draws(1); p.draw(kFill, {kAll}, true); picture("a picture under a draw that the driver refused", p, false); }
+    { Pass p; p.draw(kPicture, {kAll}); p.draw(kFill, {kAll});
+      Vertex late[4] = {at(0, 0), at(5, 0), at(5, 5), at(0, 5)};
+      memcpy((Vertex *)p.vb.contents + 4, late, sizeof late);
+      picture("a picture whose cover shrinks before the commit", p, false); }
+}
 
 static void cases(void) {
     printf("== taken out\n");
@@ -376,7 +413,7 @@ static void compare(int rounds, unsigned seed) {
     std::mt19937 rnd(seed);
     auto upTo = [&](uint32_t n) { return (uint32_t)(rnd() % n); };
     int wrong = 0, visible = 0;
-    uint64_t draws = 0, removed = 0, fills = 0, lost = 0, could = 0, did = 0;
+    uint64_t draws = 0, removed = 0, fills = 0, lost = 0, could = 0, did = 0, pictures = 0;
     for (int round = 0; round < rounds && wrong < 5; ++round) @autoreleasepool {
         Pass p;
         p.seed = round * 100 + 1;
@@ -422,23 +459,28 @@ static void compare(int rounds, unsigned seed) {
         draws += all.size(); removed += all.size() - left.size(); fills += of(got, @"fills"); lost += of(got, @"kpx");
         if (!split) for (size_t i : all) if (couldGo(p, i)) { could += 1; did += std::find(left.begin(), left.end(), i) == left.end(); }
         const std::vector<uint32_t> whole = p.show(all);
-        if (whole != p.show(left) || of(got, @"removed") != all.size() - left.size()) {
+        uint64_t gone = 0;
+        for (size_t i : all) gone += p.draws[i].kind != kFill && std::find(left.begin(), left.end(), i) == left.end();
+        pictures += gone;
+        if (whole != p.show(left) || of(got, @"removed") != all.size() - left.size() || of(got, @"pictures") != gone || (gone && !sPictures)) {
             wrong += 1;
             printf("  round %d: %zu of %zu draws left, the picture %s\n", round, left.size(), all.size(), whole == p.show(left) ? "is the same" : "differs");
         }
         // The control: the same number of other fills taken away must show in most rounds.
         std::vector<size_t> bad = left;
-        for (auto i = bad.rbegin(); i != bad.rend(); ++i) if (p.draws[*i].kind == kFill) { bad.erase(std::next(i).base()); break; }
+        for (auto i = bad.rbegin(); i != bad.rend(); ++i) if (p.draws[*i].kind == kFill || (sPictures && (p.draws[*i].kind == kPicture || p.draws[*i].kind == kBlended))) { bad.erase(std::next(i).base()); break; }
         visible += bad.size() < left.size() && whole != p.show(bad);
     }
-    printf("random passes: %d, draws %llu, fills %llu, taken out %llu (%llu pixels); control: another fill taken away shows in %d\n", rounds, draws, fills, removed, lost, visible);
-    printf("by pixels %llu upright fills could go, of these gone %llu\n", could, did);
+    printf("random passes: %d, draws %llu, fills %llu, taken out %llu (%llu pixels), of these pictures %llu; control: another one taken away shows in %d\n", rounds, draws, fills, removed, lost, pictures, visible);
+    printf("by pixels %llu upright ones could go, of these gone %llu\n", could, did);
     check("random passes: the same picture, bit for bit", !wrong && visible > rounds / 2);
+    check("random passes: pictures go only if asked for", sPictures ? pictures > (uint64_t)rounds / 10 : !pictures);
     check("random passes: at least 99 % of what could go is gone", did * 100 >= could * 99 && could > (uint64_t)rounds / 10);
 }
 
-// As in scrolling: 21 passes with 102 draws, 24 of them fills. Or as when the Control Center opens: 32 passes, 151 draws, 32 fills.
-static void bench(bool center) {
+// As in scrolling: 21 passes with 102 draws, 24 of them fills. Or as when the Control Center opens: 32 passes, 151 draws, 32 fills. Or like
+// that, but 28 of the draws are opaque pictures and 12 are large ones that blend.
+static void bench(bool center, bool app) {
     const int passes = center ? 32 : 21, large = center ? 4 : 3;
     const int kFrames = 4000;
     id<MTLBuffer> vb = [dev newBufferWithLength:128 * 4 * sizeof(Vertex) options:0], ib = [dev newBufferWithLength:4096 options:0];
@@ -462,11 +504,11 @@ static void bench(bool center) {
             id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
             const int draws = pass < large ? 22 : 2 + (center && pass < large + 7);
             for (int i = 0; i < draws; ++i, ++n) {
-                const bool isFill = pass < large && i % 3 == 0;
-                [enc setRenderPipelineState:pipes[isFill ? kFill : kBlended]];
+                const bool isFill = pass < large && i % 3 == 0, isPicture = app && pass < large && i % 3 == 1;
+                [enc setRenderPipelineState:pipes[isFill ? kFill : isPicture ? kPicture : kBlended]];
                 [enc setVertexBytes:m length:sizeof m atIndex:2];
                 [enc setVertexBuffer:vb offset:(NSUInteger)(n % 100) * 4 * sizeof(Vertex) atIndex:1];
-                [enc setFragmentTexture:other atIndex:0];
+                [enc setFragmentTexture:isPicture || (app && i % 6 == 5) ? other : small atIndex:0];
                 [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16 indexBuffer:ib indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
             }
             [enc endEncoding];
@@ -510,73 +552,90 @@ static void ways(void) {
         nm_pm4_a740_get_pass_emit_stats(&is);
         printf("%s: %llu in tiles, %llu directly\n", what.c_str(), is.gmem_emitted - was.gmem_emitted, is.sysmem_emitted - was.sysmem_emitted);
     };
-    // `count` draws, the first a fill that the second hides. With `wide` the scissor of the hidden fill reaches over the whole target and
+    // `count` draws, the first (`hidden`) under the second. With `wide` the scissor of the hidden fill reaches over the whole target and
     // those of the others only over its upper left part. `fetches` of the draws read their own pixel, the last ones.
+    Kind hidden = kFill;
     auto one = [&](Pass &p, uint32_t count, uint32_t fetches, bool wide) {
         const float w = p.target.width, h = p.target.height;
-        p.draw(kFill, {{0, 0, 40, 40}});
+        p.with = large;
+        p.draw(hidden, {{0, 0, 40, 40}});
         if (wide) { p.clip.width = MIN((NSUInteger)w, 200); p.clip.height = MIN((NSUInteger)h, 200); }
         p.draw(kPicture, {{0, 0, 50, 50}});
         for (uint32_t i = 2; i < count; ++i) p.draw(i + fetches >= count ? kFetch : kBlended, {{0, 0, w, h}});
     };
-    for (uint32_t h = 160; h <= 1920; h += 160) for (uint32_t draws = 3; draws <= 5; ++draws) @autoreleasepool {
-        Pass p(target(512, h)); one(p, draws, 1, false);
-        tell("512x" + std::to_string(h) + ", " + std::to_string(draws) + " draws, one reads its pixel", p);
-    }
-    for (uint32_t h = 160; h <= 1920; h += 160) @autoreleasepool {
-        Pass p(target(512, h)); one(p, 20, 0, true);  // up to 16 draws in a linear target are drawn directly anyway
-        tell("512x" + std::to_string(h) + ", 20 draws, only the hidden fill has a wide scissor", p);
-    }
-    for (uint32_t h : {30u, 60u, 90u, 120u}) for (uint32_t draws = 2; draws <= 4; ++draws) @autoreleasepool {
-        Pass p(target(100, h)); one(p, draws, 0, false);
-        tell("100x" + std::to_string(h) + ", " + std::to_string(draws) + " draws", p);
-    }
-    for (uint32_t h : {64u, 1920u}) for (uint32_t draws = h > 64 ? 126 : 510; draws <= (h > 64 ? 130u : 514u); ++draws) @autoreleasepool {
-        Pass p(target(512, h), 600); one(p, draws / 2, 0, false);
-        [p.enc endEncoding]; p.open(); one(p, draws - draws / 2, 0, false);
-        tell("512x" + std::to_string(h) + ", two passes of " + std::to_string(draws) + " draws", p);
-    }
-    for (int i = 0; i < 400; ++i) @autoreleasepool {
-        Pass p(target(64 + upTo(5) * 250, 64 + upTo(8) * 250));
-        const int passes = 1 + (int)upTo(3);
-        for (int k = 0; k < passes; ++k) {
-            if (k) { [p.enc endEncoding]; p.open(); p.clip = {0, 0, p.target.width, p.target.height}; }
-            one(p, 2 + upTo(upTo(2) ? 5 : 20), upTo(3), upTo(2));
+    for (Kind k : {kFill, kPicture, kBlended}) {
+        hidden = k;
+        const std::string name = k == kFill ? "fill " : k == kPicture ? "picture " : "blended ";
+        for (uint32_t h = 160; h <= 1920; h += 160) for (uint32_t draws = 3; draws <= 5; ++draws) @autoreleasepool {
+            Pass p(target(512, h)); one(p, draws, 1, false);
+            tell(name + "512x" + std::to_string(h) + ", " + std::to_string(draws) + " draws, one reads its pixel", p);
         }
-        tell("random " + std::to_string(i) + ", " + std::to_string(p.target.width) + "x" + std::to_string(p.target.height), p);
+        for (uint32_t h = 160; h <= 1920; h += 160) @autoreleasepool {
+            Pass p(target(512, h)); one(p, 20, 0, true);  // up to 16 draws in a linear target are drawn directly anyway
+            tell(name + "512x" + std::to_string(h) + ", 20 draws, only the hidden fill has a wide scissor", p);
+        }
+        for (uint32_t h : {30u, 60u, 90u, 120u}) for (uint32_t draws = 2; draws <= 4; ++draws) @autoreleasepool {
+            Pass p(target(100, h)); one(p, draws, 0, false);
+            tell(name + "100x" + std::to_string(h) + ", " + std::to_string(draws) + " draws", p);
+        }
+        for (uint32_t h : {64u, 1920u}) for (uint32_t draws = h > 64 ? 126 : 510; draws <= (h > 64 ? 130u : 514u); ++draws) @autoreleasepool {
+            Pass p(target(512, h), 600); one(p, draws / 2, 0, false);
+            [p.enc endEncoding]; p.open(); one(p, draws - draws / 2, 0, false);
+            tell(name + "512x" + std::to_string(h) + ", two passes of " + std::to_string(draws) + " draws", p);
+        }
+        for (int i = 0; i < 400; ++i) @autoreleasepool {
+            Pass p(target(64 + upTo(5) * 250, 64 + upTo(8) * 250));
+            const int passes = 1 + (int)upTo(3);
+            for (int k = 0; k < passes; ++k) {
+                if (k) { [p.enc endEncoding]; p.open(); p.clip = {0, 0, p.target.width, p.target.height}; }
+                one(p, 2 + upTo(upTo(2) ? 5 : 20), upTo(3), upTo(2));
+            }
+            tell(name + "random " + std::to_string(i) + ", " + std::to_string(p.target.width) + "x" + std::to_string(p.target.height), p);
+        }
     }
     { Pass p; p.draw(kFill, {kAll}); flips += of(p.end(), @"flips"); }  // for the last ones
     printf("sum %llu %llu\n", removed, flips);
 }
 static void sameWays(const char *self) {
-    std::vector<std::string> told[2];
-    unsigned long long sum[2][2] = {};
-    for (int on = 0; on < 2; ++on) {
-        NSTask *t = [NSTask new];
+    std::vector<std::string> told[3];
+    unsigned long long sum[3][2] = {};
+    NSTask *tasks[3];
+    NSPipe *outs[3];
+    for (int k = 0; k < 3; ++k) {
+        NSTask *t = tasks[k] = [NSTask new];
         t.executableURL = [NSURL fileURLWithPath:@(self)];
         t.arguments = @[@"ways"];
-        NSPipe *out = [NSPipe pipe];
-        t.standardOutput = out;
+        t.standardOutput = outs[k] = [NSPipe pipe];
         NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
-        env[@"NATIVE_METAL_DROP_HIDDEN"] = on ? @"2" : @"0";
+        env[@"NATIVE_METAL_DROP_HIDDEN"] = @[@"0", @"2", @"4"][k];
         t.environment = env;
         NSError *e = nil;
         if (![t launchAndReturnError:&e]) { check("the passes in a process of their own", false); return; }
-        NSString *all = [[NSString alloc] initWithData:[out.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding];
-        [t waitUntilExit];
+    }
+    NSData *data[3];
+    std::vector<std::thread> readers;  // a full pipe would stop its child
+    for (int k = 0; k < 3; ++k) readers.emplace_back([&, k] { @autoreleasepool { data[k] = [outs[k].fileHandleForReading readDataToEndOfFile]; } });
+    for (std::thread &t : readers) t.join();
+    for (int k = 0; k < 3; ++k) {
+        NSString *all = [[NSString alloc] initWithData:data[k] encoding:NSUTF8StringEncoding];
+        [tasks[k] waitUntilExit];
         for (NSString *line in [all componentsSeparatedByString:@"\n"]) {
-            if (sscanf(line.UTF8String, "sum %llu %llu", &sum[on][0], &sum[on][1]) != 2 && line.length) told[on].push_back(line.UTF8String);
+            if (sscanf(line.UTF8String, "sum %llu %llu", &sum[k][0], &sum[k][1]) != 2 && line.length) told[k].push_back(line.UTF8String);
         }
-        if (t.terminationStatus) { printf("%s\n", all.UTF8String); check("the passes in a process of their own", false); return; }
+        if (tasks[k].terminationStatus) { printf("%s\n", all.UTF8String); check("the passes in a process of their own", false); return; }
     }
-    int other = 0, tiled = 0;
-    for (size_t i = 0; i < std::min(told[0].size(), told[1].size()); ++i) {
-        tiled += told[0][i].find(": 0 in tiles") == std::string::npos;
-        if (told[0][i] != told[1][i] && ++other <= 40) printf("  %s; with the switch%s\n", told[0][i].c_str(), told[1][i].substr(told[1][i].rfind(": ") + 1).c_str());
+    for (int k = 1; k < 3; ++k) {
+        int other = 0, tiled = 0;
+        for (size_t i = 0; i < std::min(told[0].size(), told[k].size()); ++i) {
+            tiled += told[0][i].find(": 0 in tiles") == std::string::npos;
+            if (told[0][i] != told[k][i] && ++other <= 40) printf("  %s; with the switch%s\n", told[0][i].c_str(), told[k][i].substr(told[k][i].rfind(": ") + 1).c_str());
+        }
+        printf("the switch at %d: %zu command buffers, %d of them with tiles, %llu draws taken out; drawn in another way %d; the log counts %llu\n", 2 * k, told[0].size(), tiled, sum[k][0], other, sum[k][1]);
+        check(k == 1 ? "fills only: every pass is drawn as without the switch" : "fills and pictures: every pass is drawn as without the switch",
+              told[0].size() > 1200 && told[0].size() == told[k].size() && !other && tiled > 100 && sum[k][0] >= told[0].size() / (k == 1 ? 3 : 1) && !sum[0][0]);
+        check("the log counts passes that would be drawn differently", sum[k][1] > 0 && !sum[0][1]);
     }
-    printf("%zu command buffers, %d of them with tiles, %llu fills taken out; drawn in another way %d; the log counts %llu\n", told[0].size(), tiled, sum[1][0], other, sum[1][1]);
-    check("every pass is drawn as without the switch", told[0].size() > 400 && told[0].size() == told[1].size() && !other && tiled > 50 && sum[1][0] >= told[0].size() && !sum[0][0]);
-    check("the log counts passes that would be drawn differently", sum[1][1] > 0 && !sum[0][1]);
+    check("pictures go as well at 4", sum[2][0] >= sum[1][0] + told[0].size() / 2);
 }
 
 // The switch is read once per process, so every case is a process of its own that tells its mode.
@@ -586,6 +645,8 @@ static void switches(const char *self) {
     struct { const char *what; NSString *path, *own, *image; int mode; } of[] = {
         {"neither name: off", path, nil, nil, 0}, {"its own name: on", path, @"1", nil, 1}, {"with the log", path, @"2", nil, 2},
         {"the image's name: on", path, nil, @"1", 1}, {"its own name switches it off in such an image", path, @"0", @"1", 0},
+        {"pictures as well", path, @"3", nil, 3}, {"pictures as well, with the log", path, @"4", nil, 4}, {"the image's name: pictures as well", path, nil, @"3", 3},
+        {"its own name wins: fills only", path, @"1", @"3", 1}, {"5 does not count", path, @"5", nil, 0},
         {"its own name wins", path, @"2", @"1", 2}, {"nonsense does not count", path, @"yes", nil, 0}, {"not the render server: off", copy, @"1", @"1", 0}};
     for (auto &c : of) {
         NSTask *t = [NSTask new];
@@ -606,7 +667,9 @@ int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     if (argc == 2 && !strcmp(argv[1], "mode")) return 10 + (int)nm_v2_host_test_drop_mode();
     const bool measure = argc > 2 && !strcmp(argv[1], "bench"), tellWays = argc == 2 && !strcmp(argv[1], "ways");
-    if (measure ? atoi(argv[2]) != 0 : !tellWays) setenv("NATIVE_METAL_DROP_HIDDEN", "2", 1);
+    const char *value = measure ? argv[2] : argc > 3 ? argv[3] : "4";
+    if (!tellWays) setenv("NATIVE_METAL_DROP_HIDDEN", value, 1);
+    sPictures = atoi(value) >= 3;
     setenv("NM_MOCK_CHIP_ID", "44010000", 1);  // the A810: the others have other limits
     @autoreleasepool {
         dev = nm_v2_create_host_test_device();
@@ -615,12 +678,15 @@ int main(int argc, char **argv) {
         d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
         d.storageMode = MTLStorageModePrivate;
         screen = [dev newTextureWithDescriptor:d]; other = [dev newTextureWithDescriptor:d];
+        d.width = d.height = 16; small = [dev newTextureWithDescriptor:d];
+        d.width = 1100; d.height = 1900; large = [dev newTextureWithDescriptor:d];
+        d.width = d.height = N;
         screenView = [screen newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
         for (int k = 0; k < kKinds; ++k) pipes[k] = pipeline((Kind)k, kSpc, YES);
         general = pipeline(kFill, kGen, NO);
         uint8_t unknown[32] = {1};
         stranger = pipeline(kFill, unknown, YES, "vs2");
-        if (measure) { bench(argc > 3); return 0; }
+        if (measure) { bench(argc > 3, argc > 3 && !strcmp(argv[3], "app")); return 0; }
         if (tellWays) { ways(); return 0; }
         mac = MTLCreateSystemDefaultDevice();
         if (!mac) { printf("FAIL: this Mac has no GPU to draw with\n"); return 1; }
@@ -632,13 +698,25 @@ int main(int argc, char **argv) {
         std::minstd_rand r(3);
         for (uint32_t &p : px) p = (uint32_t)r() | 0x80000000u;
         [macOther replaceRegion:MTLRegionMake2D(0, 0, N, N) mipmapLevel:0 withBytes:px.data() bytesPerRow:N * 4];
-        printf("== the switch\n");
-        switches(argv[0]);
-        printf("== drawn as without it\n");
-        sameWays(argv[0]);
+        if (argc < 4) {
+            printf("== the switch\n");
+            switches(argv[0]);
+            printf("== drawn as without it\n");
+            sameWays(argv[0]);
+        }
         makeMac();
         cases();
+        pictureCases();
         compare(argc > 1 ? atoi(argv[1]) : 1500, argc > 2 ? (unsigned)atoi(argv[2]) : 7u);
+    }
+    if (argc < 4) {  // the same with fills only
+        NSTask *t = [NSTask new];
+        t.executableURL = [NSURL fileURLWithPath:@(argv[0])];
+        t.arguments = @[@(argc > 1 ? argv[1] : "1500"), @(argc > 2 ? argv[2] : "7"), @"2"];
+        NSError *e = nil;
+        const bool ran = [t launchAndReturnError:&e];
+        if (ran) [t waitUntilExit];
+        check("the same with the switch at 2", ran && t.terminationReason == NSTaskTerminationReasonExit && t.terminationStatus == 0);
     }
     printf(sFailed ? "DROP HIDDEN TEST FAILED: %d\n" : "DROP HIDDEN TEST PASSED\n", sFailed);
     return sFailed != 0;
