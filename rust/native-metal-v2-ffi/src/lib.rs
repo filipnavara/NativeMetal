@@ -8665,6 +8665,41 @@ pub extern "C" fn nm_v2_batch_write_timestamp_and_cycles(
     })
 }
 
+/// The same, and the samples drawn so far at `samples_offset`, or 16 bytes further with `end`. The GPU wants these in pairs.
+/// Adreno 8xx only.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_write_timestamp_and_samples(
+    batch: *mut NmV2CommandBatch,
+    dst_id: u64,
+    dst_gen: u32,
+    dst_kind: u16,
+    dst_flags: u16,
+    dst_offset: u64,
+    cycles_delta: u64,
+    samples_offset: u64,
+    end: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || dst_id == 0 || (dst_offset & 7) != 0 || cycles_delta < 8 || (cycles_delta & 7) != 0
+            || samples_offset == 0 || (samples_offset & 31) != 0
+        {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        p.write_timestamp_and_samples(
+            token_from_raw(dst_id, dst_gen, dst_kind, dst_flags),
+            dst_offset,
+            cycles_delta,
+            samples_offset | u64::from(end != 0),
+        );
+        NM_V2_OK
+    })
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn nm_v2_batch_wait_event(
@@ -13826,6 +13861,10 @@ mod tests {
         assert_eq!(nm_v2_batch_write_timestamp_and_cycles(batch, id, g, k, f, 16, 0), NM_V2_ERR_INVALID_ARG);
         assert_eq!(nm_v2_batch_write_timestamp_and_cycles(batch, id, g, k, f, 16, 12), NM_V2_ERR_INVALID_ARG);
         assert_eq!(nm_v2_batch_write_timestamp_and_cycles(batch, id, g, k, f, 16, 2048), NM_V2_OK);
+        assert_eq!(nm_v2_batch_write_timestamp_and_samples(batch, id, g, k, f, 24, 2048, 0, 0), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(nm_v2_batch_write_timestamp_and_samples(batch, id, g, k, f, 24, 2048, 3080, 0), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(nm_v2_batch_write_timestamp_and_samples(batch, id, g, k, f, 24, 2048, 4064, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_write_timestamp_and_samples(batch, id, g, k, f, 32, 2048, 4064, 1), NM_V2_OK);
         assert_ne!(nm_v2_batch_has_write_to(dev, batch, id), 0, "a timestamp is a GPU write to dst");
         let mut fence = 0u64;
         assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);

@@ -699,6 +699,11 @@ int32_t nm_v2_batch_write_timestamp(NmV2CommandBatch *batch, uint64_t dst_id, ui
 int32_t nm_v2_batch_write_timestamp_and_cycles(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,
                                                uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset,
                                                uint64_t cycles_delta);
+/* The same, and the pixels (samples) drawn so far at dst + samples_offset, or 16 bytes further with `end`. samples_offset is not 0 and a
+ * multiple of 32, with 32 bytes of room; a call without `end` and one with it have to follow each other (Adreno 8xx only). */
+int32_t nm_v2_batch_write_timestamp_and_samples(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,
+                                                uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset,
+                                                uint64_t cycles_delta, uint64_t samples_offset, uint32_t end);
 int32_t nm_v2_batch_wait_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen,
                                uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset,
                                uint64_t value, uint32_t gpu_poll);

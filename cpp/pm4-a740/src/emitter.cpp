@@ -2125,8 +2125,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             static_cast<unsigned long long>(ds.total_inst));
     };
 
-    // The GPU's time at this point of the stream, and with cycles_va its core clock's cycles (gen8).
-    auto emit_timestamp = [](IbWriter &w, uint64_t dst_va, uint64_t cycles_va) -> NmEmitStatus {
+    // The GPU's time at this point of the stream, with cycles_va its core clock's cycles, and with samples_va the samples drawn so far
+    // (gen8; bit 0: the second of a pair, written 16 bytes further).
+    auto emit_timestamp = [](IbWriter &w, uint64_t dst_va, uint64_t cycles_va, uint64_t samples_va) -> NmEmitStatus {
         const auto r2m0 = CP_REG_TO_MEM_0(
             .reg = __CP_ALWAYS_ON_COUNTER<NM_PM4_CHIP>({}).reg,  // 0x8e7 on gen8 (Mesa tu_query_pool.cc)
             .cnt = 2,
@@ -2140,6 +2141,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         const NmEmitStatus ts = w.emit_pkt7(CP_REG_TO_MEM, pkt, 3);
         if (ts != NM_EMIT_OK) return ts;
         if constexpr (IbWriter::kGen8) {
+            if (samples_va != 0) {
+                const bool end = (samples_va & 1u) != 0;
+                NmEmitStatus ss = w.emit_reg32(A6XX_RB_SAMPLE_COUNTER_CNTL(.copy = true));
+                if (ss != NM_EMIT_OK) return ss;
+                const auto ev = CP_EVENT_WRITE7_0(.event = ZPASS_DONE, .write_sample_count = true, .sample_count_end_offset = end);
+                const uint32_t count[3] = {
+                    static_cast<uint32_t>(ev.value),
+                    static_cast<uint32_t>(samples_va & 0xFFFFFFE0u),
+                    static_cast<uint32_t>(samples_va >> 32),
+                };
+                ss = w.emit_pkt7(CP_EVENT_WRITE7, count, 3);
+                if (ss != NM_EMIT_OK) return ss;
+            }
             // Core clock cycles: the kernel sets CP counter 0 to A8XX_PERF_CP_ALWAYS_COUNT. The counters can be read
             // from here; their select registers cannot be written (CP_PROTECT), so there is only this one.
             if (cycles_va != 0) {
@@ -3641,14 +3655,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             case NM_CMD_WRITE_TIMESTAMP: {
                 // Only a one-tile GMEM pass gets here (pass_body_unsafe_for_multitile_gmem), so it is written once.
                 const uint64_t dst_va = c.inline_args[0], cycles_va = c.inline_args[1];
-                if (dst_va == 0 || ((dst_va | cycles_va) & 7u) != 0) return NM_EMIT_ERR_INVALID_ALIGNMENT;
+                if (dst_va == 0 || ((dst_va | cycles_va) & 7u) != 0 || (c.inline_args[2] & 30u) != 0) return NM_EMIT_ERR_INVALID_ALIGNMENT;
                 if (!record_only) {
-                    rs = dst_writer.ensure_budget(10u, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    rs = dst_writer.ensure_budget(16u, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
                 }
-                return emit_timestamp(dst_writer, dst_va, cycles_va);
+                return emit_timestamp(dst_writer, dst_va, cycles_va, c.inline_args[2]);
             }
             default:
                 return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -10753,15 +10767,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             case NM_CMD_WRITE_TIMESTAMP: {
                 const uint64_t dst_va = cmd.inline_args[0];
                 const uint64_t cycles_va = cmd.inline_args[1];
-                if (dst_va == 0 || (dst_va & 7u) != 0 || (cycles_va & 7u) != 0) {
+                if (dst_va == 0 || (dst_va & 7u) != 0 || (cycles_va & 7u) != 0 || (cmd.inline_args[2] & 30u) != 0) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
                 }
-                st = writer.ensure_budget(10, n_bos + 1, n_relocs, 0);
+                st = writer.ensure_budget(16, n_bos + 1, n_relocs, 0);
                 if (st != NM_EMIT_OK) return st;
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;
 
-                st = emit_timestamp(writer, dst_va, cycles_va);
+                st = emit_timestamp(writer, dst_va, cycles_va, cmd.inline_args[2]);
                 if (st != NM_EMIT_OK) return st;
                 break;
             }

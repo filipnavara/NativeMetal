@@ -597,6 +597,7 @@ enum PlannedOp {
         dst_offset: u64,
         /// The GPU's cycle count goes this many bytes after the time; 0: time only.
         cycles_delta: u64,
+        samples_offset: u64, // 0: none; bit 0: the end of a pair
     },
     FenceDep(NmFenceDependency),
     PresentScanout {
@@ -3403,11 +3404,23 @@ impl CommandPlan {
         dst_offset: u64,
         cycles_delta: u64,
     ) {
+        self.write_timestamp_and_samples(dst, dst_offset, cycles_delta, 0);
+    }
+
+    /// Also the samples drawn so far at `samples_offset` (a multiple of 32; 0: not), 16 bytes further with bit 0 set.
+    pub fn write_timestamp_and_samples(
+        &mut self,
+        dst: NmResourceToken,
+        dst_offset: u64,
+        cycles_delta: u64,
+        samples_offset: u64,
+    ) {
         self.explicit_leases.add(dst, ACCESS_WRITE);
         self.ops.push(PlannedOp::WriteTimestamp {
             dst,
             dst_offset,
             cycles_delta,
+            samples_offset,
         });
     }
 
@@ -9155,13 +9168,15 @@ impl CommandPlan {
                     dst,
                     dst_offset,
                     cycles_delta,
+                    samples_offset,
                 } => {
                     let dst_idx = ensure_res(dst, &mut resources, res_index_by_id)?;
                     let desc = resources[dst_idx as usize];
                     let end = dst_offset
                         .checked_add(cycles_delta)
                         .and_then(|at| at.checked_add(8))
-                        .ok_or(EmitStatus::BoundsOverflow)?;
+                        .ok_or(EmitStatus::BoundsOverflow)?
+                        .max(if samples_offset == 0 { 0 } else { (samples_offset & !1).saturating_add(32) });
                     if end > desc.gpu_addr.size_bytes {
                         eprintln!(
                             "[NM-V2-BOUNDS] WriteTimestamp dst_off={} end={} bo_sz={}",
@@ -9183,7 +9198,13 @@ impl CommandPlan {
                         resource_count: 1,
                         payload_offset: 0,
                         payload_bytes: 0,
-                        inline_args: [va, if cycles_delta == 0 { 0 } else { va + cycles_delta }, 0, 0, 0],
+                        inline_args: [
+                            va,
+                            if cycles_delta == 0 { 0 } else { va + cycles_delta },
+                            if samples_offset == 0 { 0 } else { desc.gpu_addr.va + samples_offset },
+                            0,
+                            0,
+                        ],
                     });
                     relocs.push(NmRelocEntry {
                         command_index: cmd_idx,

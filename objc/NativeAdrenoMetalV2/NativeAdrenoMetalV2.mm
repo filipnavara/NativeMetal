@@ -3875,8 +3875,15 @@ static uint32_t nm_v2_pass_timing_mode(void) {
     return sMode;
 }
 static BOOL nm_v2_pass_timing_enabled(void) { return nm_v2_pass_timing_mode() != 0u; }
-static constexpr uint32_t kNMV2PassTsMarks = 128u;   // timestamps per command buffer
-static constexpr uint32_t kNMV2PassTsBlocks = 128u;  // command buffers in flight (8 B x 128 x 128 = 128 KiB)
+static constexpr uint32_t kNMV2PassTsMarks = 512u;   // timestamps per command buffer
+static constexpr uint32_t kNMV2PassTsBlocks = 128u;  // command buffers in flight
+// The buffer: the times, then the cycles (8 bytes per mark each), then for mode 4 the drawn pixels (32 bytes per two marks, so per pass).
+static constexpr uint64_t kNMV2PassTsPlane = (uint64_t)kNMV2PassTsBlocks * kNMV2PassTsMarks * 8u;
+struct NMV2PassMarks {
+    uint8_t kind[kNMV2PassTsMarks];
+    uint32_t info[kNMV2PassTsMarks];
+    uint64_t what[kNMV2PassTsMarks];  // mode 4: nm_v2_pass_what and the draws so far where a pass begins, the draws where it ends
+};
 enum : uint8_t {
     kNMV2MarkCbBegin = 1, kNMV2MarkPassBegin, kNMV2MarkPassCleared, kNMV2MarkPassEnd,
     kNMV2MarkComputeBegin, kNMV2MarkComputeEnd, kNMV2MarkBlitBegin, kNMV2MarkBlitEnd, kNMV2MarkCbEnd,
@@ -4035,23 +4042,24 @@ static void nm_v2_clock_stats_note(NmV2Device *dev, const volatile uint64_t *t, 
 }
 
 // NATIVE_METAL_PASS_TIMING=4: one log line "passes <uptime ms> cb <command buffers> <us> lost <n>", then for each kind of pass
-// "|<width>x<height> <pixel format> <flags> d<draws> <count> <us>". Flags of the first color target: U compressed or L linear, S an IOSurface,
+// "|<width>x<height> <pixel format> <flags> d<draws> <count> <us> <1000 pixels drawn>". Pixels are counted as often as they are drawn,
+// so divided by the size they are the overdraw. Flags of the first color target: U compressed or L linear, S an IOSurface,
 // c cleared, l loaded or n neither, z with depth or stencil. Draws are rounded down to a power of two. Computes and copies have no size.
-struct NMV2PassKind { uint64_t what; uint32_t count, us; };
+struct NMV2PassKind { uint64_t what; uint32_t count, us; uint64_t pixels; };
 static inline uint64_t nm_v2_pass_what(uint32_t w, uint32_t h, uint32_t format, bool compressed, bool surface, uint32_t load, bool depth) {
     return (uint64_t)(w & 0xffffu) | (uint64_t)(h & 0xffffu) << 16 | (uint64_t)(format & 0xffu) << 32 | (uint64_t)compressed << 40 |
            (uint64_t)surface << 41 | (uint64_t)(load & 3u) << 42 | (uint64_t)depth << 44;
 }
-static void nm_v2_pass_list_note(const volatile uint64_t *t, const uint8_t *kind, const uint64_t *what, uint32_t n) {
+static void nm_v2_pass_list_note(const volatile uint64_t *t, const volatile uint64_t *drawn, const uint8_t *kind, const uint64_t *what, uint32_t n) {
     static os_unfair_lock sLock = OS_UNFAIR_LOCK_INIT;
-    static NMV2PassKind sKinds[64];
+    static NMV2PassKind sKinds[128];
     static uint32_t sUsed, sBuffers, sUs, sLost;
     static uint64_t sSentAt;
     uint64_t ts[kNMV2PassTsMarks];
     bool good = t && n >= 2u && n < kNMV2PassTsMarks && kind[n - 1] == kNMV2MarkCbEnd;
     for (uint32_t i = 0; good && i < n; ++i) { ts[i] = t[i]; good = ts[i] != 0ULL && (!i || ts[i] >= ts[i - 1]); }
     if (good && ts[n - 1] - ts[0] > 19200000ULL) good = false;
-    NMV2PassKind out[64];
+    NMV2PassKind out[128];
     uint32_t used = 0, buffers = 0, us = 0, lost = 0;
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     os_unfair_lock_lock(&sLock);
@@ -4068,8 +4076,12 @@ static void nm_v2_pass_list_note(const volatile uint64_t *t, const uint8_t *kind
             else continue;
             uint32_t k = 0;
             while (k < sUsed && sKinds[k].what != key) ++k;
-            if (k == sUsed) { if (sUsed == 64u) { sLost += 1u; continue; } sKinds[sUsed++] = {key, 0u, 0u}; }
+            if (k == sUsed) { if (sUsed == 128u) { sLost += 1u; continue; } sKinds[sUsed++] = {key, 0u, 0u, 0ULL}; }
             sKinds[k].count += 1u; sKinds[k].us += (uint32_t)((ts[i] - ts[at]) * 10ULL / 192ULL);
+            if (kind[i] == kNMV2MarkPassEnd && drawn) {
+                const volatile uint64_t *d = drawn + (size_t)(at / 2u) * 4u;  // begin, unused, end
+                if (d[2] >= d[0]) sKinds[k].pixels += d[2] - d[0];
+            }
         }
     } else sLost += 1u;
     if (now - sSentAt >= 200000000ULL) {
@@ -4085,9 +4097,9 @@ static void nm_v2_pass_list_note(const volatile uint64_t *t, const uint8_t *kind
         const uint64_t q = out[k].what;
         char one[80];
         if (q >> 62) snprintf(one, sizeof one, "|%s %u %u", q >> 63 ? "copy" : "compute", out[k].count, out[k].us);
-        else snprintf(one, sizeof one, "|%ux%u %u %c%s%c%s d%u %u %u", (unsigned)(q & 0xffffu), (unsigned)(q >> 16 & 0xffffu), (unsigned)(q >> 32 & 0xffu),
+        else snprintf(one, sizeof one, "|%ux%u %u %c%s%c%s d%u %u %u %llu", (unsigned)(q & 0xffffu), (unsigned)(q >> 16 & 0xffffu), (unsigned)(q >> 32 & 0xffu),
                       q >> 40 & 1u ? 'U' : 'L', q >> 41 & 1u ? "S" : "", "ncl?"[q >> 42 & 3u], q >> 44 & 1u ? "z" : "",
-                      q >> 48 ? 1u << ((q >> 48 & 31u) - 1u) : 0u, out[k].count, out[k].us);
+                      q >> 48 ? 1u << ((q >> 48 & 31u) - 1u) : 0u, out[k].count, out[k].us, (unsigned long long)(out[k].pixels / 1000ULL));
         if (len + (int)strlen(one) >= (int)sizeof row) {
             os_log(OS_LOG_DEFAULT, "nmv2 %{public}s", row);
             len = snprintf(row, sizeof row, "passes %llu cb 0 0 lost 0", (unsigned long long)(now / 1000000ULL));
@@ -13335,9 +13347,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint32_t _passTsBlock;
     uint32_t _passTsCount;
     BOOL _passTsOff;
-    uint8_t _passTsKind[kNMV2PassTsMarks];
-    uint32_t _passTsInfo[kNMV2PassTsMarks];
-    uint64_t _passTsWhat[kNMV2PassTsMarks];  // mode 4: nm_v2_pass_what and the draws so far where a pass begins, the draws where it ends
+    std::unique_ptr<NMV2PassMarks> _passTsMarks;
     uint64_t _passWhat;
     BOOL _fpTracked;
     std::atomic<uint8_t> _directWaitState; // 0=idle, 1=armed, 2=claimed
@@ -27318,11 +27328,15 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             nm_v2_resource_prepare_cpu_read(psSt->_dev, res.token_id, res.token_generation, res.token_kind, res.token_flags);
             const volatile uint64_t *p = (const volatile uint64_t *)((const uint8_t *)_passTsBuffer.contents +
                                                                      (size_t)_passTsBlock * kNMV2PassTsMarks * 8u);
-            if (nm_v2_pass_timing_mode() == 4u) nm_v2_pass_list_note(p, _passTsKind, _passTsWhat, _passTsCount);
+            const uint8_t *kind = _passTsMarks->kind;
+            const uint32_t *info = _passTsMarks->info;
+            if (nm_v2_pass_timing_mode() == 4u)  // the pixels' plane has 16 bytes per mark
+                nm_v2_pass_list_note(p, (const volatile uint64_t *)_passTsBuffer.contents + (2u * kNMV2PassTsPlane) / 8u +
+                                            (size_t)_passTsBlock * kNMV2PassTsMarks * 2u, kind, _passTsMarks->what, _passTsCount);
             if (nm_v2_pass_timing_mode() >= 2u)
-                nm_v2_clock_stats_note(psSt->_dev, p, p + kNMV2PassTsBlocks * kNMV2PassTsMarks, _passTsKind, _passTsInfo, _passTsCount);
+                nm_v2_clock_stats_note(psSt->_dev, p, p + kNMV2PassTsBlocks * kNMV2PassTsMarks, kind, info, _passTsCount);
             else
-                nm_v2_pass_stats_note(psSt->_dev, p, _passTsKind, _passTsInfo, _passTsCount);
+                nm_v2_pass_stats_note(psSt->_dev, p, kind, info, _passTsCount);
         }
         _passTsCount = 0u;
     }
@@ -29078,7 +29092,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         NMV2Buffer *tb = nil;
         NMV2_LOCK(st) { tb = st->_passTsBuffer; }
         if (!tb) {
-            id<MTLBuffer> nb = [_device newBufferWithLength:(NSUInteger)kNMV2PassTsBlocks * kNMV2PassTsMarks * 16u  // times, then cycles
+            id<MTLBuffer> nb = [_device newBufferWithLength:(NSUInteger)(kNMV2PassTsPlane * (nm_v2_pass_timing_mode() == 4u ? 4u : 2u))
                                                     options:MTLResourceStorageModeShared];
             if (!nb || ![nb isKindOfClass:[NMV2Buffer class]]) { _passTsOff = YES; return; }
             NMV2_LOCK(st) {
@@ -29086,6 +29100,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 tb = st->_passTsBuffer;
             }
         }
+        if (!_passTsMarks) _passTsMarks = std::make_unique<NMV2PassMarks>();
         _passTsBuffer = tb;
         _passTsBlock = st->_passTsNext.fetch_add(1u, std::memory_order_relaxed) % kNMV2PassTsBlocks;
         _passTsCount = 0u;
@@ -29093,24 +29108,31 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     }
     const uint32_t mode = nm_v2_pass_timing_mode();
     if ((mode == 2u && kind != kNMV2MarkCbBegin && kind != kNMV2MarkCbEnd) || (mode >= 3u && kind == kNMV2MarkPassCleared)) return;
-    // The last sample is kept for the command buffer's end.
+    // The last sample is kept for the command buffer's end, and nothing begins without room for its end.
+    if (_passTsCount >= kNMV2PassTsMarks - 2u && (kind == kNMV2MarkPassBegin || kind == kNMV2MarkComputeBegin || kind == kNMV2MarkBlitBegin)) return;
     if (_passTsCount >= kNMV2PassTsMarks || (_passTsCount == kNMV2PassTsMarks - 1u && kind != kNMV2MarkCbEnd)) return;
     const NmV2ResourceInfo res = _passTsBuffer->_res;
     if (drain && nm_v2_batch_barrier(_batch, 1u, 0u) != NM_V2_OK) return;
     const uint64_t slot = ((uint64_t)_passTsBlock * kNMV2PassTsMarks + _passTsCount) * 8u;
-    const int32_t rc = mode >= 2u
+    // The sample counter's events have to come in pairs (Mesa tu_query_pool.cc), so only around passes.
+    const bool passEnds = kind == kNMV2MarkPassEnd && _passTsCount && _passTsMarks->kind[_passTsCount - 1u] == kNMV2MarkPassBegin;
+    const uint64_t drawn = 2u * kNMV2PassTsPlane + (uint64_t)_passTsBlock * kNMV2PassTsMarks * 16u + (uint64_t)((_passTsCount - passEnds) / 2u) * 32u;
+    const int32_t rc = mode == 4u && (kind == kNMV2MarkPassBegin || passEnds)
+        ? nm_v2_batch_write_timestamp_and_samples(_batch, res.token_id, res.token_generation, res.token_kind, res.token_flags, slot,
+                                                  kNMV2PassTsPlane, drawn, passEnds)
+        : mode >= 2u
         ? nm_v2_batch_write_timestamp_and_cycles(_batch, res.token_id, res.token_generation, res.token_kind, res.token_flags, slot,
-                                                 (uint64_t)kNMV2PassTsBlocks * kNMV2PassTsMarks * 8u)
+                                                 kNMV2PassTsPlane)
         : nm_v2_batch_write_timestamp(_batch, res.token_id, res.token_generation, res.token_kind, res.token_flags, slot);
     if (rc != NM_V2_OK) return;
-    _passTsKind[_passTsCount] = kind;
-    _passTsInfo[_passTsCount] = info;
-    _passTsWhat[_passTsCount] = kind == kNMV2MarkPassBegin ? _passWhat | (uint64_t)(_diagDrawCount & 0xffffu) << 48 : (uint64_t)(_diagDrawCount & 0xffffu);
+    _passTsMarks->kind[_passTsCount] = kind;
+    _passTsMarks->info[_passTsCount] = info;
+    _passTsMarks->what[_passTsCount] = kind == kNMV2MarkPassBegin ? _passWhat | (uint64_t)(_diagDrawCount & 0xffffu) << 48 : (uint64_t)(_diagDrawCount & 0xffffu);
     _passTsCount += 1u;
 }
 // The timestamps that close a command buffer, whichever way it is committed (QuartzCore uses commitAndWaitUntilSubmitted).
 - (void)_nmMarkEnd {
-    if (_passTsCount > 0u && _passTsKind[_passTsCount - 1u] != kNMV2MarkCbEnd) [self _nmPassMark:kNMV2MarkCbEnd info:0u drain:YES];
+    if (_passTsCount > 0u && _passTsMarks->kind[_passTsCount - 1u] != kNMV2MarkCbEnd) [self _nmPassMark:kNMV2MarkCbEnd info:0u drain:YES];
     if (_gpuTsState == 1u) [self _nmGpuTsEnd];
 }
 - (void)_nmGpuTsBegin {

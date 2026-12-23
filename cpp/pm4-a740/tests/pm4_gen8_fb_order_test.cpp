@@ -103,6 +103,7 @@ std::vector<uint8_t> build_batch(uint64_t as_gen,
 
 
 constexpr uint64_t kTimeVa = 0x1D0000000ull, kCyclesVa = kTimeVa + 0x20000u;
+constexpr uint64_t kSamplesVa = kTimeVa + 0x800u;
 
 struct Case {
     const char *name;
@@ -224,6 +225,7 @@ std::vector<uint32_t> emit(const Case &c, bool stamp_inside = false) {
     if (stamp_inside) {  // as the pass timer does once a pass's clears are done
         auto &at = cmd(NM_CMD_WRITE_TIMESTAMP);
         at.inline_args[0] = kTimeVa + 8u;
+        at.inline_args[2] = kSamplesVa;  // the pixels drawn so far, and again at the pass's end
     }
     for (uint32_t off : {plain_off, fb_off, plain_off, fb_off, fb_off}) {
         if (off == fb_off) {
@@ -249,6 +251,7 @@ std::vector<uint32_t> emit(const Case &c, bool stamp_inside = false) {
     stamp.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
     stamp.inline_args[0] = kTimeVa;
     stamp.inline_args[1] = kCyclesVa;
+    if (stamp_inside) stamp.inline_args[2] = kSamplesVa | 1u;
 
     const auto batch = build_batch(gen, cmds, ress, {}, {}, pay);
     nm::pm4::IbLimits lim{};
@@ -376,15 +379,20 @@ int main() {
     // A timestamp inside a pass: once, before the first draw, in SYSMEM and in the body of a GMEM pass; the draws do not change.
     for (const auto &x : t) {
         const auto words = emit(x.c, true);
-        uint32_t stamps = 0, before = 0, draws = 0;
+        uint32_t stamps = 0, before = 0, draws = 0, first = 0, second = 0;
         for (size_t i = 0; i < words.size();) {
             const uint32_t type = words[i] >> 28u, cnt = type == 4u ? (words[i] & 0x7Fu) : (words[i] & 0x7FFFu), op = (words[i] >> 16u) & 0x7Fu;
             if (type == 7u && op == CP_DRAW_INDX_OFFSET) ++draws;
             if (type == 7u && op == CP_REG_TO_MEM && words[i + 2u] == static_cast<uint32_t>(kTimeVa + 8u)) { ++stamps; before += draws == 0u; }
+            if (type == 7u && op == CP_EVENT_WRITE7 && words[i + 2u] == static_cast<uint32_t>(kSamplesVa)) {
+                const bool end = (words[i + 1u] & CP_EVENT_WRITE7_0_SAMPLE_COUNT_END_OFFSET) != 0u;
+                assert((words[i + 1u] & 0xFFu) == ZPASS_DONE && (words[i + 1u] & CP_EVENT_WRITE7_0_WRITE_SAMPLE_COUNT) != 0u);
+                if (end) second += draws == 5u && first == 1u; else first += draws == 0u;
+            }
             i += 1u + cnt;
         }
-        const bool pass = stamps == 1u && before == 1u && scan(words).modes == x.want[rule].modes;
-        std::printf("%s %s: %u stamps inside the pass\n", pass ? "PASS" : "FAIL", x.c.name, stamps);
+        const bool pass = stamps == 1u && before == 1u && first == 1u && second == 1u && scan(words).modes == x.want[rule].modes;
+        std::printf("%s %s: %u stamps inside the pass, sample counts %u and %u\n", pass ? "PASS" : "FAIL", x.c.name, stamps, first, second);
         ok = ok && pass;
     }
     ok = compute_threadsize() && ok;
