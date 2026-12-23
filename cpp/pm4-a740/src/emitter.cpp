@@ -1101,7 +1101,7 @@ struct B2tA2dPlan {
     uint32_t eff_origin_x = 0u;
     uint32_t eff_copy_w = 0u;
     uint32_t start_offset_texels = 0u;
-    uint64_t src_va_aligned = 0ULL;
+    uint64_t src_va = 0ULL;
     enum a6xx_format copy_hw_fmt = FMT6_NONE;
     enum a6xx_2d_ifmt raw_ifmt = R2D_UNORM8;
     enum a6xx_format sp_fmt = FMT6_NONE;
@@ -1109,6 +1109,18 @@ struct B2tA2dPlan {
     bool sp_half_precision = false;
     enum a3xx_color_swap fmt_swap = WZYX;
 };
+
+// Where an A6XX_TEX_IMG_BUFFER source starts. A7XX takes a 64-byte aligned base and an offset in texels; gen8 has no such offset and takes the
+// address as it is (Mesa Turnip, r2d_src_buffer_unaligned).
+void set_unaligned_src(B2tA2dPlan &out, uint64_t va, uint32_t texel_bytes) {
+    if constexpr (NM_PM4_CHIP >= A8XX) {
+        out.src_va = va;
+        out.start_offset_texels = 0u;
+    } else {
+        out.src_va = va & ~0x3FULL;
+        out.start_offset_texels = static_cast<uint32_t>((va & 0x3FULL) / texel_bytes);
+    }
+}
 
 // Decide whether a validated (post-BC-alias) Buffer <-> Texture copy uses A2D hardware
 // (including Mesa Turnip A7XX r2d_src_buffer_unaligned via A6XX_TEX_IMG_BUFFER +
@@ -1139,7 +1151,7 @@ bool plan_b2t_t2b_a2d(bool b2t,
         out.use_a2d = true;
         out.eff_origin_x = cp.origin_x;
         out.eff_copy_w = cp.copy_width;
-        out.src_va_aligned = cp.buf_va;
+        out.src_va = cp.buf_va;
         out.copy_hw_fmt = default_copy_fmt;
         out.raw_ifmt = default_raw_ifmt;
         out.sp_fmt = map_a2d_sp_fmt(default_copy_fmt);
@@ -1164,14 +1176,12 @@ bool plan_b2t_t2b_a2d(bool b2t,
         (row_bytes / 16ULL) >= 1ULL && (row_bytes / 16ULL) <= 0x7FFFu &&
         cp.copy_height <= 0x7FFFu &&
         (x_off_bytes + row_bytes) <= static_cast<uint64_t>(cp.tex_bytes_per_row)) {
-        const uint32_t off_tex = static_cast<uint32_t>((cp.buf_va & 0x3FULL) / 16ULL);
         out.use_a2d = true;
         out.widened = true;
         out.eff_origin_x = static_cast<uint32_t>(x_off_bytes / 16ULL);
         out.eff_copy_w = static_cast<uint32_t>(row_bytes / 16ULL);
-        out.src_va_aligned = cp.buf_va & ~0x3FULL;
-        out.start_offset_texels = off_tex;
-        out.unaligned_src = (off_tex != 0u) || ((cp.buf_bytes_per_row & 0x3Fu) != 0u);
+        set_unaligned_src(out, cp.buf_va, 16u);
+        out.unaligned_src = ((cp.buf_va & 0x3FULL) != 0ULL) || ((cp.buf_bytes_per_row & 0x3Fu) != 0u);
         out.copy_hw_fmt = FMT6_32_32_32_32_UINT;
         out.raw_ifmt = R2D_INT32;
         out.sp_fmt = FMT6_32_32_32_32_UINT;
@@ -1190,14 +1200,12 @@ bool plan_b2t_t2b_a2d(bool b2t,
         (row_bytes / 4ULL) >= 1ULL && (row_bytes / 4ULL) <= 0x7FFFu &&
         cp.copy_height <= 0x7FFFu &&
         (x_off_bytes + row_bytes) <= static_cast<uint64_t>(cp.tex_bytes_per_row)) {
-        const uint32_t off_tex = static_cast<uint32_t>((cp.buf_va & 0x3FULL) / 4ULL);
         out.use_a2d = true;
         out.widened = true;
         out.eff_origin_x = static_cast<uint32_t>(x_off_bytes / 4ULL);
         out.eff_copy_w = static_cast<uint32_t>(row_bytes / 4ULL);
-        out.src_va_aligned = cp.buf_va & ~0x3FULL;
-        out.start_offset_texels = off_tex;
-        out.unaligned_src = (off_tex != 0u) || ((cp.buf_bytes_per_row & 0x3Fu) != 0u);
+        set_unaligned_src(out, cp.buf_va, 4u);
+        out.unaligned_src = ((cp.buf_va & 0x3FULL) != 0ULL) || ((cp.buf_bytes_per_row & 0x3Fu) != 0u);
         out.copy_hw_fmt = FMT6_32_UINT;
         out.raw_ifmt = R2D_INT32;
         out.sp_fmt = FMT6_32_UINT;
@@ -1212,7 +1220,7 @@ bool plan_b2t_t2b_a2d(bool b2t,
         out.use_a2d = true;
         out.eff_origin_x = cp.origin_x;
         out.eff_copy_w = cp.copy_width;
-        out.src_va_aligned = cp.buf_va;
+        out.src_va = cp.buf_va;
         out.copy_hw_fmt = default_copy_fmt;
         out.raw_ifmt = default_raw_ifmt;
         out.sp_fmt = map_a2d_sp_fmt(default_copy_fmt);
@@ -1235,13 +1243,11 @@ bool plan_b2t_t2b_a2d(bool b2t,
         cp.buf_bytes_per_row <= 0x1FFFFFu &&
         cp.copy_width <= 0x7FFFu && cp.copy_height <= 0x7FFFu &&
         (cp.tex_layout != NM_LAYOUT_LINEAR || total_bytes >= unaligned_min_bytes || !cp_m2m_possible)) {
-        const uint32_t off_tex = static_cast<uint32_t>((cp.buf_va & 0x3FULL) / static_cast<uint64_t>(bpp));
         out.use_a2d = true;
         out.unaligned_src = true;
         out.eff_origin_x = cp.origin_x;
         out.eff_copy_w = cp.copy_width;
-        out.src_va_aligned = cp.buf_va & ~0x3FULL;
-        out.start_offset_texels = off_tex;
+        set_unaligned_src(out, cp.buf_va, bpp);
         out.copy_hw_fmt = default_copy_fmt;
         out.raw_ifmt = default_raw_ifmt;
         out.sp_fmt = map_a2d_sp_fmt(default_copy_fmt);
@@ -10185,7 +10191,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const enum a6xx_tile_mode dst_tile = b2t ? tex_tile : TILE6_LINEAR;
                 const enum a3xx_color_swap src_swap = b2t ? plan_swap : tex_eff_swap;
                 const enum a3xx_color_swap dst_swap = b2t ? tex_eff_swap : plan_swap;
-                const uint64_t src_pixel_va = b2t ? b2t_plan.src_va_aligned : tex_pixel_va;
+                const uint64_t src_pixel_va = b2t ? b2t_plan.src_va : tex_pixel_va;
                 const uint64_t dst_pixel_va = b2t ? tex_pixel_va : cp.buf_va;
                 const uint32_t eff_copy_w = b2t_plan.eff_copy_w;
                 const uint32_t src_w = b2t ? eff_copy_w : cp.tex_width;
