@@ -157,6 +157,7 @@ static inline void nm_v2_msg_send_void(id obj, SEL sel) { ((void (*)(id, SEL))ob
 
 #include "NativeMetalV2FFI.h"
 #include "NativeMetalXR10.h"
+#include "NMV2Xr10.h"
 #include "NMV2ScreenRules.h"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
@@ -4257,6 +4258,9 @@ extern "C" size_t nm_v2_test_last_batch(uint8_t *to, size_t room, uint64_t about
 // A test that plays the GPU gets the command stream of every commit, before anything that waits for it goes on.
 static void (*gNMV2HostGpu)(const uint32_t *words, uint32_t count);
 extern "C" void nm_v2_host_test_set_gpu(void (*gpu)(const uint32_t *words, uint32_t count)) { gNMV2HostGpu = gpu; }
+// It reads descriptors and constants from the memory it is told about here.
+static void (*gNMV2HostTransient)(uint64_t va, void *cpu, uint64_t bytes);
+extern "C" void nm_v2_host_test_set_transient(void (*note)(uint64_t va, void *cpu, uint64_t bytes)) { gNMV2HostTransient = note; }
 static void nm_v2_host_test_emit_last(void) {
     uint64_t about[2];
     std::vector<uint8_t> batch(nm_v2_test_last_batch(nullptr, 0, about));
@@ -5265,6 +5269,9 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
             info.token_id == 0 || !info.cpu_ptr) {
             return nil;
         }
+#if NM_V2_HOST_TEST
+        if (gNMV2HostTransient) gNMV2HostTransient(info.gpu_va, info.cpu_ptr, info.size_bytes);
+#endif
         fresh = [[NMV2TransientBO alloc] init];
         fresh->_device = device;
         fresh->_backendBox = _backendBox;
@@ -6963,6 +6970,9 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
             }
             return NO;
         }
+#if NM_V2_HOST_TEST
+        if (gNMV2HostTransient) gNMV2HostTransient(slabBo.gpu_va, slabBo.cpu_ptr, slabBo.size_bytes);
+#endif
         NMV2StateSegmentSlab *fresh = [[NMV2StateSegmentSlab alloc] init];
         fresh->_backendBox = _backendBox;
         fresh->_res = slabBo;
@@ -11536,6 +11546,27 @@ struct NMV2DropDraw {
     int32_t base;
     bool fill, covers, indexed, wide;
 };
+// The wide formats that QuartzCore calls w40a (552, 553) and w30r (554, 555): 10 bits per color, code 384 is 0 and 894 is 1, 553 and 555 with the
+// sRGB curve. The GPU has no such format. The memory that everyone else sees, an IOSurface for example, holds Apple's bits (_packed). A shader or a
+// pass gets half floats, which are true for one command buffer only: a compute shader unpacks them before their first use and packs them before the
+// command buffer ends, signals or presents. So whoever waits for the command buffer finds the bits, as with any other texture. Copies, the CPU and
+// views with another format use the bits themselves. Textures with several samples, levels or slices, and memoryless ones, are half floats alone.
+// NATIVE_METAL_XR10=0: these formats do not exist, as before.
+@interface NMV2XrStore : NSObject {
+@public
+    NMV2Texture *_packed;   // R32Uint, or RGBA16Uint in the order B, G, R, A
+    NMV2Texture *_half[2];  // the values as they are stored (552, 554), and without the curve (553, 555)
+    uint32_t _surface;
+}
+@end
+enum : uint32_t { kNMV2XrBits, kNMV2XrStored, kNMV2XrLinear };  // which texture of a store; the last two are _half[n - 1]
+enum : uint32_t { kNMV2XrRead, kNMV2XrDraw, kNMV2XrShader };     // what is done with it
+struct NMV2XrUse {
+    NMV2XrStore *store;
+    uint8_t fresh;    // bit n: that texture holds what the bits say
+    uint8_t written;  // that texture has the newest pixels, and the bits do not; 0: no
+    bool shader;      // by a shader, which may have written any alpha
+};
 struct NMV2TwinUse {
     NMV2ScanTwin *twin;
     uint32_t x0, y0, x1, y1;  // changed and not yet copied to the IOSurface; empty when x0 >= x1
@@ -11544,6 +11575,8 @@ struct NMV2TwinUse {
 @interface NMV2Texture : NMV2Object <MTLTexture> {
 @public
     NMV2ScanTwin *_twin;  // this texture draws into the compressed twin of _iosurface
+    NMV2XrStore *_xr;     // a wide format; views find it in their parent
+    uint32_t _xrWhich;
     __weak id<MTLDevice> _device;
     NMV2BackendBox *_backendBox;
     NmV2ResourceInfo _res;
@@ -13681,6 +13714,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint64_t _directWaitDeadlineNs;
     double _profSubmitT0;
     std::vector<NMV2ProfDispatch> _profDispatches;
+    std::vector<NMV2XrUse> _xrUses;
     std::vector<NMV2TwinUse> _twinUses;  // compressed screen buffers this command buffer writes
 }
 - (void)_twinPrepare:(NMV2ScanTwin *)twin replacesAll:(BOOL)replacesAll;
@@ -13688,6 +13722,9 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
 - (void)_twinBlitInto:(NMV2Texture *)tex origin:(MTLOrigin)origin size:(MTLSize)size;
 - (BOOL)_twinShow:(NMV2ScanTwin *)twin;
 - (void)_twinCopyOut;
+- (BOOL)_xrUse:(NMV2Texture *)tex as:(uint32_t)use all:(BOOL)all;
+- (BOOL)_xrStore:(NMV2XrStore *)store which:(uint32_t)which as:(uint32_t)use all:(BOOL)all;
+- (void)_xrPackAll;
 - (void)_dropHidden;
 - (void)_twinDistrust;
 @property(copy, nullable) NSString *label;
@@ -14083,6 +14120,40 @@ static inline NMV2Texture *nm_v2_twin_readable(__unsafe_unretained NMV2Texture *
 }
 
 static void nm_v2_twin_make_linear(NMV2ScanTwin *twin);
+
+@implementation NMV2XrStore
+@end
+static NMV2Texture *nm_v2_xr_texture(NMV2XrStore *store, MTLTextureDescriptor *desc);
+static bool nm_v2_xr_on(void) {
+    static const bool sOn = [] {
+        const char *e = getenv("NATIVE_METAL_XR10");
+        if (e && (e[0] == '0' || e[0] == '1')) return e[0] == '1';
+#if TARGET_OS_IPHONE
+        return true;
+#else
+        return false;
+#endif
+    }();
+    return sOn;
+}
+static inline bool nm_v2_xr_format(MTLPixelFormat f) { return (uint64_t)f - (uint64_t)MTLPixelFormatBGRA10_XR < 4u && nm_v2_xr_on(); }
+static inline bool nm_v2_xr_wide(MTLPixelFormat f) { return (uint64_t)f < (uint64_t)MTLPixelFormatBGR10_XR; }
+static inline uint32_t nm_v2_xr_which(MTLPixelFormat f) { return (uint64_t)f & 1u ? kNMV2XrLinear : kNMV2XrStored; }
+static std::atomic<bool> gNmXrLive{false};  // a store exists; keeps the checks below free without one
+static struct {
+    std::atomic<uint32_t> made[4], shared[4], plain, packs, unpacks, late, handles, refused;
+    std::atomic<uint64_t> packed, unpacked;
+} gNmXrStats;
+// The store behind a texture or a view of it, nil if it has none.
+static inline NMV2XrStore *nm_v2_xr_of(__unsafe_unretained NMV2Texture *tex, uint32_t *which = nullptr) {
+    if (__builtin_expect(!gNmXrLive.load(std::memory_order_relaxed), 1)) return nil;
+    for (unsigned depth = 0; tex && depth < 8u; ++depth, tex = tex->_parentTexture) {
+        if (!tex->_xr) continue;
+        if (which) *which = tex->_xrWhich;
+        return tex->_xr;
+    }
+    return nil;
+}
 
 static inline NMV2SamplerState *nm_v2_as_sampler(__unsafe_unretained id obj) {
     if (!obj) return nil;
@@ -16135,7 +16206,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
 }
 - (id<MTLDevice>)device { return _device; }
 - (id<MTLBuffer>)buffer { return _parentBuffer; }
-- (id<MTLTexture>)parentTexture { return _parentTexture; }
+- (id<MTLTexture>)parentTexture { return _xr ? nil : _parentTexture; }
 - (id<MTLResource>)rootResource {
     NMV2Texture *cur = self;
     while (cur->_parentTexture) {
@@ -16216,6 +16287,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
     return [self gpuResourceID]._impl;
 }
 - (MTLResourceID)gpuResourceID {
+    if (__builtin_expect(nm_v2_xr_of(self) != nil, 0)) gNmXrStats.handles.fetch_add(1u, std::memory_order_relaxed);  // needs useResource: to be up to date
     uint32_t slot = __atomic_load_n(&_tier2TexSlot, __ATOMIC_ACQUIRE);
     if (slot == 0u) {
         NMV2DeviceState *st = nm_v2_state(_device);
@@ -16993,6 +17065,10 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     if (_isImmutableGpuRo || (_desc && _desc.sampleCount > 1)) {
         return;
     }
+    if (nm_v2_xr_format(_desc.pixelFormat)) {
+        [nm_v2_xr_of(self)->_packed replaceRegion:region mipmapLevel:level slice:slice withBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage];
+        return;
+    }
     if (_twin) {
         nm_v2_twin_make_linear(_twin);
         [_twin->_linear replaceRegion:region mipmapLevel:level slice:slice withBytes:pixelBytes bytesPerRow:bytesPerRow
@@ -17328,6 +17404,10 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     if (_desc && _desc.sampleCount > 1) {
         return;
     }
+    if (nm_v2_xr_format(_desc.pixelFormat)) {
+        [nm_v2_xr_of(self)->_packed getBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage fromRegion:region mipmapLevel:level slice:slice];
+        return;
+    }
     if (_twin) {
         nm_v2_twin_make_linear(_twin);
         [_twin->_linear getBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage fromRegion:region
@@ -17596,6 +17676,21 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
                                          slices:(NSRange)sliceRange
                                         swizzle:(MTLTextureSwizzleChannels)swizzle {
     NM_CPUPROF_SCOPE(kNmProfNewTexView);
+    uint32_t xrWhich = 0u;
+    NMV2XrStore *xr = nm_v2_xr_of(self, &xrWhich);
+    if (xr && xrWhich && pixelFormat != _desc.pixelFormat) {
+        if (nm_v2_xr_format(pixelFormat) && nm_v2_xr_wide(pixelFormat) == nm_v2_xr_wide(_desc.pixelFormat)) {  // the same bits, the other curve
+            MTLTextureDescriptor *d = [_desc copy];
+            d.pixelFormat = pixelFormat;
+            d.swizzle = swizzle;
+            return nm_v2_xr_texture(xr, d);
+        }
+        NMV2Texture *raw = (NMV2Texture *)[xr->_packed newTextureViewWithPixelFormat:pixelFormat textureType:textureType levels:levelRange
+                                                                              slices:sliceRange swizzle:swizzle];
+        raw->_xr = xr;
+        raw->_xrWhich = kNMV2XrBits;
+        return raw;
+    }
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
     if (!dev || !_desc) {
         nm_v2_oslog_err("newTextureView:%lu -> nil (invalid_parent)", (unsigned long)pixelFormat);
@@ -17671,7 +17766,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
          (_layout == NM_LAYOUT_TILED_6_3 || _layout == NM_LAYOUT_UBWC_4));
     const BOOL isPvrtcView = (_isPvrtcEmulated && nm_v2_is_pvrtc_mtl_format(pixelFormat));
     const bool xr10View = _xr10FP16 && parentFmt == NM_FMT_RGBA16_FLOAT &&
-        pixelFormat == _desc.pixelFormat && nm_v2_xr10::usesFP16(pixelFormat);
+        pixelFormat == _desc.pixelFormat && (nm_v2_xr10::usesFP16(pixelFormat) || nm_v2_xr_format(pixelFormat));
     const uint16_t viewFmt = xr10View ? parentFmt : isX32Stencil8View
         ? (uint16_t)NM_FMT_STENCIL8
         : (isD32PlaneView ? (uint16_t)NM_FMT_DEPTH32_FLOAT
@@ -19755,6 +19850,9 @@ static NMV2TransientBO *nm_v2_alloc_transient_bo_ex(id<MTLDevice> device, uint16
             info.token_id == 0 || !info.cpu_ptr) {
             return nil;
         }
+#if NM_V2_HOST_TEST
+        if (gNMV2HostTransient) gNMV2HostTransient(info.gpu_va, info.cpu_ptr, info.size_bytes);
+#endif
         bo = [[NMV2TransientBO alloc] init];
         bo->_device = device;
         bo->_backendBox = st->_backendBox;
@@ -26365,6 +26463,10 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
             nmTex = (NMV2Texture *)dtex;
         }
     }
+    if (NMV2XrStore *xr = nm_v2_xr_of(nmTex)) {
+        [self _xrPackAll];
+        nmTex = xr->_packed;
+    }
     if (NMV2ScanTwin *twin = nm_v2_twin_of(nmTex)) {
         NMV2_LOCK_RAW(gNmTwinLock) { twin->_neverScan = YES; }  // a Metal present reads the IOSurface
         BOOL stale = NO;
@@ -27466,6 +27568,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     NMV2_LOCK(self) {
         if (_status >= MTLCommandBufferStatusCommitted) return;
     }
+    [self _xrPackAll];
     NMV2Event *ev = (NMV2Event *)event;
     // Detect same-command-buffer self-dependency (signal >= value already encoded on `self`).
     BOOL signaledInSelf = NO;
@@ -29790,6 +29893,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     nm_v2_drop_note(counts);
 }
 - (void)_twinCopyOut {
+    [self _xrPackAll];
     if (_twinUses.empty()) return;
     std::vector<NMV2TwinUse> todo;
     NMV2_LOCK(self) {
@@ -29862,6 +29966,133 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
              st.refusedShared.load(), st.refusedUsage.load(), st.touched.load());
     os_log(nm_v2_os_log(), "nmv2 %{public}s", row);
     nm_v2_table_row(row);
+}
+static void nm_v2_xr_log(void) {
+    static std::atomic<uint64_t> sLoggedAt{0};
+    uint64_t at = sLoggedAt.load(std::memory_order_relaxed);
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now - at < 5000000000ULL || !sLoggedAt.compare_exchange_strong(at, now)) return;
+    auto &st = gNmXrStats;
+    char row[128];
+    // Textures made so far with formats 552 to 555, on surfaces and private; then what happened since the last line.
+    snprintf(row, sizeof row, "xr io%u,%u,%u,%u pr%u,%u,%u,%u fp%u pk%u/%uMp un%u/%uMp late%u h%u no%u", st.shared[0].load(), st.shared[1].load(),
+             st.shared[2].load(), st.shared[3].load(), st.made[0].load(), st.made[1].load(), st.made[2].load(), st.made[3].load(), st.plain.load(),
+             st.packs.exchange(0u), (unsigned)(st.packed.exchange(0u) / 1000000u), st.unpacks.exchange(0u),
+             (unsigned)(st.unpacked.exchange(0u) / 1000000u), st.late.exchange(0u), st.handles.load(), st.refused.load());
+    os_log(nm_v2_os_log(), "nmv2 %{public}s", row);
+    nm_v2_table_row(row);
+}
+#if NM_V2_HOST_TEST
+extern "C" { NSArray<id<MTLComputePipelineState>> *nm_v2_host_test_xr_pipelines = nil; }
+#endif
+// Unpack and pack for 32 bits, then for 64. nil: they do not compile, and the formats are refused.
+static NSArray<id<MTLComputePipelineState>> *nm_v2_xr_pipelines(id<MTLDevice> device) {
+#if NM_V2_HOST_TEST
+    return nm_v2_host_test_xr_pipelines;
+#endif
+    static const char kKey = 0;
+    static NMV2Lock sLock;
+    NSArray *all = nil;
+    NMV2_LOCK_RAW(sLock) {
+        all = objc_getAssociatedObject(device, &kKey);
+        if (!all) {
+            NSError *error = nil;
+            dispatch_data_t data = dispatch_data_create(kNMV2Xr10, sizeof kNMV2Xr10, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            id<MTLLibrary> library = [device newLibraryWithData:data error:&error];
+            NSMutableArray *made = [NSMutableArray array];
+            for (NSString *name in @[@"xr_unpack32", @"xr_pack32", @"xr_unpack64", @"xr_pack64"]) {
+                id<MTLFunction> f = [library newFunctionWithName:name];
+                id<MTLComputePipelineState> p = f ? [device newComputePipelineStateWithFunction:f error:&error] : nil;
+                if (p) [made addObject:p];
+            }
+            if (made.count != 4u) {
+                nm_v2_oslog_err("the shaders for formats 552 to 555 do not compile: %.200s", error.localizedDescription.UTF8String ?: "?");
+                [made removeAllObjects];
+            }
+            all = made;
+            objc_setAssociatedObject(device, &kKey, all, OBJC_ASSOCIATION_RETAIN);
+        }
+    }
+    return all.count == 4u ? all : nil;
+}
+// Records the shader that brings the half floats up to date, or the bits. While a pass is open, it goes before that pass.
+- (BOOL)_xrConvert:(NMV2XrStore *)store which:(uint32_t)which pack:(BOOL)pack {
+    NMV2Texture *bits = store->_packed, *half = store->_half[which - 1u];
+    NSArray<id<MTLComputePipelineState>> *pipelines = nm_v2_xr_pipelines(_device);
+    const BOOL wide = bits->_nmPixelFormat == NM_FMT_RGBA16_UINT, aside = _inRenderPass;
+    const uint32_t w = (uint32_t)bits->_desc.width, h = (uint32_t)bits->_desc.height, linear = which == kNMV2XrLinear;
+    int32_t rc = pipelines && half ? (aside ? nm_v2_batch_aside(_batch, 0u) : NM_V2_OK) : NM_V2_ERR_BACKEND;
+    if (rc == NM_V2_OK) {
+        _inRenderPass = NO;
+        NMV2ComputeCommandEncoder *e = [[NMV2ComputeCommandEncoder alloc] init];
+        e->_cmdBuf = self;
+        e->_dispatchType = MTLDispatchTypeSerial;
+        e->_csBindlessDirty = YES;
+        [e setComputePipelineState:pipelines[(wide ? 2u : 0u) + (pack ? 1u : 0u)]];
+        [e setTexture:(id<MTLTexture>)(pack ? half : bits) atIndex:0];
+        [e setTexture:(id<MTLTexture>)(pack ? bits : half) atIndex:1];
+        [e setBytes:&linear length:sizeof linear atIndex:0];
+        [e dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        _inRenderPass = aside;
+        if (aside) rc = nm_v2_batch_aside(_batch, 1u);
+    }
+    if (rc != NM_V2_OK) {
+        NMV2_LOCK(self) { if (!_error) _error = nm_make_error(rc, @"a texture with format 552 to 555 could not be converted"); }
+        return NO;
+    }
+    auto &st = gNmXrStats;
+    (pack ? st.packs : st.unpacks).fetch_add(1u, std::memory_order_relaxed);
+    (pack ? st.packed : st.unpacked).fetch_add((uint64_t)w * h, std::memory_order_relaxed);
+    if (aside) st.late.fetch_add(1u, std::memory_order_relaxed);
+    nm_v2_xr_log();
+    return YES;
+}
+// Before a command uses the bits or the half floats of a store. `all`: it writes every pixel and reads none. YES: something was converted, and a
+// compute encoder that is open has to bind its state again.
+- (BOOL)_xrStore:(NMV2XrStore *)store which:(uint32_t)which as:(uint32_t)use all:(BOOL)all {
+    if (!store || !_batch) return NO;
+    NMV2XrUse *u = nullptr;
+    for (NMV2XrUse &x : _xrUses) if (x.store == store) u = &x;
+    if (!u) {
+        _xrUses.push_back(NMV2XrUse{store, 1u << kNMV2XrBits, 0u, false});
+        u = &_xrUses.back();
+    }
+    BOOL converted = NO;
+    if (use != kNMV2XrRead && which && u->written == which && !(use == kNMV2XrDraw && u->shader)) {
+        u->shader |= use == kNMV2XrShader;
+        return NO;  // it goes on with the same half floats
+    }
+    if (!all) {
+        if (u->written) {
+            converted = [self _xrConvert:store which:u->written pack:YES];
+            u->fresh = 1u << kNMV2XrBits;
+            u->written = 0u;
+        }
+        if (!(u->fresh & 1u << which)) {
+            converted |= [self _xrConvert:store which:which pack:NO];
+            u->fresh |= (uint8_t)(1u << which);
+        }
+    }
+    if (use != kNMV2XrRead) {
+        u->fresh = (uint8_t)(1u << which);
+        u->written = (uint8_t)which;
+        u->shader = use == kNMV2XrShader;
+    }
+    return converted;
+}
+- (BOOL)_xrUse:(NMV2Texture *)tex as:(uint32_t)use all:(BOOL)all {
+    uint32_t which = 0u;
+    NMV2XrStore *store = nm_v2_xr_of(tex, &which);
+    return store ? [self _xrStore:store which:which as:use all:all] : NO;
+}
+// From here on somebody else may read the bits, or write them.
+- (void)_xrPackAll {
+    if (__builtin_expect(_xrUses.empty(), 1) || _inRenderPass) return;
+    for (NMV2XrUse &u : _xrUses) {
+        if (u.written) (void)[self _xrConvert:u.store which:u.written pack:YES];
+        u.fresh = 1u << kNMV2XrBits;
+        u.written = 0u;
+    }
 }
 // The GPU did not run this command buffer to its end: the IOSurface is what counts.
 - (void)_twinDistrust {
@@ -30939,6 +31170,11 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         }
         NMV2Texture *tex = (NMV2Texture *)texObj;
         nm_v2_tex_ensure_pod(tex);
+        if (__builtin_expect(gNmXrLive.load(std::memory_order_relaxed), 0)) {
+            const BOOL whole = (!explicitWidth || rtW >= texObj.width) && (!explicitHeight || rtH >= texObj.height);
+            [self _xrUse:tex as:kNMV2XrDraw all:whole && att.loadAction != MTLLoadActionLoad];
+            [self _xrUse:nm_v2_as_texture(att.resolveTexture) as:kNMV2XrDraw all:whole];
+        }
         if (NMV2ScanTwin *twin = nm_v2_twin_of(tex)) {
             const NSUInteger tw = twin->_comp->_desc.width, th = twin->_comp->_desc.height;
             [self _twinPrepare:twin replacesAll:(att.loadAction == MTLLoadActionClear && (!explicitWidth || rtW >= tw) &&
@@ -31242,7 +31478,8 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
             dst.clear_value[0] = nm_v2_pack_clear_channel(cFmt, cc.red);
             dst.clear_value[1] = nm_v2_pack_clear_channel(cFmt, cc.green);
             dst.clear_value[2] = nm_v2_pack_clear_channel(cFmt, cc.blue);
-            dst.clear_value[3] = nm_v2_pack_clear_channel(cFmt, cc.alpha);
+            // 554 and 555 have no alpha: it reads as 1.
+            dst.clear_value[3] = nm_v2_pack_clear_channel(cFmt, nm_v2_xr_format(tex->_desc.pixelFormat) && !nm_v2_xr_wide(tex->_desc.pixelFormat) ? 1.0 : cc.alpha);
         }
         rp.color_count = (uint32_t)(i + 1u);
         activeColorCount += 1u;
@@ -32321,6 +32558,37 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
     }
     return tex;
 }
+// A copy moves bits. YES: go on with `source` and `target`, which are now the textures that hold them. Between two textures of the same kind the half
+// floats are moved. Half floats alone cannot be copied to anything else.
+- (BOOL)_xrSource:(NMV2Texture *__strong *)source target:(NMV2Texture *__strong *)target all:(BOOL)all {
+    NMV2Texture *t[2] = {source ? *source : nil, target ? *target : nil};
+    NMV2XrStore *store[2] = {nil, nil};
+    uint32_t which[2] = {kNMV2XrBits, kNMV2XrBits};
+    bool plain[2] = {false, false};
+    for (int i = 0; i < 2; ++i) {
+        store[i] = nm_v2_xr_of(t[i], &which[i]);
+        plain[i] = t[i] && !store[i] && nm_v2_xr_format(t[i]->_desc.pixelFormat);
+        if (plain[i]) which[i] = nm_v2_xr_which(t[i]->_desc.pixelFormat);
+    }
+    if (!store[0] && !store[1] && !plain[0] && !plain[1]) return YES;
+    const bool half = which[0] && which[0] == which[1] &&
+                      nm_v2_xr_wide(t[0]->_desc.pixelFormat) == nm_v2_xr_wide(t[1]->_desc.pixelFormat);
+    if (!half && (plain[0] || plain[1])) {
+        gNmXrStats.refused.fetch_add(1u, std::memory_order_relaxed);
+        nm_v2_oslog_err("no copy between formats %lu and %lu (0: a buffer): one is half floats alone", t[0] ? (unsigned long)t[0]->_desc.pixelFormat : 0ul,
+                        t[1] ? (unsigned long)t[1]->_desc.pixelFormat : 0ul);
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"this texture with format 552 to 555 cannot be copied to another format");
+        }
+        return NO;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (!store[i]) continue;
+        [_cmdBuf _xrStore:store[i] which:half ? which[i] : (uint32_t)kNMV2XrBits as:i ? kNMV2XrDraw : kNMV2XrRead all:i && all];
+        if (!half && which[i]) *(i ? target : source) = store[i]->_packed;
+    }
+    return YES;
+}
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
             sourceSlice:(NSUInteger)sourceSlice
             sourceLevel:(NSUInteger)sourceLevel
@@ -32700,7 +32968,9 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     }
     NMV2Texture *s = nm_v2_twin_readable((NMV2Texture *)sourceTexture);
     NMV2Texture *d = (NMV2Texture *)destinationTexture;
+    if (![self _xrSource:&s target:&d all:destinationOrigin.x == 0 && destinationOrigin.y == 0 && sourceSize.width >= d->_desc.width && sourceSize.height >= d->_desc.height]) return;
     sourceTexture = s;
+    destinationTexture = d;
     [_cmdBuf _twinBlitInto:d origin:destinationOrigin size:sourceSize];
     if (__builtin_expect(d->_wsUbwcCandidate && destinationLevel == 0u && destinationSlice == 0u, 0)) {
         NMV2Texture *baseTex = d;
@@ -33563,6 +33833,8 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     NMV2Buffer *s = (NMV2Buffer *)sourceBuffer;
     NMV2Texture *d = (NMV2Texture *)destinationTexture;
     if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
+    if (![self _xrSource:nullptr target:&d all:NO]) return;
+    destinationTexture = d;
     [_cmdBuf _twinBlitInto:d origin:destinationOrigin size:sourceSize];
     if (d->_isImmutableGpuRo) {
         NMV2_LOCK(_cmdBuf) {
@@ -34409,6 +34681,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     }
     NMV2Texture *s = nm_v2_twin_readable((NMV2Texture *)sourceTexture);
     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
+    if (![self _xrSource:&s target:nullptr all:NO]) return;
     sourceTexture = s;
     if (d->_isGpuRo) {
         NMV2_LOCK(_cmdBuf) {
@@ -36150,6 +36423,27 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             return (t < 64u) ? ((_pipeline->_rwTexSlotMaskLo & (1ULL << t)) != 0ULL)
                              : ((_pipeline->_rwTexSlotMaskHi & (1ULL << (t - 64u))) != 0ULL);
         };
+        if (__builtin_expect(gNmXrLive.load(std::memory_order_relaxed), 0)) {
+            BOOL converted = NO;
+            const BOOL named = _pipeline->_hasBindingReflection && !_pipeline->_usesArgbufSlots;
+            // All reads first: a dispatch that writes one view of the pixels and reads the other one reads what was there before.
+            for (uint32_t turn = 0; turn < 2u; ++turn) {
+                for (uint32_t t = 0; t < kNMV2MaxTextureSlots; ++t) {
+                    __unsafe_unretained NMV2Texture *tex = _boundTextures[t];
+                    if (!tex || (named && !((t < 64u ? _pipeline->_usedTexSlotMaskLo >> t : _pipeline->_usedTexSlotMaskHi >> (t - 64u)) & 1u))) continue;
+                    const BOOL w = computeTexWritable(tex, t);
+                    if (w == (BOOL)turn) converted |= [_cmdBuf _xrUse:tex as:w ? kNMV2XrShader : kNMV2XrRead all:NO];
+                }
+                for (NMV2DeclaredResourceEntry *entry in _declaredResources) {
+                    const BOOL w = (entry->_usage & MTLResourceUsageWrite) != 0;
+                    if (w == (BOOL)turn) converted |= [_cmdBuf _xrUse:nm_v2_as_texture(entry->_resource) as:w ? kNMV2XrShader : kNMV2XrRead all:NO];
+                }
+            }
+            if (converted) {
+                [self _resetComputeBatchStateOnSplit];
+                [self _replayDeclaredResourcesToCurrentBatch];
+            }
+        }
         _scratchPhysAcc.clear();
         uint64_t tmLo = _csTexMaskLo;
         while (tmLo != 0ULL) {
@@ -38078,6 +38372,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (!t) return;
     t = nm_v2_twin_readable(t);
     if (_slots->vertexTextures[index] == t) return;
+    if (__builtin_expect(gNmXrLive.load(std::memory_order_relaxed), 0)) [_cmdBuf _xrUse:t as:kNMV2XrRead all:NO];
     _slots->vertexTextures[index] = t;
     if (index < 64u) _vsTexMaskLo |= (1ULL << index);
     else _vsTexMaskHi |= (1ULL << (index - 64u));
@@ -38263,6 +38558,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (!t) return;
     t = nm_v2_twin_readable(t);
     if (_slots->fragmentTextures[index] == t) return;
+    if (__builtin_expect(gNmXrLive.load(std::memory_order_relaxed), 0)) [_cmdBuf _xrUse:t as:kNMV2XrRead all:NO];
     _slots->fragmentTextures[index] = t;
     if (index < 64u) _fsTexMaskLo |= (1ULL << index);
     else _fsTexMaskHi |= (1ULL << (index - 64u));
@@ -38998,6 +39294,7 @@ extern "C" void nm_v2_host_test_refuse_draws(int count) { gNMV2TestRefuse = coun
                     nm_v2_append_texture_accesses(_slots->scratchPhysAcc, tex, texWritable);
                 }
                 const uint8_t tw = texWritable ? 1u : 0u;
+                if (__builtin_expect(tw && gNmXrLive.load(std::memory_order_relaxed), 0)) [_cmdBuf _xrUse:tex as:kNMV2XrShader all:NO];
                 pushRef(tex->_res, tw);
                 if (tex->_plane1Res.token_id != 0) pushRef(tex->_plane1Res, tw);
                 return YES;
@@ -40156,6 +40453,7 @@ regularIndexed:
     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch || !resource) return;
     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
     const BOOL reqWrite = ((usage & MTLResourceUsageWrite) != 0);
+    if (__builtin_expect(gNmXrLive.load(std::memory_order_relaxed), 0)) [_cmdBuf _xrUse:nm_v2_as_texture(resource) as:reqWrite ? kNMV2XrShader : kNMV2XrRead all:NO];
     const BOOL isWriteBool = reqWrite && !nm_v2_resource_is_gpu_ro(resource);
     const BOOL hasVsStage = (stages == 0) || ((stages & ~(MTLRenderStages)MTLRenderStageFragment) != 0);
     const BOOL hasFsStage = (stages == 0) || ((stages & MTLRenderStageFragment) != 0);
@@ -40519,6 +40817,11 @@ regularIndexed:
         }
     }
     if (_cmdBuf) {
+        // The pass has changed them, also if one was read in it and packed for that.
+        for (uint32_t i = 0; gNmXrLive.load(std::memory_order_relaxed) && i < 8u; ++i) {
+            [_cmdBuf _xrUse:_colorAttachments[i] as:kNMV2XrDraw all:YES];
+            [_cmdBuf _xrUse:_resolveAttachments[i] as:kNMV2XrDraw all:YES];
+        }
         _cmdBuf->_inRenderPass = NO;
         if (_twin) {
             [_cmdBuf _twinChanged:_twin x0:_twinX0 y0:_twinY0 x1:_twinX1 y1:_twinY1];
@@ -41510,6 +41813,104 @@ static NMV2Texture *nm_v2_twin_texture(NMV2Texture *lin) {
     tex->_layout = NM_LAYOUT_UBWC_4;
     tex->_gpuReadOnly = lin->_gpuReadOnly;
     memcpy(tex->_swizzle, lin->_swizzle, sizeof(tex->_swizzle));
+    return tex;
+}
+
+// The texture a program gets for `store`: its half floats, made at the first use.
+static NMV2Texture *nm_v2_xr_texture(NMV2XrStore *store, MTLTextureDescriptor *desc) {
+    static NMV2Lock sLock;
+    NMV2Texture *bits = store->_packed, *half = nil;
+    const uint32_t which = nm_v2_xr_which(desc.pixelFormat);
+    NMV2_LOCK_RAW(sLock) {
+        half = store->_half[which - 1u];
+        if (!half) {
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:bits->_desc.width
+                                                                                        height:bits->_desc.height mipmapped:NO];
+            d.storageMode = MTLStorageModePrivate;
+            d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+            store->_half[which - 1u] = half = (NMV2Texture *)[bits->_device newTextureWithDescriptor:d];
+        }
+    }
+    NMV2Texture *tex = (NMV2Texture *)[half newTextureViewWithPixelFormat:MTLPixelFormatRGBA16Float textureType:MTLTextureType2D levels:NSMakeRange(0, 1)
+                                                                   slices:NSMakeRange(0, 1) swizzle:desc.swizzle];
+    if (!tex) return nil;
+    tex->_desc = [desc copy];
+    tex->_descPodValid = NO;
+    tex->_xr = store;
+    tex->_xrWhich = which;
+    tex->_xr10FP16 = YES;
+    if (bits->_iosurface) {
+        CFRetain(bits->_iosurface);
+        tex->_iosurface = bits->_iosurface;
+        tex->_iosurfacePlane = bits->_iosurfacePlane;
+        tex->_rotation = bits->_rotation;
+    }
+    gNmXrLive.store(true, std::memory_order_release);
+    return tex;
+}
+// A texture with format 552 to 555, on a surface or not.
+static NMV2Texture *nm_v2_xr_new(id<MTLDevice> device, MTLTextureDescriptor *desc, IOSurfaceRef surface, NSUInteger plane) {
+    static NSMapTable<NSString *, NMV2XrStore *> *sStores = [NSMapTable strongToWeakObjectsMapTable];
+    static NMV2Lock sLock;
+    static std::atomic<uint32_t> sTold;
+    const uint32_t kind = (uint32_t)((uint64_t)desc.pixelFormat - (uint64_t)MTLPixelFormatBGRA10_XR);
+    const bool wide = nm_v2_xr_wide(desc.pixelFormat);
+    const uint32_t w = (uint32_t)desc.width, h = (uint32_t)desc.height, bit = 1u << (kind + (surface ? 4u : 0u));
+    auto &st = gNmXrStats;
+    if (!(sTold.fetch_or(bit) & bit)) {
+        const OSType f = surface ? IOSurfaceGetPixelFormat(surface) : 0u;
+        const char code[5] = {(char)(f >> 24), (char)(f >> 16), (char)(f >> 8), (char)f, 0};
+        nm_v2_table_once("xr %s f%lu %ux%u use%lx", surface ? code : "own", (unsigned long)desc.pixelFormat, w, h, (unsigned long)desc.usage);
+        os_log(nm_v2_os_log(), "nmv2 %{public}s asks for format %lu, %ux%u, usage %lx, surface %{public}s", getprogname(), (unsigned long)desc.pixelFormat,
+               w, h, (unsigned long)desc.usage, surface ? code : "none");
+    }
+    const bool one = desc.textureType == MTLTextureType2D && desc.mipmapLevelCount <= 1u && desc.sampleCount <= 1u && desc.arrayLength <= 1u;
+    const char *why = nullptr;
+    NMV2Texture *tex = nil;
+    if (!surface && desc.storageMode >= MTLStorageModePrivate && (!one || desc.storageMode == MTLStorageModeMemoryless)) {
+        MTLTextureDescriptor *d = [desc copy];
+        d.pixelFormat = MTLPixelFormatRGBA16Float;
+        tex = (NMV2Texture *)[device newTextureWithDescriptor:d];
+        if (tex) {
+            tex->_desc = [desc copy];
+            tex->_xr10FP16 = YES;
+            st.plain.fetch_add(1u, std::memory_order_relaxed);
+        } else why = "no half floats";
+    } else if (!one) {
+        why = "levels, slices or samples that the CPU can see";
+    } else if (!nm_v2_xr_pipelines(device)) {
+        why = "no shaders";
+    } else {
+        MTLTextureDescriptor *d = [desc copy];
+        d.pixelFormat = wide ? MTLPixelFormatRGBA16Uint : MTLPixelFormatR32Uint;
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        d.swizzle = MTLTextureSwizzleChannelsDefault;
+        NMV2XrStore *store = nil;
+        NMV2_LOCK_RAW(sLock) {
+            // One store for all textures on a surface: what one of them writes, another one reads in the same command buffer.
+            NSString *key = surface ? [NSString stringWithFormat:@"%p %u %lu %u %u %d", device, IOSurfaceGetID(surface), (unsigned long)plane, w, h, wide] : nil;
+            store = key ? [sStores objectForKey:key] : nil;
+            if (!store) {
+                NMV2Texture *bits = (NMV2Texture *)(surface ? [device newTextureWithDescriptor:d iosurface:surface plane:plane] : [device newTextureWithDescriptor:d]);
+                if (!bits) why = "no memory for the bits";
+                else if (bits->_iosurfaceShadowRoot || bits->_gpuRotMode) why = "a surface the GPU cannot use as it lies";
+                else {
+                    store = [[NMV2XrStore alloc] init];
+                    store->_packed = bits;
+                    store->_surface = surface ? IOSurfaceGetID(surface) : 0u;
+                    if (key) [sStores setObject:store forKey:key];
+                }
+            }
+        }
+        tex = store ? nm_v2_xr_texture(store, desc) : nil;
+        if (tex) (surface ? st.shared : st.made)[kind].fetch_add(1u, std::memory_order_relaxed);
+        else if (!why) why = "no half floats";
+    }
+    if (!tex) {
+        st.refused.fetch_add(1u, std::memory_order_relaxed);
+        nm_v2_oslog_err("no texture with format %lu %ux%u storage %lu type %lu usage %lx: %s", (unsigned long)desc.pixelFormat, w, h,
+                        (unsigned long)desc.storageMode, (unsigned long)desc.textureType, (unsigned long)desc.usage, why);
+    }
     return tex;
 }
 
@@ -42708,6 +43109,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     ubwcGen8Restricted = (NM_DEFAULT_CHIP_ID == NM_ADRENO810_CHIP_ID);
 #endif
 
+    if (nm_v2_xr_format(desc.pixelFormat)) return nm_v2_xr_new((id<MTLDevice>)self, desc, nullptr, 0u);
     // Allocate the entire physical texture (including mips, padding and
     // compression metadata) via the normal FP16 path. Keep the caller's
     // logical pixel format on the returned Metal object.
@@ -43726,6 +44128,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "msaa_iosurface_unsupported", desc, 0, 0);
         return nil;
     }
+    if (nm_v2_xr_format(desc.pixelFormat)) return nm_v2_xr_new((id<MTLDevice>)self, desc, iosurface, plane);
 
     const size_t planeCount = IOSurfaceGetPlaneCount(iosurface);
     if ((planeCount == 0 && plane != 0) || (planeCount > 0 && plane >= planeCount)) {
@@ -48442,7 +48845,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
         // Match the storage used for both compositor scratch targets and
         // approved display surfaces when configuring GMEM and blending.
-        const MTLPixelFormat physical = nm_v2_xr10::usesFP16(ca.pixelFormat)
+        const bool xr = nm_v2_xr_format(ca.pixelFormat);
+        const MTLPixelFormat physical = xr || nm_v2_xr10::usesFP16(ca.pixelFormat)
             ? MTLPixelFormatRGBA16Float : ca.pixelFormat;
         const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)physical);
         if (mapped == NM_FMT_NONE) {
@@ -48461,7 +48865,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
         NmV2RenderPipelineMrtState &ms = mrtExt.mrts[i];
         ms.pixel_format = mapped;
-        ms.color_write_mask = synthesizedEmptyDepthFs ? 0u : (uint8_t)nm_v2_map_color_write_mask(ca.writeMask);
+        ms.color_write_mask = synthesizedEmptyDepthFs ? 0u : (uint8_t)nm_v2_map_color_write_mask(xr && !nm_v2_xr_wide(ca.pixelFormat) ? ca.writeMask & ~MTLColorWriteMaskAlpha : ca.writeMask);
         ms.blend_enable = (!synthesizedEmptyDepthFs && ca.isBlendingEnabled) ? 1u : 0u;
         ms.src_rgb_factor = (uint8_t)nm_v2_map_blend_factor(ca.sourceRGBBlendFactor);
         ms.dst_rgb_factor = (uint8_t)nm_v2_map_blend_factor(ca.destinationRGBBlendFactor);
@@ -50293,6 +50697,7 @@ extern "C" uint32_t nm_v2_host_test_air_compile_flags(id<MTLDevice> device,
 #endif
 
 extern "C" uint64_t nm_v2_host_test_memory(id<MTLResource> r, void **cpu, uint64_t *bytes) {
+    if (NMV2XrStore *xr = [(id)r isKindOfClass:[NMV2Texture class]] ? ((NMV2Texture *)r)->_xr : nil) r = (id<MTLResource>)xr->_packed;
     const NmV2ResourceInfo &i = [(id)r isKindOfClass:[NMV2Texture class]] ? ((NMV2Texture *)r)->_res : ((NMV2Buffer *)r)->_res;
     *cpu = i.cpu_ptr;
     *bytes = i.size_bytes;
@@ -50549,6 +50954,11 @@ extern "C" NSDictionary<NSString *, NSNumber *> *nm_v2_host_test_drop_counts(voi
     os_unfair_lock_unlock(&gNMV2DropLock);
     return all;
 }
+extern "C" uint32_t nm_v2_host_test_color0(id<MTLRenderPipelineState> pso) {  // format and write mask
+    const NmV2RenderPipelineMrtState &m = ((NMV2RenderPipelineState *)pso)->_mrtExt.mrts[0];
+    return m.pixel_format | (uint32_t)m.color_write_mask << 16;
+}
+extern "C" void nm_v2_host_test_set_written_textures(id<MTLFunction> fn, uint64_t textures) { ((NMV2Function *)fn)->_rwTexSlotMaskLo = textures; }
 extern "C" void nm_v2_host_test_set_shader(id<MTLFunction> fn, const uint8_t sourceHash[32], uint32_t reflFlags, uint32_t fetches, uint64_t textures) {
     NMV2Function *f = (NMV2Function *)fn;
     if (sourceHash) memcpy(f->_sourceHash, sourceHash, 32);
